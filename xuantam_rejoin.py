@@ -1,15 +1,12 @@
-import os
-import py_compile
-
-code_content = '''#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  XUANTAM HUB - TOOL REJOIN & SIÊU FIX LAG (TERMUX EDITION v3.0)
-  - Chuyên trị treo đa tab Roblox trên Cloud Phone / Máy ảo Android (Root/Non-Root)
+  XUANTAM HUB - TOOL REJOIN & SIÊU FIX LAG (TERMUX EDITION v3.1)
+  - Chuyên trị treo đa tab Roblox & Clone (Noka FREE, Delta, v.v.) trên Cloud Phone
+  - Nhận diện Root trực tiếp (uid=0) + Tự quét mọi bản Clone Roblox/Noka
   - Auto-Rejoin 3 tầng (Process + Window + Lua Heartbeat Watchdog)
   - Siêu Fix Lag 3 lớp (FFlags + Android Kernel/RAM + Lua Dark AFK Overlay)
-  - 100% Thư viện chuẩn Python (Không cần cài thêm pip, chạy ngay lập tức)
   - Tích hợp sẵn Module API Key & Web Check (Tắt mặc định, sẵn sàng bật khi cần)
 ================================================================================
 """
@@ -19,8 +16,6 @@ import sys
 import re
 import time
 import json
-import shutil
-import signal
 import threading
 import subprocess
 import urllib.request
@@ -31,17 +26,17 @@ from datetime import datetime
 # CẤU HÌNH MÀU SẮC GIAO DIỆN TERMUX (ANSI)
 # ==============================================================================
 class Color:
-    RESET   = "\\033[0m"
-    BOLD    = "\\033[1m"
-    DIM     = "\\033[2m"
-    BLACK   = "\\033[30m"
-    RED     = "\\033[91m"
-    GREEN   = "\\033[92m"
-    YELLOW  = "\\033[93m"
-    BLUE    = "\\033[94m"
-    MAGENTA = "\\033[95m"
-    CYAN    = "\\033[96m"
-    WHITE   = "\\033[97m"
+    RESET   = "\033[0m"
+    BOLD    = "\033[1m"
+    DIM     = "\033[2m"
+    BLACK   = "\033[30m"
+    RED     = "\033[91m"
+    GREEN   = "\033[92m"
+    YELLOW  = "\033[93m"
+    BLUE    = "\033[94m"
+    MAGENTA = "\033[95m"
+    CYAN    = "\033[96m"
+    WHITE   = "\033[97m"
 
 # ==============================================================================
 # ĐƯỜNG DẪN & HẰNG SỐ HỆ THỐNG
@@ -50,11 +45,13 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "xuantam_config.json")
 LOG_FILE = os.path.join(BASE_DIR, "xuantam_rejoin.log")
 
-DEFAULT_PLACE_ID = "8737899170"  # Pet Simulator 99 (Có thể đổi sang game bất kỳ)
+DEFAULT_PLACE_ID = "8737899170"  # Pet Simulator 99
 
 EXECUTOR_PATHS = [
     "/sdcard/Delta",
     "/storage/emulated/0/Delta",
+    "/sdcard/Noka",
+    "/storage/emulated/0/Noka",
     "/sdcard/Codex",
     "/storage/emulated/0/Codex",
     "/sdcard/Fluxus",
@@ -67,10 +64,10 @@ EXECUTOR_PATHS = [
 
 DEFAULT_CONFIG = {
     "tool_name": "XUANTAM HUB REJOIN",
-    "version": "3.0",
+    "version": "3.1",
     "place_id": DEFAULT_PLACE_ID,
     "vip_server_link": "",
-    "selected_packages": [],          # Rỗng = tự động chạy tất cả package Roblox tìm thấy
+    "selected_packages": [],          # Rỗng = tự động chạy tất cả package Roblox/Noka tìm thấy
     "check_interval": 5,              # Chu kỳ quét trạng thái (giây)
     "heartbeat_timeout": 55,          # Quá số giây này không có tín hiệu Lua -> Rejoin
     "launch_delay": 7,                # Độ trễ giữa mỗi lần mở tab (giây) để chống nghẽn CPU
@@ -128,7 +125,7 @@ def build_lua_payload(enable_fix_lag=True, enable_black_screen=True):
     fix_lag_flag = "true" if enable_fix_lag else "false"
     black_screen_flag = "true" if enable_black_screen else "false"
 
-    return f"""-- [[ XUANTAM HUB REJOIN - AUTO-EXECUTE COMPANION v3.0 ]]
+    return f"""-- [[ XUANTAM HUB REJOIN - AUTO-EXECUTE COMPANION v3.1 ]]
 repeat task.wait(0.5) until game:IsLoaded()
 
 local Players = game:GetService("Players")
@@ -266,7 +263,6 @@ local function setupDarkOverlay()
             pcall(function() RunService:Set3dRenderingEnabled(false) end)
         end
 
-        -- Cập nhật thông số hiển thị mỗi 2 giây
         local currentFps = 30
         RunService.RenderStepped:Connect(function(dt)
             if dt > 0 then
@@ -286,7 +282,7 @@ local function setupDarkOverlay()
                     ping = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue())
                 end)
                 infoLabel.Text = string.format(
-                    "XUANTAM HUB REJOIN v3.0\\nAcc: %s (%s)\\nFPS: %d | Ping: %dms\\nTreo máy: %02d:%02d:%02d",
+                    "XUANTAM HUB REJOIN v3.1\\nAcc: %s (%s)\\nFPS: %d | Ping: %dms\\nTreo máy: %02d:%02d:%02d",
                     LocalPlayer.Name, USER_ID, currentFps, ping, h, m, s
                 )
             end
@@ -328,13 +324,16 @@ end)
 """
 
 # ==============================================================================
-# LỚP TIỆN ÍCH HỆ THỐNG & ROOT SHELL
+# LỚP TIỆN ÍCH HỆ THỐNG & ROOT SHELL (HỖ TRỢ TRỰC TIẾP UID=0 & SU)
 # ==============================================================================
 class SystemHelper:
     def __init__(self):
+        self.is_uid0 = (hasattr(os, "geteuid") and os.geteuid() == 0)
         self.has_root = self._check_root()
 
     def _check_root(self):
+        if self.is_uid0:
+            return True
         try:
             res = subprocess.run(
                 ["su", "-c", "id"],
@@ -349,9 +348,10 @@ class SystemHelper:
 
     def run(self, cmd, root=True, timeout=10):
         try:
-            if root and self.has_root:
+            if self.is_uid0 or not root or not self.has_root:
                 proc = subprocess.run(
-                    ["su", "-c", cmd],
+                    cmd,
+                    shell=True,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -359,8 +359,7 @@ class SystemHelper:
                 )
             else:
                 proc = subprocess.run(
-                    cmd,
-                    shell=True,
+                    ["su", "-c", cmd],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -371,7 +370,6 @@ class SystemHelper:
             return -1, "", str(e)
 
     def get_ram_info(self):
-        """Đọc RAM trực tiếp từ /proc/meminfo (Siêu nhanh, không cần psutil)"""
         total_mb, avail_mb = 0, 0
         try:
             with open("/proc/meminfo", "r") as f:
@@ -387,24 +385,44 @@ class SystemHelper:
             return 0, 0, 0, 0.0
 
     def get_cpu_load(self):
-        """Lấy tải trung bình CPU từ /proc/loadavg"""
         try:
             with open("/proc/loadavg", "r") as f:
-                parts = f.read().split()
-                return float(parts[0])
+                return float(f.read().split()[0])
         except Exception:
             return 0.0
 
     def detect_roblox_packages(self):
-        """Tìm toàn bộ gói Roblox chính & clone trên máy ảo"""
+        """Tìm toàn bộ gói Roblox chính & các bản Clone (Noka FREE, Delta, v.v.)"""
+        keywords = ("roblox", "noka", "delta", "codex", "fluxus", "arceus")
+        packages = set()
+
         rc, out, _ = self.run("pm list packages", root=True, timeout=8)
-        packages = []
         if rc == 0 and out:
             for line in out.splitlines():
                 pkg = line.replace("package:", "").strip()
-                if "roblox" in pkg.lower():
-                    packages.append(pkg)
-        return sorted(list(set(packages)))
+                low = pkg.lower()
+                if any(k in low for k in keywords):
+                    packages.add(pkg)
+
+        for base_dir in ("/data/data", "/sdcard/Android/data"):
+            rc2, out2, _ = self.run(f"ls -1 {base_dir} 2>/dev/null", root=True, timeout=5)
+            if rc2 == 0 and out2:
+                for item in out2.splitlines():
+                    pkg = item.strip()
+                    low = pkg.lower()
+                    if any(k in low for k in keywords):
+                        packages.add(pkg)
+
+        return sorted(list(packages))
+
+    def format_pkg_short_name(self, pkg):
+        low = pkg.lower()
+        if "noka" in low:
+            nums = re.findall(r"\d+", pkg)
+            return f"Noka-{nums[-1]}" if nums else "Noka"
+        if pkg == "com.roblox.client":
+            return "Roblox-Chinh"
+        return pkg.replace("com.roblox.", "rbx.")
 
     def get_package_pid(self, pkg):
         rc, out, _ = self.run(f"pidof {pkg}", root=True, timeout=4)
@@ -419,7 +437,6 @@ class SystemHelper:
         return True, pid
 
     def read_roblox_account_info(self, pkg):
-        """Đọc UserId & Username từ appStorage.json của từng package (cần Root)"""
         if not self.has_root:
             return None, None
         storage_path = f"/data/data/{pkg}/files/appData/LocalStorage/appStorage.json"
@@ -444,7 +461,6 @@ class LagOptimizer:
         self.log = logger
 
     def apply_fflags_to_packages(self, packages):
-        """Ghi ClientAppSettings.json siêu nhẹ vào tất cả package Roblox"""
         fflags_json = json.dumps(ULTRA_LIGHT_FFLAGS, indent=2)
         tmp_file = os.path.join(BASE_DIR, ".tmp_fflags.json")
         try:
@@ -476,7 +492,6 @@ class LagOptimizer:
         return applied
 
     def optimize_android_environment(self):
-        """Tắt hiệu ứng chuyển cảnh Android, dọn RAM và tối ưu kernel cho đa tab"""
         cmds = [
             "settings put global window_animation_scale 0.0",
             "settings put global transition_animation_scale 0.0",
@@ -489,7 +504,6 @@ class LagOptimizer:
             self.sys.run(c, root=True, timeout=4)
 
     def protect_roblox_oom(self, pid):
-        """Chống Android tự kill tiến trình Roblox khi RAM cao"""
         if pid and self.sys.has_root:
             self.sys.run(f"echo -900 > /proc/{pid}/oom_score_adj", root=True, timeout=2)
 
@@ -497,10 +511,22 @@ class LagOptimizer:
         self.sys.run("sync && echo 3 > /proc/sys/vm/drop_caches", root=True, timeout=5)
 
     def deploy_lua_autoexecute(self, enable_fix_lag=True, enable_black_screen=True):
-        """Tự động cài script Lua Heartbeat + Fix Lag vào thư mục Autoexecute của Executor"""
         payload = build_lua_payload(enable_fix_lag, enable_black_screen)
         deployed_count = 0
-        for base in EXECUTOR_PATHS:
+
+        candidate_bases = list(EXECUTOR_PATHS)
+        for sd in ("/sdcard", "/storage/emulated/0"):
+            if os.path.isdir(sd):
+                try:
+                    for entry in os.listdir(sd):
+                        full_p = os.path.join(sd, entry)
+                        if os.path.isdir(full_p) and full_p not in candidate_bases:
+                            if os.path.isdir(os.path.join(full_p, "Autoexecute")) or os.path.isdir(os.path.join(full_p, "autoexecute")):
+                                candidate_bases.append(full_p)
+                except Exception:
+                    pass
+
+        for base in candidate_bases:
             if os.path.exists(base) or self.sys.run(f"[ -d '{base}' ] && echo yes", root=True)[1] == "yes":
                 for sub in ["Autoexecute", "autoexecute"]:
                     ae_dir = os.path.join(base, sub)
@@ -597,7 +623,7 @@ class XuantamRejoinEngine:
         self.config = self.load_config()
         self.optimizer = LagOptimizer(self.sys, self.log)
         self.running = False
-        self.instances = {}  # pkg -> dict trạng thái từng tab
+        self.instances = {}
         self.last_ram_clean = time.time()
         self.start_time = time.time()
         self.reporter = WebTelemetryReporter(
@@ -612,7 +638,6 @@ class XuantamRejoinEngine:
             try:
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     saved = json.load(f)
-                # Merge với DEFAULT_CONFIG để tránh thiếu key khi nâng cấp
                 merged = json.loads(json.dumps(DEFAULT_CONFIG))
                 for k, v in saved.items():
                     if isinstance(v, dict) and k in merged:
@@ -639,7 +664,7 @@ class XuantamRejoinEngine:
         line = f"[{ts}] [{level}] {msg}"
         try:
             with open(LOG_FILE, "a", encoding="utf-8") as f:
-                f.write(line + "\\n")
+                f.write(line + "\n")
         except Exception:
             pass
 
@@ -652,16 +677,27 @@ class XuantamRejoinEngine:
         return all_pkgs
 
     def read_lua_heartbeats(self):
-        """Quét tất cả file xuantam_hb_<userid>.json từ các thư mục Workspace của Executor"""
         hb_map = {}
         workspace_dirs = [
             "/sdcard/Delta/Workspace",
             "/storage/emulated/0/Delta/Workspace",
+            "/sdcard/Noka/Workspace",
+            "/storage/emulated/0/Noka/Workspace",
             "/sdcard/Codex/Workspace",
             "/sdcard/Fluxus/Workspace",
             "/sdcard/Hydrogen/Workspace",
             "/sdcard"
         ]
+        for sd in ("/sdcard", "/storage/emulated/0"):
+            if os.path.isdir(sd):
+                try:
+                    for entry in os.listdir(sd):
+                        ws = os.path.join(sd, entry, "Workspace")
+                        if os.path.isdir(ws) and ws not in workspace_dirs:
+                            workspace_dirs.append(ws)
+                except Exception:
+                    pass
+
         for wdir in workspace_dirs:
             if not os.path.isdir(wdir):
                 continue
@@ -681,11 +717,10 @@ class XuantamRejoinEngine:
         return hb_map
 
     def launch_or_rejoin_package(self, pkg, reason="Khởi động"):
-        """Đóng sạch tiến trình treo và mở lại Roblox vào đúng PlaceId / VIP Link"""
         info = self.instances.setdefault(pkg, {
             "package": pkg,
             "user_id": "Unknown",
-            "username": "Đang nhận diện...",
+            "username": self.sys.format_pkg_short_name(pkg),
             "state": "STARTING",
             "fps": 0,
             "ping": 0,
@@ -705,12 +740,10 @@ class XuantamRejoinEngine:
         info["rejoin_count"] = info.get("rejoin_count", 0) + 1
         self.log(f"{pkg} -> Rejoin ({reason}) | Lần #{info['rejoin_count']}", "WARN")
 
-        # 1. Force-stop tiến trình cũ & xóa cache nhẹ
         self.sys.run(f"am force-stop {pkg}", root=True, timeout=6)
         self.sys.run(f"rm -rf /data/data/{pkg}/cache/*", root=True, timeout=4)
         time.sleep(1.2)
 
-        # 2. Mở game qua deep-link
         vip_link = self.config.get("vip_server_link", "").strip()
         place_id = str(self.config.get("place_id", DEFAULT_PLACE_ID)).strip()
 
@@ -722,7 +755,6 @@ class XuantamRejoinEngine:
 
         rc, _, _ = self.sys.run(launch_cmd, root=True, timeout=8)
         if rc != 0:
-            # Fallback mở launcher mặc định của package
             self.sys.run(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1", root=True, timeout=6)
 
         time.sleep(1.5)
@@ -733,7 +765,6 @@ class XuantamRejoinEngine:
         return True
 
     def prepare_environment(self):
-        """Chuẩn bị môi trường trước khi chạy vòng lặp treo máy"""
         pkgs = self.get_target_packages()
         lag_cfg = self.config.get("lag_fix", {})
 
@@ -751,7 +782,6 @@ class XuantamRejoinEngine:
         return pkgs
 
     def render_live_dashboard(self):
-        """Hiển thị bảng giám sát trực tiếp mượt mà trên Termux"""
         total_ram, used_ram, avail_ram, ram_pct = self.sys.get_ram_info()
         cpu_load = self.sys.get_cpu_load()
         uptime_sec = int(time.time() - self.start_time)
@@ -759,12 +789,12 @@ class XuantamRejoinEngine:
 
         web_on = self.config.get("web_api", {}).get("enabled", False)
         web_badge = f"{Color.GREEN}ON{Color.RESET}" if web_on else f"{Color.DIM}OFF (Chờ Web){Color.RESET}"
-        root_badge = f"{Color.GREEN}ROOT OK{Color.RESET}" if self.sys.has_root else f"{Color.YELLOW}NO-ROOT{Color.RESET}"
+        root_badge = f"{Color.GREEN}ROOT OK{Color.RESET}" if self.sys.has_root else f"{Color.RED}NO-ROOT{Color.RESET}"
 
         lines = []
-        lines.append("\\033[H\\033[J")  # Clear màn hình sạch sẽ
+        lines.append("\033[H\033[J")
         lines.append(f"{Color.CYAN}{Color.BOLD}╔════════════════════════════════════════════════════════════╗{Color.RESET}")
-        lines.append(f"{Color.CYAN}{Color.BOLD}║   XUANTAM HUB REJOIN v3.0 - SIÊU FIX LAG & AUTO-WATCHDOG   ║{Color.RESET}")
+        lines.append(f"{Color.CYAN}{Color.BOLD}║   XUANTAM HUB REJOIN v3.1 - SIÊU FIX LAG & AUTO-WATCHDOG   ║{Color.RESET}")
         lines.append(f"{Color.CYAN}{Color.BOLD}╚════════════════════════════════════════════════════════════╝{Color.RESET}")
         lines.append(
             f" Quyền: [{root_badge}] | PlaceID: {Color.YELLOW}{self.config.get('place_id')}{Color.RESET} | "
@@ -780,11 +810,11 @@ class XuantamRejoinEngine:
         lines.append(f"{Color.DIM}──────────────────────────────────────────────────────────────{Color.RESET}")
 
         if not self.instances:
-            lines.append(f" {Color.YELLOW}Đang quét các gói Roblox trên máy ảo...{Color.RESET}")
+            lines.append(f" {Color.YELLOW}Đang quét các gói Roblox/Noka trên máy ảo...{Color.RESET}")
         else:
             for pkg, info in self.instances.items():
                 uname = info.get("username", "Unknown")
-                short_pkg = pkg.replace("com.roblox.", "rbx.")
+                short_pkg = self.sys.format_pkg_short_name(pkg)
                 display_name = f"{uname[:14]} ({short_pkg[:10]})"
                 state = info.get("state", "INIT")
                 if state == "ONLINE":
@@ -803,28 +833,28 @@ class XuantamRejoinEngine:
 
         lines.append(f"{Color.DIM}──────────────────────────────────────────────────────────────{Color.RESET}")
         lines.append(f" {Color.DIM}Nhấn [Ctrl + C] để tạm dừng và quay về Menu cấu hình.{Color.RESET}")
-        sys.stdout.write("\\n".join(lines) + "\\n")
+        sys.stdout.write("\n".join(lines) + "\n")
         sys.stdout.flush()
 
     def start_watchdog(self):
         pkgs = self.prepare_environment()
         if not pkgs:
-            print(f"\\n{Color.RED}[!] Không tìm thấy gói Roblox nào trên máy ảo!{Color.RESET}")
-            print(f"{Color.YELLOW}    Hãy cài Roblox (hoặc bản clone) trước rồi chạy lại nhé.{Color.RESET}")
-            time.sleep(2.5)
+            print(f"\n{Color.RED}[!] Không tìm thấy gói Roblox/Noka nào trên máy ảo!{Color.RESET}")
+            if not self.sys.has_root:
+                print(f"{Color.YELLOW}    -> Lưu ý: Trạng thái Root đang TẮT! Hãy mở app 'Tools (ROOT)' trên máy ảo để cấp quyền Root cho Termux.{Color.RESET}")
+            time.sleep(3)
             return
 
         self.running = True
         self.start_time = time.time()
         self.reporter.start()
 
-        # Khởi tạo danh sách theo dõi
         for pkg in pkgs:
             uid, uname = self.sys.read_roblox_account_info(pkg)
             self.instances[pkg] = {
                 "package": pkg,
                 "user_id": uid or "Unknown",
-                "username": uname or pkg.replace("com.roblox.", ""),
+                "username": uname or self.sys.format_pkg_short_name(pkg),
                 "state": "CHECKING",
                 "fps": 0,
                 "ping": 0,
@@ -837,7 +867,6 @@ class XuantamRejoinEngine:
             while self.running:
                 now = time.time()
 
-                # Tự động dọn RAM định kỳ
                 clean_min = int(self.config.get("lag_fix", {}).get("auto_clean_ram_min", 15))
                 if clean_min > 0 and (now - self.last_ram_clean) >= clean_min * 60:
                     self.optimizer.clean_ram_now()
@@ -869,7 +898,6 @@ class XuantamRejoinEngine:
                             time.sleep(launch_delay)
                         continue
 
-                    # Nếu app đang sống -> kiểm tra OOM & Heartbeat từ Lua
                     self.optimizer.protect_roblox_oom(pid)
                     hb = hb_map.get(info["user_id"])
 
@@ -883,16 +911,13 @@ class XuantamRejoinEngine:
                         if hb_age <= hb_timeout:
                             info["state"] = "ONLINE"
                         else:
-                            # Có file heartbeat nhưng đã ngừng cập nhật quá lâu -> Treo game
                             if now - info.get("last_rejoin", 0) > hb_timeout:
                                 if self.launch_or_rejoin_package(pkg, reason=f"Treo game ({int(hb_age)}s mất tín hiệu)"):
                                     self.render_live_dashboard()
                                     time.sleep(launch_delay)
                     else:
-                        # Chưa có file heartbeat (mới mở game hoặc executor chưa inject xong)
                         since_launch = now - info.get("last_rejoin", 0)
                         if info.get("last_rejoin", 0) == 0:
-                            # Đang chạy sẵn từ trước khi bật tool
                             info["state"] = "ONLINE"
                         elif since_launch > max(hb_timeout + 20, 75):
                             if self.launch_or_rejoin_package(pkg, reason="Vào game quá lâu không phản hồi"):
@@ -907,14 +932,14 @@ class XuantamRejoinEngine:
         except KeyboardInterrupt:
             self.running = False
             self.reporter.stop()
-            print(f"\\n{Color.YELLOW}[!] Đã tạm dừng Watchdog. Quay về Menu chính...{Color.RESET}")
+            print(f"\n{Color.YELLOW}[!] Đã tạm dừng Watchdog. Quay về Menu chính...{Color.RESET}")
             time.sleep(1)
 
 # ==============================================================================
 # GIAO DIỆN MENU CẤU HÌNH TERMUX
 # ==============================================================================
 def clear_screen():
-    sys.stdout.write("\\033[H\\033[J")
+    sys.stdout.write("\033[H\033[J")
     sys.stdout.flush()
 
 def interactive_menu(engine: XuantamRejoinEngine):
@@ -931,15 +956,17 @@ def interactive_menu(engine: XuantamRejoinEngine):
             return f"{Color.GREEN}BẬT{Color.RESET}" if flag else f"{Color.RED}TẮT{Color.RESET}"
 
         print(f"{Color.CYAN}{Color.BOLD}╔════════════════════════════════════════════════════════════╗{Color.RESET}")
-        print(f"{Color.CYAN}{Color.BOLD}║          XUANTAM HUB REJOIN v3.0 - MENU ĐIỀU KHIỂN         ║{Color.RESET}")
+        print(f"{Color.CYAN}{Color.BOLD}║          XUANTAM HUB REJOIN v3.1 - MENU ĐIỀU KHIỂN         ║{Color.RESET}")
         print(f"{Color.CYAN}{Color.BOLD}╚════════════════════════════════════════════════════════════╝{Color.RESET}")
-        print(f"  Trạng thái Root : {badge(engine.sys.has_root)} | Gói Roblox tìm thấy: {Color.YELLOW}{len(pkgs)}{Color.RESET}")
+        print(f"  Trạng thái Root : {badge(engine.sys.has_root)} | Gói Roblox/Noka tìm thấy: {Color.YELLOW}{len(pkgs)}{Color.RESET}")
         print(f"  Game PlaceID    : {Color.CYAN}{cfg.get('place_id')}{Color.RESET} (PS99: 8737899170)")
         print(f"  Phạm vi chạy    : {Color.GREEN}{pkg_display}{Color.RESET}")
+        if not engine.sys.has_root:
+            print(f"  {Color.YELLOW}[!] Cảnh báo: Chưa có Root! Mở app 'Tools (ROOT)' trên máy ảo để cấp quyền cho Termux.{Color.RESET}")
         print(f"{Color.DIM}──────────────────────────────────────────────────────────────{Color.RESET}")
         print(f"  {Color.GREEN}{Color.BOLD}[1] BẮT ĐẦU CHẠY AUTO-REJOIN + SIÊU FIX LAG (TREO MÁY){Color.RESET}")
         print(f"  {Color.WHITE}[2] Đổi PlaceID hoặc Link VIP Server{Color.RESET}")
-        print(f"  {Color.WHITE}[3] Chọn gói Roblox (Chạy tất cả / Chọn từng tab){Color.RESET}")
+        print(f"  {Color.WHITE}[3] Chọn gói Roblox / Noka (Chạy tất cả / Chọn từng tab){Color.RESET}")
         print(f"  {Color.WHITE}[4] Cấu hình Siêu Fix Lag:{Color.RESET}")
         print(f"      - FFlags siêu nhẹ: [{badge(lag.get('apply_fflags'))}] | Tối ưu Android/RAM: [{badge(lag.get('optimize_android'))}]")
         print(f"      - Lua giảm đồ họa: [{badge(lag.get('lua_fix_lag'))}] | Màn hình đen AFK  : [{badge(lag.get('lua_black_screen'))}]")
@@ -954,7 +981,7 @@ def interactive_menu(engine: XuantamRejoinEngine):
             engine.start_watchdog()
 
         elif choice == "2":
-            print(f"\\n{Color.YELLOW}Nhập PlaceID mới (Enter để giữ nguyên {cfg.get('place_id')}):{Color.RESET}")
+            print(f"\n{Color.YELLOW}Nhập PlaceID mới (Enter để giữ nguyên {cfg.get('place_id')}):{Color.RESET}")
             new_pid = input(" ➤ PlaceID: ").strip()
             if new_pid.isdigit():
                 cfg["place_id"] = new_pid
@@ -969,17 +996,20 @@ def interactive_menu(engine: XuantamRejoinEngine):
             time.sleep(1)
 
         elif choice == "3":
-            print(f"\\n{Color.CYAN}Danh sách gói Roblox trên máy:{Color.RESET}")
+            print(f"\n{Color.CYAN}Danh sách gói Roblox / Noka trên máy:{Color.RESET}")
             if not pkgs:
-                print(f"{Color.RED}Không tìm thấy gói Roblox nào.{Color.RESET}")
-                time.sleep(1.5)
+                print(f"{Color.RED}Không tìm thấy gói nào.{Color.RESET}")
+                if not engine.sys.has_root:
+                    print(f"{Color.YELLOW}Hãy mở app 'Tools (ROOT)' trên màn hình chính máy ảo -> cấp quyền Root cho Termux rồi mở lại tool!{Color.RESET}")
+                time.sleep(2.5)
                 continue
             for idx, p in enumerate(pkgs, 1):
                 uid, uname = engine.sys.read_roblox_account_info(p)
-                acc_tag = f" -> Acc: {uname}" if uname else ""
+                short_n = engine.sys.format_pkg_short_name(p)
+                acc_tag = f" -> Acc: {uname}" if uname else f" ({short_n})"
                 print(f"  [{idx}] {p}{Color.YELLOW}{acc_tag}{Color.RESET}")
             print(f"  [0] Chọn TẤT CẢ ({len(pkgs)} gói)")
-            sel = input("\\n ➤ Nhập số thứ tự cách nhau bởi dấu phẩy (vd: 1,2) hoặc 0: ").strip()
+            sel = input("\n ➤ Nhập số thứ tự cách nhau bởi dấu phẩy (vd: 1,2) hoặc 0: ").strip()
             if sel == "0":
                 cfg["selected_packages"] = []
             else:
@@ -995,7 +1025,7 @@ def interactive_menu(engine: XuantamRejoinEngine):
             time.sleep(1)
 
         elif choice == "4":
-            print(f"\\n{Color.CYAN}--- CẤU HÌNH SIÊU FIX LAG ---{Color.RESET}")
+            print(f"\n{Color.CYAN}--- CẤU HÌNH SIÊU FIX LAG ---{Color.RESET}")
             print("  [1] Bật/Tắt FFlags siêu nhẹ (ClientAppSettings.json)")
             print("  [2] Bật/Tắt Tối ưu Android & Dọn RAM định kỳ")
             print("  [3] Bật/Tắt Lua Fix Lag trong game")
@@ -1015,7 +1045,7 @@ def interactive_menu(engine: XuantamRejoinEngine):
             time.sleep(0.8)
 
         elif choice == "5":
-            print(f"\\n{Color.YELLOW}Đang tối ưu hệ thống, ghi FFlags và dọn RAM...{Color.RESET}")
+            print(f"\n{Color.YELLOW}Đang tối ưu hệ thống, ghi FFlags và dọn RAM...{Color.RESET}")
             engine.prepare_environment()
             engine.optimizer.clean_ram_now()
             _, used, avail, pct = engine.sys.get_ram_info()
@@ -1023,12 +1053,12 @@ def interactive_menu(engine: XuantamRejoinEngine):
             time.sleep(1.8)
 
         elif choice == "6":
-            print(f"\\n{Color.CYAN}--- CẤU HÌNH WEB API & API KEY (DÀNH CHO WEB DASHBOARD) ---{Color.RESET}")
+            print(f"\n{Color.CYAN}--- CẤU HÌNH WEB API & API KEY (DÀNH CHO WEB DASHBOARD) ---{Color.RESET}")
             print(f"  Trạng thái hiện tại : {badge(web.get('enabled'))}")
             print(f"  Endpoint URL        : {web.get('endpoint_url')}")
             print(f"  API Key             : {'********' if web.get('api_key') else '(Chưa nhập)'}")
             print(f"  Tên máy ảo          : {web.get('device_name')}")
-            print("\\n  [1] Bật / Tắt gửi dữ liệu lên Web")
+            print("\n  [1] Bật / Tắt gửi dữ liệu lên Web")
             print("  [2] Nhập Endpoint URL")
             print("  [3] Nhập API Key")
             print("  [4] Đặt tên máy ảo (Device Name)")
@@ -1068,11 +1098,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-'''
-
-out_path = "xuantam_rejoin.py"
-with open(out_path, "w", encoding="utf-8") as f:
-    f.write(code_content)
-
-py_compile.compile(out_path, doraise=True)
-print("Successfully compiled:", out_path, "Size:", os.path.getsize(out_path), "bytes")
