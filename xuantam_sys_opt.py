@@ -1,4 +1,4 @@
-cat << 'EOF' > xuantam_sys_opt.py
+
 #!/usr/bin/env python3
 import hashlib
 import os
@@ -269,4 +269,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-EOF
