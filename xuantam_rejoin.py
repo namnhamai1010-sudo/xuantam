@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-XUANTAM PS99 v10.1 - ANTI-LAG & LOW-RAM EDITION (PET SIMULATOR 99)
-Chuyên cho Pet Sim 99 (place 8737899170, universe 3317771874) trên Cloud Phone (Redfinger / UGPhone)
+XUANTAM PS99 v10.2 - ANTI-CRASH & MULTI-TAB SAFE EDITION (PET SIMULATOR 99)
+Chuyên cho Pet Sim 99 (place 8737899170, universe 3317771874) trên Cloud Phone 8GB RAM
 
-Sửa triệt để lag từ v10.0:
-- Thay smaps_rollup bằng /proc/<pid>/statm (0.1ms, không khóa mmap_lock của Roblox)
-- Gỡ bóp CFS quota & nice +19 trên RenderThread/JIT (hết đứng khung hình & nghẽn luồng)
-- Ngừng reclaim trang bộ nhớ trên PID game đang chạy + swappiness=10 (chống thrashing Swap)
-- Lua v10.1: Zero-closure DescendantAdded, dọn RenderedEggs/VFX tồn đọng, Luau GC cuốn chiếu, Idle 5 FPS
+Sửa triệt để lỗi crash hàng loạt khi mở nhiều tab:
+- Phân tầng OOM (-650 / -550 / -450 / -200): quá tải RAM chỉ đóng 1 tab phụ, không bao giờ sập dây chuyền
+- Giãn nhịp mở tab (launch_gap=55s) + ngưỡng RAM sát thực tế (1500MB/tab) + max_tabs=3 (an toàn 8GB RAM)
+- Bật swappiness=80 + page-cluster=0 để tận dụng ZRAM/Swap chống OOM đột ngột
+- Gỡ FFlags gây crash OpenGL/Vulkan & chỉ tắt 3D sau khi game.Loaded hoàn tất
 """
 
 import os
@@ -35,7 +35,7 @@ GRN = "\033[92m"
 YLW = "\033[93m"
 CYN = "\033[96m"
 
-VERSION = "10.1"
+VERSION = "10.2"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "xuantam_ps99_config.json")
 OLD_CONFIG_FILE = os.path.join(BASE_DIR, "xuantam_config.json")
@@ -45,7 +45,6 @@ PID_FILES = (
 )
 PS99_PLACE_ID = "8737899170"
 PS99_UNIVERSE_ID = "3317771874"
-GAME_OOM_ADJ = -700
 
 DEFAULT_CONFIG = {
     "place_id": PS99_PLACE_ID,
@@ -53,25 +52,25 @@ DEFAULT_CONFIG = {
     "vip_server_link": "",
     "allowed_place_ids": [],
     "selected_packages": [],
+    "max_tabs": 3,                # 3 tab = ngưỡng ổn định nhất cho máy ảo 8GB RAM (đổi 4 nếu muốn ép 4 tab)
     "check_interval": 10,
     "heartbeat_timeout": 60,
-    "hard_timeout": 110,
+    "hard_timeout": 115,
     "join_grace": 150,
-    "rejoin_cooldown": 25,
-    "session_release_wait": 8,
-    "launch_gap": 20,
+    "rejoin_cooldown": 30,
+    "session_release_wait": 10,
+    "launch_gap": 55,             # chờ tab trước load xong map rồi mới mở tab tiếp theo
     "auto_clean_ram_min": 5,
     "ram_gate": True,
-    "tab_ram_mb": 1200,
-    "ram_reserve_mb": 600,
+    "tab_ram_mb": 1500,           # mức RAM thực tế mỗi tab Noka + PS99 + Hub
+    "ram_reserve_mb": 850,        # giữ trống tối thiểu 850MB để không sập GPU/System
     "ram_low_mb": 0,
     "ram_critical_mb": 0,
     "rss_restart_mb": 2500,
     "lite_mode": True,
-    "fps_cap": 15,                # FPS lúc mới boot / teleport cho load map nhanh
-    "idle_fps_cap": 5,            # FPS sau khi đã vào farm/hatch ổn định (giảm mạnh CPU)
-    "disable_3d": True,           # tắt render 3D + ẩn UI rác của game (giữ UI Hub/Eblans/Delta)
-    "cpu_quota_pct": 0,           # 0 = mở thoáng CPU (tránh nghẽn CFS trên Redfinger)
+    "fps_cap": 15,
+    "idle_fps_cap": 5,
+    "disable_3d": True,
     "disable_phantom_killer": True,
 }
 
@@ -105,17 +104,13 @@ HB_SCRIPT = (
     "done"
 )
 
-# FFlags an toàn: cắt shadow, grass, MSAA, texture mipmap & telemetry mà KHÔNG bóp thread scheduler
-HEADLESS_CLIENT_FFLAGS = {
-    "DFFlagDebugPauseVoxelizer": "True",
+# Chỉ giữ các FFlags đã kiểm chứng ổn định trên Mobile GPU (loại bỏ các cờ gây segfault)
+SAFE_CLIENT_FFLAGS = {
     "FFlagDisablePostFx": "True",
     "DFFlagTextureQualityOverrideEnabled": "True",
     "DFIntTextureQualityOverride": "0",
     "DFIntPerformanceControlTextureQualityBestUtility": "-1",
     "DFIntCSGLevelOfDetailSwitchingDistance": "0",
-    "DFIntCSGLevelOfDetailSwitchingDistanceL12": "0",
-    "DFIntCSGLevelOfDetailSwitchingDistanceL23": "0",
-    "DFIntCSGLevelOfDetailSwitchingDistanceL34": "0",
     "FIntRenderShadowIntensity": "0",
     "FFlagDebugSkyGray": "True",
     "DFIntDebugFRMQualityLevelOverride": "1",
@@ -125,28 +120,14 @@ HEADLESS_CLIENT_FFLAGS = {
     "FIntFRMMaxGrassDistance": "0",
     "FIntRenderGrassDetailStrands": "0",
     "FIntSoundServiceMaxChannels": "1",
-    "DFIntDebugDynamicRenderKiloPixels": "16",
-    "DFIntTextureCompositorLowResFactor": "4",
-    "FIntDebugTextureManagerSkipMips": "8",
-    "FIntTerrainArraySliceSize": "0",
     "FIntMSAASampleCount": "0",
-    "DFIntMaxFrameBufferSize": "1",
     "FIntRenderLocalLightUpdatesMax": "0",
     "FIntRenderLocalLightUpdatesMin": "0",
     "FIntRenderMaxShadowAtlasUsageBeforeDownscale": "0",
-    "DFIntLocalizationTableAnalyticsSenderMaxBytes": "0",
-    "FFlagDebugForceFutureIsBrightPhase1": "True",
-    "FIntDebugForceMSAASamples": "0",
     "FFlagGlobalWindRendering": "False",
     "FFlagGlobalWindActivated": "False",
-    "FIntTerrainOTAMaxTextureSize": "4",
-    "FIntRenderLocalLightFadeInMs": "0",
-    "DFFlagDebugRenderForceTechnologyVoxel": "True",
     "DFIntAssetPreloading": "0",
     "DFIntNumAssetsMaxToPreload": "0",
-    "FFlagPreloadAllFonts": "False",
-    "FFlagPreloadMinimalFonts": "True",
-    "DFIntMaxMissedWorldStepsRemembered": "1",
     "FFlagDebugDisableTelemetryEphemeralCounter": "True",
     "FFlagDebugDisableTelemetryEphemeralStat": "True",
     "FFlagDebugDisableTelemetryEventIngest": "True",
@@ -192,9 +173,9 @@ def enforce_single_instance():
 
 
 # ----------------------------------------------------------------------------
-# Lua companion v10.1 (Zero-closure Strip + GC + Idle 5 FPS + PS99 Headless)
+# Lua companion v10.2 (Crash-Safe Headless + Heartbeat + Disconnect Detect)
 # ----------------------------------------------------------------------------
-LUA_TEMPLATE = r"""-- [[ XUANTAM PS99 v10.1 - ULTRA SMOOTH HEADLESS + HEARTBEAT ]]
+LUA_TEMPLATE = r"""-- [[ XUANTAM PS99 v10.2 - CRASH-SAFE HEADLESS + HEARTBEAT ]]
 local LITE = __LITE__
 local FPS_CAP = __FPS__
 local IDLE_FPS_CAP = __IDLE_FPS__
@@ -215,48 +196,6 @@ local function currentFpsCap()
         return FPS_CAP
     end
     return IDLE_FPS_CAP
-end
-
-local function applyFastFlags()
-    if not setfflag then return end
-    local FFLAGS = {
-        {"DFFlagDebugPauseVoxelizer", "DebugPauseVoxelizer", "true"},
-        {"FFlagDisablePostFx", "DisablePostFx", "true"},
-        {"DFFlagTextureQualityOverrideEnabled", "TextureQualityOverrideEnabled", "true"},
-        {"DFIntTextureQualityOverride", "TextureQualityOverride", "0"},
-        {"DFIntPerformanceControlTextureQualityBestUtility", "PerformanceControlTextureQualityBestUtility", "-1"},
-        {"DFIntCSGLevelOfDetailSwitchingDistance", "CSGLevelOfDetailSwitchingDistance", "0"},
-        {"FIntRenderShadowIntensity", "RenderShadowIntensity", "0"},
-        {"FFlagDebugSkyGray", "DebugSkyGray", "true"},
-        {"DFIntDebugFRMQualityLevelOverride", "DebugFRMQualityLevelOverride", "1"},
-        {"FFlagLuaAppEnableLowMemoryMode", "LuaAppEnableLowMemoryMode", "true"},
-        {"FIntFRMMinGrassDistance", "FRMMinGrassDistance", "0"},
-        {"FIntFRMMaxGrassDistance", "FRMMaxGrassDistance", "0"},
-        {"FIntRenderGrassDetailStrands", "RenderGrassDetailStrands", "0"},
-        {"DFIntTaskSchedulerTargetFps", "TaskSchedulerTargetFps", tostring(FPS_CAP)},
-        {"FIntSoundServiceMaxChannels", "SoundServiceMaxChannels", "1"},
-        {"DFIntDebugDynamicRenderKiloPixels", "DebugDynamicRenderKiloPixels", "16"},
-        {"FIntMSAASampleCount", "MSAASampleCount", "0"},
-        {"DFIntMaxFrameBufferSize", "MaxFrameBufferSize", "1"},
-        {"FIntRenderLocalLightUpdatesMax", "RenderLocalLightUpdatesMax", "0"},
-        {"FIntRenderLocalLightUpdatesMin", "RenderLocalLightUpdatesMin", "0"},
-        {"FIntRenderMaxShadowAtlasUsageBeforeDownscale", "RenderMaxShadowAtlasUsageBeforeDownscale", "0"},
-        {"FFlagGlobalWindRendering", "GlobalWindRendering", "false"},
-        {"FFlagGlobalWindActivated", "GlobalWindActivated", "false"},
-        {"FIntTerrainOTAMaxTextureSize", "TerrainOTAMaxTextureSize", "4"},
-        {"DFIntTextureCompositorLowResFactor", "TextureCompositorLowResFactor", "4"},
-        {"FIntDebugTextureManagerSkipMips", "DebugTextureManagerSkipMips", "8"},
-        {"DFFlagDebugRenderForceTechnologyVoxel", "DebugRenderForceTechnologyVoxel", "true"},
-        {"DFIntAssetPreloading", "AssetPreloading", "0"},
-        {"DFIntNumAssetsMaxToPreload", "NumAssetsMaxToPreload", "0"},
-        {"FFlagPreloadAllFonts", "PreloadAllFonts", "false"},
-        {"FFlagPreloadMinimalFonts", "PreloadMinimalFonts", "true"},
-        {"DFIntMaxMissedWorldStepsRemembered", "MaxMissedWorldStepsRemembered", "1"},
-    }
-    for _, item in ipairs(FFLAGS) do
-        pcall(setfflag, item[2], item[3])
-        pcall(setfflag, item[1], item[3])
-    end
 end
 
 local lastAppliedCap = -1
@@ -289,44 +228,11 @@ local function enforceFpsGovernor(force)
     end
 end
 
-local function applyImmediateCaps()
-    if not LITE then return end
-    applyFastFlags()
-    enforceFpsGovernor(true)
-    pcall(function()
-        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
-        settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level01
-    end)
-    pcall(function()
-        local ugs = UserSettings():GetService("UserGameSettings")
-        ugs.MasterVolume = 0
-        ugs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
-    end)
-    if DISABLE_3D then
-        pcall(function() game:GetService("RunService"):Set3dRenderingEnabled(false) end)
-    end
-    pcall(function()
-        local ws = game:GetService("Workspace")
-        local lt = game:GetService("Lighting")
-        if sethiddenproperty then
-            pcall(sethiddenproperty, lt, "Technology", Enum.Technology.Compatibility)
-            pcall(sethiddenproperty, ws, "InterpolationThrottling", Enum.InterpolationThrottlingMode.Enabled)
-            pcall(sethiddenproperty, ws, "MeshPartHeadsAndAccessories", Enum.MeshPartHeadsAndAccessories.Disabled)
-        end
-    end)
-    pcall(function()
-        game:GetService("StarterGui"):SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
-    end)
-end
-
-applyImmediateCaps()
-
 task.spawn(function()
     if not game:IsLoaded() then
         game.Loaded:Wait()
     end
-    applyImmediateCaps()
-    task.wait(1.5)
+    task.wait(2.5)
 
     local Players = game:GetService("Players")
     local VirtualUser = game:GetService("VirtualUser")
@@ -337,14 +243,30 @@ task.spawn(function()
     local Workspace = game:GetService("Workspace")
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
     local SoundService = game:GetService("SoundService")
-    local TweenService = game:GetService("TweenService")
-    local Debris = game:GetService("Debris")
-    local CoreGuiSvc = game:GetService("CoreGui")
 
     local LocalPlayer = Players.LocalPlayer
     while not LocalPlayer do
         task.wait(0.5)
         LocalPlayer = Players.LocalPlayer
+    end
+
+    if LITE then
+        enforceFpsGovernor(true)
+        pcall(function()
+            settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+            settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level01
+        end)
+        pcall(function()
+            local ugs = UserSettings():GetService("UserGameSettings")
+            ugs.MasterVolume = 0
+            ugs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+        end)
+        if DISABLE_3D then
+            pcall(function() RunService:Set3dRenderingEnabled(false) end)
+        end
+        pcall(function()
+            game:GetService("StarterGui"):SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
+        end)
     end
 
     local USER_ID = tostring(LocalPlayer.UserId)
@@ -383,7 +305,6 @@ task.spawn(function()
 
     if LITE then
         task.spawn(function()
-            -- 1. Bật PotatoMode gốc của PS99
             pcall(function()
                 local lib = ReplicatedStorage:FindFirstChild("Library")
                 local varsInst = lib and (lib:FindFirstChild("Variables") or (lib:FindFirstChild("Client") and lib.Client:FindFirstChild("Variables")))
@@ -395,47 +316,6 @@ task.spawn(function()
                 end
             end)
 
-            -- 2. Rút gọn Tween & Debris hiệu ứng
-            if hookfunction and newcclosure and getgenv and not getgenv().__XUANTAM_TWEEN_HOOKED then
-                getgenv().__XUANTAM_TWEEN_HOOKED = true
-                pcall(function()
-                    local origCreate
-                    origCreate = hookfunction(TweenService.Create, newcclosure(function(self, obj, info, props, ...)
-                        if typeof(info) == "TweenInfo" and typeof(obj) == "Instance" then
-                            local skip = obj:IsA("ValueBase") or obj:IsA("Camera") or obj:IsA("Humanoid") or obj.Name == "HumanoidRootPart"
-                            local ch = Players.LocalPlayer and Players.LocalPlayer.Character
-                            if not skip and ch and (obj == ch or obj:IsDescendantOf(ch)) then skip = true end
-                            if not skip and obj:IsDescendantOf(CoreGuiSvc) then skip = true end
-                            if not skip and gethui then
-                                local okH, hui = pcall(gethui)
-                                if okH and typeof(hui) == "Instance" and obj:IsDescendantOf(hui) then skip = true end
-                            end
-                            if not skip and (info.Time > 0.01 or info.RepeatCount ~= 0) then
-                                info = TweenInfo.new(0.001, info.EasingStyle, info.EasingDirection, 0, false, 0)
-                            end
-                        end
-                        return origCreate(self, obj, info, props, ...)
-                    end))
-                end)
-                pcall(function()
-                    local origAddItem
-                    origAddItem = hookfunction(Debris.AddItem, newcclosure(function(self, item, lifetime, ...)
-                        if typeof(item) == "Instance" then
-                            local ch = Players.LocalPlayer and Players.LocalPlayer.Character
-                            local isLocalChar = ch and (item == ch or item:IsDescendantOf(ch))
-                            if not isLocalChar and (item:IsA("ParticleEmitter") or item:IsA("Sound")
-                                or item:IsA("Explosion") or item:IsA("BillboardGui") or item:IsA("SurfaceGui")
-                                or item:IsA("Beam") or item:IsA("Trail") or item:IsA("Light")) then
-                                local lt = tonumber(lifetime) or 0
-                                if lt > 0.05 then lifetime = 0.05 end
-                            end
-                        end
-                        return origAddItem(self, item, lifetime, ...)
-                    end))
-                end)
-            end
-
-            -- 3. Tắt LocalScript / RenderStepped / Remote VFX nhưng bảo vệ 100% logic farm/hatch
             local VISUAL_PATTERNS = {
                 "eggopeningfrontend", "egg opening", "guifx", "worldfx", "machine animations",
                 "vfx", "turkeyfx", "particle", "sound", "music", "ambient", "footstep",
@@ -550,7 +430,6 @@ task.spawn(function()
                 end)
             end
 
-            -- Giữ toàn bộ UI Hub/Eblans/Kaitun/Delta, chỉ tắt ScreenGui rác của Roblox/PS99
             local function isProtectedGui(sg)
                 local low = string.lower(sg.Name)
                 return low:find("xuantam", 1, true) ~= nil
@@ -604,21 +483,18 @@ task.spawn(function()
                 end
             end)
 
-            -- 4. Zero-closure O(1) Fast-Class Stripping (không cấp phát RAM thừa trong DescendantAdded)
             local STRIP_FAST = {
                 ParticleEmitter = true, Trail = true, Beam = true, Fire = true, Smoke = true, Sparkles = true,
                 Decal = true, Texture = true, Sound = true, BillboardGui = true, SurfaceGui = true,
                 PointLight = true, SpotLight = true, SurfaceLight = true, Explosion = true, Highlight = true,
                 SpecialMesh = true, MeshPart = true, Shirt = true, Pants = true, ShirtGraphic = true,
                 CharacterMesh = true, ViewportFrame = true, VideoFrame = true, Animator = true,
-                SurfaceAppearance = true, WrapLayer = true, WrapTarget = true,
             }
             local STRIP_INIT = {
                 Part = true, WedgePart = true, CornerWedgePart = true, TrussPart = true, UnionOperation = true,
             }
             for k, v in pairs(STRIP_FAST) do STRIP_INIT[k] = v end
 
-            local SA_PROPS = {"ColorMap", "MetalnessMap", "NormalMap", "RoughnessMap"}
             local function clearMeshTex(o) o.TextureID = "" end
             local function clearSpecTex(o) o.TextureId = "" end
 
@@ -649,10 +525,6 @@ task.spawn(function()
                     end
                 elseif cls == "SpecialMesh" then
                     pcall(clearSpecTex, o)
-                elseif cls == "SurfaceAppearance" and sethiddenproperty then
-                    for i = 1, 4 do
-                        pcall(sethiddenproperty, o, SA_PROPS[i], "")
-                    end
                 elseif cls == "Shirt" then
                     o.ShirtTemplate = ""
                 elseif cls == "Pants" then
@@ -677,7 +549,7 @@ task.spawn(function()
                         if plr ~= LocalPlayer and plr.Character then
                             for _, inst in ipairs(plr.Character:GetDescendants()) do
                                 if inst:IsA("Accessory") or inst:IsA("Hat") or inst:IsA("Shirt") or inst:IsA("Pants")
-                                    or inst:IsA("CharacterMesh") or inst:IsA("SurfaceAppearance") then
+                                    or inst:IsA("CharacterMesh") then
                                     pcall(inst.Destroy, inst)
                                 elseif inst:IsA("BasePart") then
                                     inst.Transparency = 1
@@ -686,7 +558,6 @@ task.spawn(function()
                         end
                     end
                 end)
-                -- Dọn mô hình trứng nở tồn đọng trong RAM
                 pcall(function()
                     local things = Workspace:FindFirstChild("__THINGS")
                     local re = things and things:FindFirstChild("RenderedEggs")
@@ -742,7 +613,6 @@ task.spawn(function()
         end)
     end
 
-    -- Heartbeat + Luau GC cuốn chiếu (giữ RAM gọn, không giật frame)
     local tickCount = 0
     while isCurrentRun() do
         tickCount = tickCount + 1
@@ -798,7 +668,7 @@ def build_lua_companion(cfg):
 
 
 def build_fflags_json(cfg):
-    flags = dict(HEADLESS_CLIENT_FFLAGS)
+    flags = dict(SAFE_CLIENT_FFLAGS)
     try:
         fps = max(5, min(60, int(cfg.get("fps_cap", 15))))
     except Exception:
@@ -808,7 +678,7 @@ def build_fflags_json(cfg):
 
 
 # ----------------------------------------------------------------------------
-# System helper (Container-Aware RAM + Zero-Lock statm + 1-shot Snapshot)
+# System helper
 # ----------------------------------------------------------------------------
 class SystemHelper:
     def __init__(self):
@@ -1012,7 +882,6 @@ class SystemHelper:
         return f"{short[:8]}{suf}" if suf and not short.endswith(nums[-1]) else short[:10]
 
     def snapshot(self, packages):
-        """1 lệnh su siêu nhẹ (<2ms): lấy PID + RSS/Private từ /proc/<pid>/statm (không khóa kernel) + HB."""
         pkg_grep = "|".join(re.escape(p) for p in packages)
         script = (
             "ps -A -o PID,RSS,ARGS 2>/dev/null || ps -o PID,RSS,NAME 2>/dev/null; "
@@ -1037,7 +906,6 @@ class SystemHelper:
             if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit():
                 res_p = int(parts[1])
                 shr_p = int(parts[2])
-                # 1 page = 4KB -> Private MB = (resident - shared) * 4 / 1024
                 priv_by_pid[parts[0]] = max(1, (max(0, res_p - shr_p) * 4) // 1024)
 
         stats = {p: {"pid": None, "rss_mb": 0} for p in packages}
@@ -1085,7 +953,7 @@ class SystemHelper:
 
 
 # ----------------------------------------------------------------------------
-# Optimizer (Safe Kernel + FFlags + Zero-Stall Audio/Telemetry Scheduling)
+# Optimizer (Tiered OOM + ZRAM Swap + Safe FFlags)
 # ----------------------------------------------------------------------------
 class SafeOptimizer:
     def __init__(self, sys_helper: SystemHelper):
@@ -1168,7 +1036,7 @@ class SafeOptimizer:
         return len(ae_dirs)
 
     def apply_system_tweaks(self, pkgs, cfg):
-        """Tinh chỉnh kernel giữ game trên RAM vật lý (swappiness=10), chống lag & Phantom Killer."""
+        """Bật swappiness=80 + page-cluster=0 để tận dụng ZRAM chống sập hàng loạt khi mở nhiều tab."""
         if not self.sys.has_root:
             return
         parts = [
@@ -1180,16 +1048,13 @@ class SafeOptimizer:
             "settings put global cached_apps_freezer disabled",
             "settings put global adaptive_battery_management_enabled 0",
             "echo 0 > /proc/sys/vm/page-cluster",
-            "echo 10 > /proc/sys/vm/swappiness",
-            "echo 60 > /proc/sys/vm/vfs_cache_pressure",
+            "echo 80 > /proc/sys/vm/swappiness",
+            "echo 100 > /proc/sys/vm/vfs_cache_pressure",
             "echo 0 > /proc/sys/vm/watermark_boost_factor",
-        ]
-        # Dọn sạch cgroup cũ từ v10.0 nếu còn tồn tại để mở lại full CPU
-        parts.append(
             "for cand in /dev/cpu /dev/cpuctl /sys/fs/cgroup/cpu; do "
             "  for d in \"$cand\"/xt_tab_*; do [ -d \"$d\" ] && rmdir \"$d\" 2>/dev/null || true; done; "
-            "done"
-        )
+            "done",
+        ]
         if cfg.get("disable_phantom_killer", True):
             parts += [
                 "settings put global settings_enable_monitor_phantom_procs false",
@@ -1209,7 +1074,6 @@ class SafeOptimizer:
         self.sys.run("command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock", root=False, timeout=4)
 
     def trim_background(self, deep=False):
-        """Chỉ tắt app nền rác; TUYỆT ĐỐI không reclaim trang bộ nhớ của game đang chạy (tránh giật page-fault)."""
         bloat = " ; ".join(
             f"if pidof {p} >/dev/null 2>&1; then (cmd activity force-stop {p} >/dev/null 2>&1 || am force-stop {p} >/dev/null 2>&1 || true); fi"
             for p in BLOAT_PACKAGES
@@ -1226,20 +1090,17 @@ class SafeOptimizer:
             )
         self.sys.run(cmd, root=True, timeout=12)
 
-    def protect_oom(self, pids):
-        if not self.sys.has_root or not pids:
+    def protect_oom_tiered(self, pid_adj_pairs):
+        """Phân tầng oom_score_adj: tab phụ có adj cao hơn tab chính để tránh sập toàn bộ khi thiếu RAM."""
+        if not self.sys.has_root or not pid_adj_pairs:
             return
-        ids = " ".join(str(int(p)) for p in pids)
-        cmd = (
-            f"for pid in {ids}; do "
-            "  [ -d \"/proc/$pid\" ] || continue; "
-            f"  echo {GAME_OOM_ADJ} > \"/proc/$pid/oom_score_adj\" 2>/dev/null || true; "
-            "done"
-        )
-        self.sys.run(cmd, root=True, timeout=5)
+        cmds = [
+            f"[ -d /proc/{int(pid)} ] && echo {int(adj)} > /proc/{int(pid)}/oom_score_adj 2>/dev/null || true"
+            for pid, adj in pid_adj_pairs
+        ]
+        self.sys.run(" ; ".join(cmds), root=True, timeout=5)
 
     def tune_idle_threads_only(self, pid):
-        """Chỉ hạ ưu tiên các luồng vô dụng (Audio/FMOD/Crashpad/Telemetry) — giữ nguyên Render/JIT/Worker ở mức chuẩn để không nghẽn khung hình."""
         if not self.sys.has_root or not pid:
             return
         cmd = (
@@ -1286,11 +1147,13 @@ class XuantamEngine:
                     saved = json.load(f)
                 merged = dict(DEFAULT_CONFIG)
                 merged.update(saved)
-                # Nâng cấp tự động các tham số gây lag từ v10.0
-                if saved.get("cpu_quota_pct") == 160:
-                    merged["cpu_quota_pct"] = 0
-                if saved.get("idle_fps_cap") == 8:
-                    merged["idle_fps_cap"] = 5
+                # Nâng cấp tự động thông số chống crash từ v10.0/v10.1
+                if saved.get("launch_gap", 55) < 45:
+                    merged["launch_gap"] = 55
+                if saved.get("tab_ram_mb", 1500) < 1400:
+                    merged["tab_ram_mb"] = 1500
+                if saved.get("ram_reserve_mb", 850) < 800:
+                    merged["ram_reserve_mb"] = 850
                 return merged
             except Exception:
                 pass
@@ -1330,8 +1193,11 @@ class XuantamEngine:
         sel = self.cfg.get("selected_packages", [])
         if sel:
             valid = [p for p in sel if p in all_pkgs]
-            return valid if valid else all_pkgs
-        return all_pkgs
+            pkgs = valid if valid else all_pkgs
+        else:
+            pkgs = all_pkgs
+        max_tabs = self.ci("max_tabs", 3, 1)
+        return pkgs[:max_tabs]
 
     def get_deep_url(self):
         vip = str(self.cfg.get("vip_server_link", "")).strip()
@@ -1370,7 +1236,7 @@ class XuantamEngine:
         now = time.time()
         if info["launch_at"]:
             return False
-        cd = min(300, self.ci("rejoin_cooldown", 25) * (2 ** min(info["streak"], 3)))
+        cd = min(300, self.ci("rejoin_cooldown", 30) * (2 ** min(info["streak"], 3)))
         if not force and info["last_rj"] and now - info["last_rj"] < cd:
             return False
         info["last_rj"] = now
@@ -1380,7 +1246,7 @@ class XuantamEngine:
         info["dc_seen"] = 0.0
         short = self.sys.short_name(pkg)
         if hard:
-            wait = self.ci("session_release_wait", 8)
+            wait = self.ci("session_release_wait", 10)
             self.log(f"{short}: {reason} -> đóng & chờ {wait}s nhả phiên server")
             self.sys.run(
                 f"am force-stop {pkg}; rm -rf /data/data/{pkg}/cache/http/* /data/data/{pkg}/code_cache/* 2>/dev/null || true",
@@ -1397,41 +1263,41 @@ class XuantamEngine:
 
     def expected_tab_mb(self):
         vals = sorted(i["rss_mb"] for i in self.instances.values()
-                      if i["state"] == "ONLINE" and i["rss_mb"] >= 450)
+                      if i["state"] == "ONLINE" and i["rss_mb"] >= 900)
         if vals:
-            return vals[len(vals) // 2]
-        return self.ci("tab_ram_mb", 1200, 400)
+            return max(vals[len(vals) // 2], self.ci("tab_ram_mb", 1500, 800))
+        return self.ci("tab_ram_mb", 1500, 800)
 
     def launch_allowed(self, pkg, now):
         if self.tab_cap is not None and now < self.cap_until and self.running_count >= self.tab_cap:
             return False, f"đang giới hạn {self.tab_cap} tab sau khi RAM cạn"
+        # Không mở tab mới khi tab trước vẫn đang nạp map (tránh chồng đỉnh RAM)
+        for p, i in self.instances.items():
+            if p != pkg and i["state"] in ("BOOTING", "LOADING", "JOINING", "CLOSING"):
+                return False, f"chờ {self.sys.short_name(p)} vào map ổn định"
         if not self.cfg.get("ram_gate", True):
             return True, ""
         tot, used, avail, pct, _ = self.sys.get_ram_info()
         if tot <= 0:
             return True, ""
         exp = self.expected_tab_mb()
-        pending = 0
-        for p, i in self.instances.items():
-            if p != pkg and i["state"] in ("BOOTING", "LOADING", "JOINING"):
-                pending += max(0, exp - i["rss_mb"])
-        need = exp + self.ci("ram_reserve_mb", 600)
-        if avail - pending < need:
-            return False, f"trống {avail}M, tab đang load sẽ ăn thêm {pending}M, cần {need}M"
+        need = exp + self.ci("ram_reserve_mb", 850)
+        if avail < need:
+            return False, f"trống {avail}M, cần tối thiểu {need}M"
         return True, ""
 
     def run_pending_launch(self, pkg, now):
         info = self.instances[pkg]
         if now < info["launch_at"]:
             return
-        if now - self.last_launch < self.ci("launch_gap", 20):
+        if now - self.last_launch < self.ci("launch_gap", 55):
             return
         ok, why = self.launch_allowed(pkg, now)
         if not ok:
             info["state"] = "WAIT-RAM"
             if now - info["wait_log"] > 90:
                 info["wait_log"] = now
-                self.log(f"{self.sys.short_name(pkg)}: chờ RAM ({why})")
+                self.log(f"{self.sys.short_name(pkg)}: tạm hoãn mở ({why})")
             return
         info["launch_at"] = 0.0
         info["launched_at"] = now
@@ -1481,13 +1347,13 @@ class XuantamEngine:
             self.schedule_relaunch(
                 pkg, hard=False,
                 reason="app đã tắt" if was_up else "app chưa chạy",
-                delay=self.ci("session_release_wait", 8) if was_up else 0,
+                delay=self.ci("session_release_wait", 10) if was_up else 0,
             )
             return None
 
         info["rss_mb"] = rss
         hb_to = self.ci("heartbeat_timeout", 60, 20)
-        hard_to = max(self.ci("hard_timeout", 110), hb_to + 30)
+        hard_to = max(self.ci("hard_timeout", 115), hb_to + 30)
         grace = self.ci("join_grace", 150)
         hb = hb_map.get(info["user_id"])
 
@@ -1554,26 +1420,29 @@ class XuantamEngine:
         return pid
 
     def protect_all(self, now, alive):
-        oom_list = []
-        for pkg, pid in alive.items():
+        # Phân tầng OOM: tab 1 (-650), tab 2 (-550), tab 3 (-450), tab 4+ (-200)
+        tiers = (-650, -550, -450, -200, -100)
+        oom_pairs = []
+        for idx, (pkg, pid) in enumerate(alive.items()):
             info = self.instances[pkg]
             if info["prot_pid"] != pid:
                 info.update(prot_pid=pid, prot_t=0.0, tune_n=0, tune_t=now)
             if now - info["prot_t"] >= 60:
-                oom_list.append(pid)
+                adj = tiers[min(idx, len(tiers) - 1)]
+                oom_pairs.append((pid, adj))
                 info["prot_t"] = now
             if info["tune_n"] < 2 and now - info["tune_t"] >= (25 if info["tune_n"] == 0 else 120):
                 self.opt.tune_idle_threads_only(pid)
                 info["tune_n"] += 1
                 info["tune_t"] = now
-        if oom_list:
-            self.opt.protect_oom(oom_list)
+        if oom_pairs:
+            self.opt.protect_oom_tiered(oom_pairs)
 
     def ram_guard(self, now, tot, avail, pct, proc):
         if tot <= 0:
             return
-        low = self.ci("ram_low_mb", 0) or max(300, int(tot * 0.08))
-        crit = self.ci("ram_critical_mb", 0) or max(250, int(tot * 0.04))
+        low = self.ci("ram_low_mb", 0) or max(450, int(tot * 0.09))
+        crit = self.ci("ram_critical_mb", 0) or max(320, int(tot * 0.05))
 
         if avail < low and now - self.last_panic >= 60:
             self.last_panic = now
@@ -1616,10 +1485,10 @@ class XuantamEngine:
         if tot and running:
             sum_priv = sum(i["rss_mb"] for i in running)
             avg = sum_priv // len(running)
-            overhead = max(700, used - sum_priv)
-            cap = max(1, int((tot - overhead - self.ci("ram_reserve_mb", 600)) / max(avg, 1)))
+            overhead = max(800, used - sum_priv)
+            cap = max(1, int((tot - overhead - self.ci("ram_reserve_mb", 850)) / max(avg, 1)))
             col = YLW if len(self.instances) > cap else D
-            L.append(f"{col}Tab TB ~{avg}M (Private) | sức chứa ước tính ~{cap} tab (cấu hình {len(self.instances)}){R}")
+            L.append(f"{col}Tab TB ~{avg}M | sức chứa an toàn ~{cap} tab (đang chạy {len(self.instances)}/{self.ci('max_tabs', 3)}){R}")
         if self.tab_cap is not None and time.time() < self.cap_until:
             L.append(f"{YLW}Đang giới hạn {self.tab_cap} tab do RAM cạn{R}")
         L.append("")
@@ -1653,8 +1522,8 @@ class XuantamEngine:
         except Exception:
             pass
 
-        print(f"{YLW}[*] PS99 v{VERSION}: gỡ bóp CPU, tối ưu RAM vật lý & nạp FFlags/Autoexecute "
-              f"(Lite: {'BẬT' if self.cfg.get('lite_mode', True) else 'TẮT'}, "
+        print(f"{YLW}[*] PS99 v{VERSION}: nạp chống crash dây chuyền, OOM phân tầng & ZRAM Swap "
+              f"(Tối đa: {self.ci('max_tabs', 3)} tab, "
               f"3D: {'TẮT' if self.cfg.get('disable_3d', True) else 'BẬT'}, "
               f"FPS: {self.cfg.get('fps_cap', 15)}->{self.cfg.get('idle_fps_cap', 5)})...{R}")
         pkgs = self.get_targets()
