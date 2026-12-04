@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-XUANTAM PS99 v10.2 - ANTI-CRASH & MULTI-TAB SAFE EDITION (PET SIMULATOR 99)
+XUANTAM PS99 v10.3 - ALL-CLONE & ANTI-CRASH EDITION (PET SIMULATOR 99)
 Chuyên cho Pet Sim 99 (place 8737899170, universe 3317771874) trên Cloud Phone 8GB RAM
 
-Sửa triệt để lỗi crash hàng loạt khi mở nhiều tab:
-- Phân tầng OOM (-650 / -550 / -450 / -200): quá tải RAM chỉ đóng 1 tab phụ, không bao giờ sập dây chuyền
-- Giãn nhịp mở tab (launch_gap=55s) + ngưỡng RAM sát thực tế (1500MB/tab) + max_tabs=3 (an toàn 8GB RAM)
-- Bật swappiness=80 + page-cluster=0 để tận dụng ZRAM/Swap chống OOM đột ngột
-- Gỡ FFlags gây crash OpenGL/Vulkan & chỉ tắt 3D sau khi game.Loaded hoàn tất
+Nâng cấp v10.3:
+- Mở TOÀN BỘ clone Roblox/Noka phát hiện được (max_tabs = 0)
+- Tự động nâng cấp file config cũ từ v10.2 (gỡ giới hạn 3 tab, hạ ram_reserve_mb=450MB)
+- Giãn nhịp mở từng tab (45s) + hạ Idle FPS về 4 sau 75s để giảm tải CPU khi chạy 4+ tab
+- Bật swappiness=100 tận dụng ZRAM/Swap 16GB + OOM phân tầng chống sập dây chuyền
 """
 
 import os
@@ -35,7 +35,7 @@ GRN = "\033[92m"
 YLW = "\033[93m"
 CYN = "\033[96m"
 
-VERSION = "10.2"
+VERSION = "10.3"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "xuantam_ps99_config.json")
 OLD_CONFIG_FILE = os.path.join(BASE_DIR, "xuantam_config.json")
@@ -52,24 +52,24 @@ DEFAULT_CONFIG = {
     "vip_server_link": "",
     "allowed_place_ids": [],
     "selected_packages": [],
-    "max_tabs": 3,                # 3 tab = ngưỡng ổn định nhất cho máy ảo 8GB RAM (đổi 4 nếu muốn ép 4 tab)
+    "max_tabs": 0,                # 0 = MỞ TẤT CẢ clone Roblox/Noka phát hiện được
     "check_interval": 10,
     "heartbeat_timeout": 60,
     "hard_timeout": 115,
     "join_grace": 150,
     "rejoin_cooldown": 30,
     "session_release_wait": 10,
-    "launch_gap": 55,             # chờ tab trước load xong map rồi mới mở tab tiếp theo
+    "launch_gap": 45,             # mở giãn 45s/tab để tab trước ổn định rồi mới mở tab sau
     "auto_clean_ram_min": 5,
     "ram_gate": True,
-    "tab_ram_mb": 1500,           # mức RAM thực tế mỗi tab Noka + PS99 + Hub
-    "ram_reserve_mb": 850,        # giữ trống tối thiểu 850MB để không sập GPU/System
+    "tab_ram_mb": 1450,
+    "ram_reserve_mb": 450,        # ngưỡng dự phòng vừa đủ để mở trọn vẹn 4 tab trên 8GB RAM
     "ram_low_mb": 0,
     "ram_critical_mb": 0,
     "rss_restart_mb": 2500,
     "lite_mode": True,
-    "fps_cap": 15,
-    "idle_fps_cap": 5,
+    "fps_cap": 12,
+    "idle_fps_cap": 4,
     "disable_3d": True,
     "disable_phantom_killer": True,
 }
@@ -104,7 +104,6 @@ HB_SCRIPT = (
     "done"
 )
 
-# Chỉ giữ các FFlags đã kiểm chứng ổn định trên Mobile GPU (loại bỏ các cờ gây segfault)
 SAFE_CLIENT_FFLAGS = {
     "FFlagDisablePostFx": "True",
     "DFFlagTextureQualityOverrideEnabled": "True",
@@ -173,9 +172,9 @@ def enforce_single_instance():
 
 
 # ----------------------------------------------------------------------------
-# Lua companion v10.2 (Crash-Safe Headless + Heartbeat + Disconnect Detect)
+# Lua companion v10.3 (Low-CPU 4 FPS Idle + Crash-Safe Headless + Heartbeat)
 # ----------------------------------------------------------------------------
-LUA_TEMPLATE = r"""-- [[ XUANTAM PS99 v10.2 - CRASH-SAFE HEADLESS + HEARTBEAT ]]
+LUA_TEMPLATE = r"""-- [[ XUANTAM PS99 v10.3 - ALL-CLONE LOW-CPU HEADLESS + HEARTBEAT ]]
 local LITE = __LITE__
 local FPS_CAP = __FPS__
 local IDLE_FPS_CAP = __IDLE_FPS__
@@ -190,7 +189,7 @@ local function isCurrentRun()
     return (not getgenv) or (getgenv().__XUANTAM_HEADLESS_RUN == RUN_ID)
 end
 
-local fpsBoostUntil = os.clock() + 120
+local fpsBoostUntil = os.clock() + 75
 local function currentFpsCap()
     if IDLE_FPS_CAP >= FPS_CAP or os.clock() < fpsBoostUntil then
         return FPS_CAP
@@ -294,7 +293,7 @@ task.spawn(function()
     pcall(function()
         LocalPlayer.OnTeleport:Connect(function(tpState)
             if tpState == Enum.TeleportState.Started or tpState == Enum.TeleportState.InProgress then
-                fpsBoostUntil = os.clock() + 80
+                fpsBoostUntil = os.clock() + 65
                 enforceFpsGovernor(true)
                 if LITE and DISABLE_3D then
                     pcall(function() RunService:Set3dRenderingEnabled(false) end)
@@ -651,13 +650,13 @@ end)
 
 def build_lua_companion(cfg):
     try:
-        fps = max(5, min(60, int(cfg.get("fps_cap", 15))))
+        fps = max(5, min(60, int(cfg.get("fps_cap", 12))))
     except Exception:
-        fps = 15
+        fps = 12
     try:
-        idle_fps = max(3, min(fps, int(cfg.get("idle_fps_cap", 5))))
+        idle_fps = max(3, min(fps, int(cfg.get("idle_fps_cap", 4))))
     except Exception:
-        idle_fps = min(fps, 5)
+        idle_fps = min(fps, 4)
     return (
         LUA_TEMPLATE
         .replace("__LITE__", "true" if cfg.get("lite_mode", True) else "false")
@@ -670,9 +669,9 @@ def build_lua_companion(cfg):
 def build_fflags_json(cfg):
     flags = dict(SAFE_CLIENT_FFLAGS)
     try:
-        fps = max(5, min(60, int(cfg.get("fps_cap", 15))))
+        fps = max(5, min(60, int(cfg.get("fps_cap", 12))))
     except Exception:
-        fps = 15
+        fps = 12
     flags["DFIntTaskSchedulerTargetFps"] = str(fps)
     return json.dumps(flags, indent=2) + "\n"
 
@@ -953,7 +952,7 @@ class SystemHelper:
 
 
 # ----------------------------------------------------------------------------
-# Optimizer (Tiered OOM + ZRAM Swap + Safe FFlags)
+# Optimizer (Tiered OOM + Aggressive ZRAM Swap + Safe FFlags)
 # ----------------------------------------------------------------------------
 class SafeOptimizer:
     def __init__(self, sys_helper: SystemHelper):
@@ -1036,7 +1035,6 @@ class SafeOptimizer:
         return len(ae_dirs)
 
     def apply_system_tweaks(self, pkgs, cfg):
-        """Bật swappiness=80 + page-cluster=0 để tận dụng ZRAM chống sập hàng loạt khi mở nhiều tab."""
         if not self.sys.has_root:
             return
         parts = [
@@ -1048,7 +1046,7 @@ class SafeOptimizer:
             "settings put global cached_apps_freezer disabled",
             "settings put global adaptive_battery_management_enabled 0",
             "echo 0 > /proc/sys/vm/page-cluster",
-            "echo 80 > /proc/sys/vm/swappiness",
+            "echo 100 > /proc/sys/vm/swappiness",
             "echo 100 > /proc/sys/vm/vfs_cache_pressure",
             "echo 0 > /proc/sys/vm/watermark_boost_factor",
             "for cand in /dev/cpu /dev/cpuctl /sys/fs/cgroup/cpu; do "
@@ -1091,7 +1089,6 @@ class SafeOptimizer:
         self.sys.run(cmd, root=True, timeout=12)
 
     def protect_oom_tiered(self, pid_adj_pairs):
-        """Phân tầng oom_score_adj: tab phụ có adj cao hơn tab chính để tránh sập toàn bộ khi thiếu RAM."""
         if not self.sys.has_root or not pid_adj_pairs:
             return
         cmds = [
@@ -1147,13 +1144,19 @@ class XuantamEngine:
                     saved = json.load(f)
                 merged = dict(DEFAULT_CONFIG)
                 merged.update(saved)
-                # Nâng cấp tự động thông số chống crash từ v10.0/v10.1
-                if saved.get("launch_gap", 55) < 45:
-                    merged["launch_gap"] = 55
-                if saved.get("tab_ram_mb", 1500) < 1400:
-                    merged["tab_ram_mb"] = 1500
-                if saved.get("ram_reserve_mb", 850) < 800:
-                    merged["ram_reserve_mb"] = 850
+                changed = False
+                # Gỡ giới hạn 3 tab từ v10.2 để mở toàn bộ clone
+                if saved.get("max_tabs") == 3:
+                    merged["max_tabs"] = 0
+                    changed = True
+                if saved.get("ram_reserve_mb", 450) >= 800:
+                    merged["ram_reserve_mb"] = 450
+                    changed = True
+                if saved.get("launch_gap", 45) > 50 or saved.get("launch_gap", 45) < 35:
+                    merged["launch_gap"] = 45
+                    changed = True
+                if changed:
+                    self.save_config(merged)
                 return merged
             except Exception:
                 pass
@@ -1196,8 +1199,8 @@ class XuantamEngine:
             pkgs = valid if valid else all_pkgs
         else:
             pkgs = all_pkgs
-        max_tabs = self.ci("max_tabs", 3, 1)
-        return pkgs[:max_tabs]
+        max_tabs = self.ci("max_tabs", 0, 0)
+        return pkgs[:max_tabs] if max_tabs > 0 else pkgs
 
     def get_deep_url(self):
         vip = str(self.cfg.get("vip_server_link", "")).strip()
@@ -1265,13 +1268,12 @@ class XuantamEngine:
         vals = sorted(i["rss_mb"] for i in self.instances.values()
                       if i["state"] == "ONLINE" and i["rss_mb"] >= 900)
         if vals:
-            return max(vals[len(vals) // 2], self.ci("tab_ram_mb", 1500, 800))
-        return self.ci("tab_ram_mb", 1500, 800)
+            return max(vals[len(vals) // 2], self.ci("tab_ram_mb", 1450, 800))
+        return self.ci("tab_ram_mb", 1450, 800)
 
     def launch_allowed(self, pkg, now):
         if self.tab_cap is not None and now < self.cap_until and self.running_count >= self.tab_cap:
             return False, f"đang giới hạn {self.tab_cap} tab sau khi RAM cạn"
-        # Không mở tab mới khi tab trước vẫn đang nạp map (tránh chồng đỉnh RAM)
         for p, i in self.instances.items():
             if p != pkg and i["state"] in ("BOOTING", "LOADING", "JOINING", "CLOSING"):
                 return False, f"chờ {self.sys.short_name(p)} vào map ổn định"
@@ -1281,7 +1283,7 @@ class XuantamEngine:
         if tot <= 0:
             return True, ""
         exp = self.expected_tab_mb()
-        need = exp + self.ci("ram_reserve_mb", 850)
+        need = exp + self.ci("ram_reserve_mb", 450)
         if avail < need:
             return False, f"trống {avail}M, cần tối thiểu {need}M"
         return True, ""
@@ -1290,7 +1292,7 @@ class XuantamEngine:
         info = self.instances[pkg]
         if now < info["launch_at"]:
             return
-        if now - self.last_launch < self.ci("launch_gap", 55):
+        if now - self.last_launch < self.ci("launch_gap", 45):
             return
         ok, why = self.launch_allowed(pkg, now)
         if not ok:
@@ -1420,8 +1422,7 @@ class XuantamEngine:
         return pid
 
     def protect_all(self, now, alive):
-        # Phân tầng OOM: tab 1 (-650), tab 2 (-550), tab 3 (-450), tab 4+ (-200)
-        tiers = (-650, -550, -450, -200, -100)
+        tiers = (-650, -550, -450, -250, -150, -50)
         oom_pairs = []
         for idx, (pkg, pid) in enumerate(alive.items()):
             info = self.instances[pkg]
@@ -1441,8 +1442,8 @@ class XuantamEngine:
     def ram_guard(self, now, tot, avail, pct, proc):
         if tot <= 0:
             return
-        low = self.ci("ram_low_mb", 0) or max(450, int(tot * 0.09))
-        crit = self.ci("ram_critical_mb", 0) or max(320, int(tot * 0.05))
+        low = self.ci("ram_low_mb", 0) or max(350, int(tot * 0.06))
+        crit = self.ci("ram_critical_mb", 0) or max(220, int(tot * 0.035))
 
         if avail < low and now - self.last_panic >= 60:
             self.last_panic = now
@@ -1453,7 +1454,7 @@ class XuantamEngine:
             m = self.ci("auto_clean_ram_min", 5)
             if m > 0 and now - self.last_clean >= m * 60:
                 self.last_clean = now
-                self.opt.trim_background(deep=(pct >= 85.0))
+                self.opt.trim_background(deep=(pct >= 88.0))
 
         self.crit_hits = self.crit_hits + 1 if avail < crit else 0
         if self.crit_hits >= 2 and now - self.last_sacrifice >= 120:
@@ -1463,9 +1464,9 @@ class XuantamEngine:
                 self.last_sacrifice = now
                 self.crit_hits = 0
                 self.tab_cap = len(alive) - 1
-                self.cap_until = now + 1800
-                self.log(f"RAM cạn ({avail}M) -> đóng {self.sys.short_name(victim)} "
-                         f"({alive[victim]['rss_mb']}M), hạ còn {self.tab_cap} tab trong 30 phút")
+                self.cap_until = now + 900
+                self.log(f"RAM cạn ({avail}M) -> đóng tạm {self.sys.short_name(victim)} "
+                         f"({alive[victim]['rss_mb']}M), thử mở lại sau 15 phút")
                 self.schedule_relaunch(victim, hard=True, reason="RAM cạn", force=True)
 
     def render(self):
@@ -1474,23 +1475,25 @@ class XuantamEngine:
         up = int(time.time() - self.start_time)
         h, m, s = up // 3600, (up % 3600) // 60, up % 60
         rt = f"{GRN}ROOT{R}" if self.sys.has_root else f"{RED}NO-ROOT{R}"
-        rc = GRN if pct < 80 else (YLW if pct < 90 else RED)
+        rc = GRN if pct < 82 else (YLW if pct < 92 else RED)
 
         L = [
             f"{CYN}{B}XUANTAM PS99 v{VERSION}{R} [{rt}] | {h:02d}:{m:02d}:{s:02d}",
             f"RAM:{rc}{used}/{tot}M ({pct}%){R} | Trống:{CYN}{avail}M{R} | Swap:{D}{swap_free}M{R} | CPU:{YLW}{cpu}{R}",
         ]
 
+        total_targets = len(self.instances)
+        online_now = sum(1 for i in self.instances.values() if i["rss_mb"] > 0)
         running = [i for i in self.instances.values() if i["rss_mb"] > 0]
         if tot and running:
             sum_priv = sum(i["rss_mb"] for i in running)
             avg = sum_priv // len(running)
-            overhead = max(800, used - sum_priv)
-            cap = max(1, int((tot - overhead - self.ci("ram_reserve_mb", 850)) / max(avg, 1)))
-            col = YLW if len(self.instances) > cap else D
-            L.append(f"{col}Tab TB ~{avg}M | sức chứa an toàn ~{cap} tab (đang chạy {len(self.instances)}/{self.ci('max_tabs', 3)}){R}")
+            overhead = max(700, used - sum_priv)
+            cap = max(1, int((tot - overhead - self.ci("ram_reserve_mb", 450)) / max(avg, 1)))
+            col = YLW if total_targets > cap else D
+            L.append(f"{col}Tab TB ~{avg}M | mở ALL: {online_now}/{total_targets} clone (sức chứa ~{cap} tab){R}")
         if self.tab_cap is not None and time.time() < self.cap_until:
-            L.append(f"{YLW}Đang giới hạn {self.tab_cap} tab do RAM cạn{R}")
+            L.append(f"{YLW}Đang giới hạn tạm {self.tab_cap} tab do RAM cạn{R}")
         L.append("")
 
         for pkg, info in self.instances.items():
@@ -1522,11 +1525,10 @@ class XuantamEngine:
         except Exception:
             pass
 
-        print(f"{YLW}[*] PS99 v{VERSION}: nạp chống crash dây chuyền, OOM phân tầng & ZRAM Swap "
-              f"(Tối đa: {self.ci('max_tabs', 3)} tab, "
-              f"3D: {'TẮT' if self.cfg.get('disable_3d', True) else 'BẬT'}, "
-              f"FPS: {self.cfg.get('fps_cap', 15)}->{self.cfg.get('idle_fps_cap', 5)})...{R}")
         pkgs = self.get_targets()
+        print(f"{YLW}[*] PS99 v{VERSION}: nạp chế độ mở ALL CLONE ({len(pkgs)} clone), ZRAM Swap & OOM phân tầng "
+              f"(3D: {'TẮT' if self.cfg.get('disable_3d', True) else 'BẬT'}, "
+              f"FPS: {self.cfg.get('fps_cap', 12)}->{self.cfg.get('idle_fps_cap', 4)})...{R}")
         if not pkgs:
             print(f"{RED}[!] Không tìm thấy Roblox/Clone nào. Kiểm tra quyền Root (su).{R}")
             return
