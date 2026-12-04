@@ -2,14 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  XUANTAM HUB - TOOL REJOIN & SIÊU TỐI ƯU v3.2 (ULTRA-POTATO EDITION)
-  - Quét TOÀN BỘ Roblox & mọi bản Clone (Noka, Zam, AppCloner, VNG, v.v.)
-    bằng chữ ký nhân game (libroblox.so / appData)
-  - Siêu tối ưu giảm lag 4 tầng:
-      1. Dynamic FPS Cap (8 FPS khi bật Màn Đen AFK -> giảm 70% CPU/GPU)
-      2. FFlags Ultra-Potato (tắt bóng, vân bề mặt, nước, telemetry, giảm RAM)
-      3. Lua Deep Stripper (tắt CoreGui, âm thanh, hiệu ứng, batch xử lý spawn)
-      4. Watchdog siêu nhẹ (os.nice(10), gộp lệnh ps, cache UserId, dọn RAM)
+  XUANTAM HUB - TOOL REJOIN & SIÊU TỐI ƯU RAM/CPU v3.5 (NO-AUTOEXEC EDITION)
+- Quét TOÀN BỘ Roblox & mọi bản Clone (Noka, Zam, Delta, VNG, AppCloner...)
+- Hoàn toàn KHÔNG đụng vào Autoexecute (bạn tự tiêm script qua Executor)
+- Siêu tối ưu hệ thống 4 tầng:
+  1. Hard-link Deduplicate thư viện .so/.vdex giữa các clone (tiết kiệm hàng trăm MB RAM)
+  2. Thread-level CPU Tuning (ép âm thanh/telemetry về idle, hạ đồ họa, giữ nguyên Worker)
+  3. Kernel VM & Memory Reclaim (khóa oom_score_adj -900, dọn file cache, ép app nền)
+  4. FFlags Ultra-Potato (tắt bóng, vân bề mặt, telemetry, giới hạn FPS gốc)
 ================================================================================
 """
 
@@ -18,13 +18,12 @@ import sys
 import re
 import time
 import json
+import shlex
 import threading
 import subprocess
 import urllib.request
-import urllib.error
 from datetime import datetime
 
-# Hạ ưu tiên CPU của tiến trình Python Watchdog để nhường toàn bộ CPU cho Roblox
 try:
     os.nice(10)
 except Exception:
@@ -56,22 +55,20 @@ DEFAULT_PLACE_ID = "8737899170"  # Pet Simulator 99
 
 DEFAULT_CONFIG = {
     "tool_name": "XUANTAM HUB REJOIN",
-    "version": "3.2",
+    "version": "3.5",
     "place_id": DEFAULT_PLACE_ID,
     "vip_server_link": "",
-    "selected_packages": [],          # Rỗng = mở TẤT CẢ Roblox & mọi bản Clone tìm thấy
-    "check_interval": 8,              # Chu kỳ quét 8s giúp giảm tải CPU tối đa
-    "heartbeat_timeout": 60,          # Quá 60s không có nhịp tim Lua -> Rejoin
-    "launch_delay": 8,                # Giãn cách mở từng tab 8s chống nghẽn CPU máy ảo
-    "rejoin_cooldown": 30,            # Chống spam rejoin liên tục
+    "selected_packages": [],
+    "check_interval": 10,
+    "launch_delay": 8,
+    "rejoin_cooldown": 35,
     "lag_fix": {
-        "apply_fflags": True,         # Ghi ClientAppSettings.json siêu nhẹ
-        "optimize_android": True,     # Tắt animation, giới hạn tiến trình nền, dọn cache
-        "auto_clean_ram_min": 10,     # Tự động dọn RAM mỗi 10 phút
-        "lua_fix_lag": True,          # Xóa hiệu ứng, tắt âm thanh, tắt CoreGui thừa
-        "lua_black_screen": True,     # Bật màn hình đen AFK tiết kiệm GPU
-        "afk_fps_cap": 8,             # Giới hạn FPS khi bật Màn Đen (8 FPS cực nhẹ máy)
-        "active_fps_cap": 24          # Giới hạn FPS khi tắt Màn Đen để thao tác
+        "apply_fflags": True,
+        "dedup_libs": True,
+        "optimize_kernel": True,
+        "thread_cpu_tune": True,
+        "auto_clean_ram_min": 8,
+        "target_fps_cap": 15
     },
     "web_api": {
         "enabled": False,
@@ -81,6 +78,18 @@ DEFAULT_CONFIG = {
         "push_interval": 20
     }
 }
+
+BLOAT_PACKAGES = (
+    "com.android.vending",
+    "com.google.android.apps.photos",
+    "com.google.android.youtube",
+    "com.google.android.gm",
+    "com.google.android.videos",
+    "com.google.android.music",
+    "com.google.android.apps.docs",
+    "com.google.android.apps.turbo",
+    "com.google.android.feedback",
+)
 
 # ==============================================================================
 # BỘ FFLAGS ULTRA-POTATO (ÉP ĐỒ HỌA THẤP NHẤT + TẮT TELEMETRY + GIẢM NGỐN RAM)
@@ -126,285 +135,6 @@ ULTRA_POTATO_FFLAGS = {
 }
 
 # ==============================================================================
-# SCRIPT LUA SIÊU TỐI ƯU TIÊM VÀO EXECUTOR (FPS CAP + BATCH STRIP + DARK AFK)
-# ==============================================================================
-def build_lua_payload(enable_fix_lag=True, enable_black_screen=True, afk_fps=8, active_fps=24):
-    fix_lag_flag = "true" if enable_fix_lag else "false"
-    black_screen_flag = "true" if enable_black_screen else "false"
-    afk_fps_val = max(3, min(30, int(afk_fps)))
-    active_fps_val = max(10, min(60, int(active_fps)))
-
-    return f"""-- [[ XUANTAM HUB REJOIN - ULTRA-POTATO COMPANION v3.2 ]]
-repeat task.wait(0.5) until game:IsLoaded()
-
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local Lighting = game:GetService("Lighting")
-local StarterGui = game:GetService("StarterGui")
-local VirtualUser = game:GetService("VirtualUser")
-local TeleportService = game:GetService("TeleportService")
-local GuiService = game:GetService("GuiService")
-local Stats = game:GetService("Stats")
-local HttpService = game:GetService("HttpService")
-
-local LocalPlayer = Players.LocalPlayer
-while not LocalPlayer do
-    task.wait(0.5)
-    LocalPlayer = Players.LocalPlayer
-end
-
-local ENABLE_FIX_LAG = {fix_lag_flag}
-local ENABLE_BLACK_SCREEN = {black_screen_flag}
-local AFK_FPS_CAP = {afk_fps_val}
-local ACTIVE_FPS_CAP = {active_fps_val}
-
-local USER_ID = tostring(LocalPlayer.UserId)
-local HB_FILE = "xuantam_hb_" .. USER_ID .. ".json"
-local isBlackOn = ENABLE_BLACK_SCREEN
-
-local function applyFpsCap(targetFps)
-    pcall(function()
-        if setfpscap then
-            setfpscap(targetFps)
-        end
-    end)
-end
-
--- Áp dụng giới hạn FPS ngay khi vào game
-applyFpsCap(isBlackOn and AFK_FPS_CAP or ACTIVE_FPS_CAP)
-
--- 1. CHỐNG AFK 20 PHÚT
-pcall(function()
-    LocalPlayer.Idled:Connect(function()
-        VirtualUser:CaptureController()
-        VirtualUser:ClickButton2(Vector2.new(0, 0))
-    end)
-end)
-
--- 2. TỰ ĐỘNG RECONNECT KHI MẤT KẾT NỐI / BỊ KICK
-pcall(function()
-    GuiService.ErrorMessageChanged:Connect(function()
-        task.wait(2)
-        pcall(function()
-            TeleportService:Teleport(game.PlaceId, LocalPlayer)
-        end)
-    end)
-end)
-
--- 3. SIÊU FIX LAG TẬN GỐC (TẮT ÂM THANH, COREGUI, ĐỒ HỌA & GOM NHÓM XỬ LÝ SPAWN)
-local function applyUltraPotatoFixLag()
-    if not ENABLE_FIX_LAG then return end
-
-    pcall(function()
-        StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
-    end)
-    pcall(function()
-        UserSettings():GetService("UserGameSettings").MasterVolume = 0
-        UserSettings():GetService("UserGameSettings").SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
-        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
-    end)
-
-    pcall(function()
-        Lighting.GlobalShadows = false
-        Lighting.FogEnd = 9e9
-        Lighting.Brightness = 0
-        Lighting.EnvironmentDiffuseScale = 0
-        Lighting.EnvironmentSpecularScale = 0
-        for _, v in ipairs(Lighting:GetChildren()) do
-            if v:IsA("PostEffect") or v:IsA("Sky") or v:IsA("Atmosphere") or v:IsA("Clouds") then
-                pcall(function() v.Enabled = false end)
-                pcall(function() v:Destroy() end)
-            end
-        end
-    end)
-
-    pcall(function()
-        local terrain = workspace:FindFirstChildOfClass("Terrain")
-        if terrain then
-            terrain.WaterWaveSize = 0
-            terrain.WaterWaveSpeed = 0
-            terrain.WaterReflectance = 0
-            terrain.WaterTransparency = 1
-            terrain.Decoration = false
-        end
-    end)
-
-    local function stripObject(obj)
-        if not obj or not obj.Parent then return end
-        pcall(function()
-            if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam")
-               or obj:IsA("Smoke") or obj:IsA("Fire") or obj:IsA("Sparkles") or obj:IsA("Highlight") then
-                obj.Enabled = false
-            elseif obj:IsA("BasePart") then
-                obj.Material = Enum.Material.SmoothPlastic
-                obj.Reflectance = 0
-                obj.CastShadow = false
-                if obj:IsA("MeshPart") then
-                    obj.TextureID = ""
-                    obj.RenderFidelity = Enum.RenderFidelity.Performance
-                end
-            elseif obj:IsA("Decal") or obj:IsA("Texture") then
-                obj.Transparency = 1
-            elseif obj:IsA("SpecialMesh") then
-                obj.TextureId = ""
-            elseif obj:IsA("Shirt") or obj:IsA("Pants") or obj:IsA("ShirtGraphic") then
-                obj:Destroy()
-            elseif obj:IsA("Sound") then
-                obj.Volume = 0
-                obj:Stop()
-            end
-        end)
-    end
-
-    task.spawn(function()
-        local allDesc = workspace:GetDescendants()
-        for i = 1, #allDesc do
-            stripObject(allDesc[i])
-            if i % 250 == 0 then
-                task.wait()
-            end
-        end
-    end)
-
-    local pendingQueue = {{}}
-    workspace.DescendantAdded:Connect(function(desc)
-        pendingQueue[#pendingQueue + 1] = desc
-    end)
-
-    task.spawn(function()
-        while task.wait(0.25) do
-            if #pendingQueue > 0 then
-                local batch = pendingQueue
-                pendingQueue = {{}}
-                for i = 1, #batch do
-                    stripObject(batch[i])
-                    if i % 150 == 0 then
-                        task.wait()
-                    end
-                end
-            end
-        end
-    end)
-end
-
-task.spawn(applyUltraPotatoFixLag)
-
--- 4. MÀN HÌNH ĐEN CHỮ TRẮNG SIÊU NHẸ (TỰ ĐỘNG ÉP FPS XUỐNG 8 KHI BẬT)
-local function setupDarkOverlay()
-    pcall(function()
-        local parentGui = (gethui and gethui()) or game:GetService("CoreGui")
-        if parentGui:FindFirstChild("XuantamDarkAFK") then
-            parentGui.XuantamDarkAFK:Destroy()
-        end
-
-        local sg = Instance.new("ScreenGui")
-        sg.Name = "XuantamDarkAFK"
-        sg.ResetOnSpawn = false
-        sg.IgnoreGuiInset = true
-        sg.DisplayOrder = 999999
-        sg.Parent = parentGui
-
-        local bg = Instance.new("Frame")
-        bg.Name = "BlackCover"
-        bg.Size = UDim2.new(1, 0, 1, 0)
-        bg.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-        bg.BorderSizePixel = 0
-        bg.Visible = isBlackOn
-        bg.Parent = sg
-
-        local infoLabel = Instance.new("TextLabel")
-        infoLabel.Name = "StatusText"
-        infoLabel.Size = UDim2.new(0.92, 0, 0.38, 0)
-        infoLabel.Position = UDim2.new(0.04, 0, 0.30, 0)
-        infoLabel.BackgroundTransparency = 1
-        infoLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
-        infoLabel.Font = Enum.Font.Code
-        infoLabel.TextSize = 15
-        infoLabel.TextWrapped = true
-        infoLabel.Text = "XUANTAM HUB v3.2 (ULTRA-POTATO)\\nĐang khởi tạo..."
-        infoLabel.Parent = bg
-
-        local toggleBtn = Instance.new("TextButton")
-        toggleBtn.Name = "ToggleDarkBtn"
-        toggleBtn.Size = UDim2.new(0, 130, 0, 28)
-        toggleBtn.Position = UDim2.new(0, 8, 0, 38)
-        toggleBtn.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
-        toggleBtn.BorderColor3 = Color3.fromRGB(85, 85, 85)
-        toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-        toggleBtn.Font = Enum.Font.Code
-        toggleBtn.TextSize = 12
-        toggleBtn.Text = isBlackOn and ("[Màn Đen: ON " .. AFK_FPS_CAP .. "FPS]") or "[Màn Đen: OFF]"
-        toggleBtn.Parent = sg
-
-        local function syncRenderState()
-            bg.Visible = isBlackOn
-            toggleBtn.Text = isBlackOn and ("[Màn Đen: ON " .. AFK_FPS_CAP .. "FPS]") or "[Màn Đen: OFF]"
-            applyFpsCap(isBlackOn and AFK_FPS_CAP or ACTIVE_FPS_CAP)
-            pcall(function()
-                RunService:Set3dRenderingEnabled(not isBlackOn)
-            end)
-        end
-
-        toggleBtn.MouseButton1Click:Connect(function()
-            isBlackOn = not isBlackOn
-            syncRenderState()
-        end)
-
-        syncRenderState()
-
-        task.spawn(function()
-            local startTick = os.time()
-            while true do
-                local elapsed = os.time() - startTick
-                local h = math.floor(elapsed / 3600)
-                local m = math.floor((elapsed % 3600) / 60)
-                local s = elapsed % 60
-
-                local fpsNow = 0
-                pcall(function()
-                    fpsNow = math.floor(workspace:GetRealPhysicsFPS())
-                end)
-                if fpsNow <= 0 then
-                    fpsNow = isBlackOn and AFK_FPS_CAP or ACTIVE_FPS_CAP
-                end
-
-                local pingNow = 0
-                pcall(function()
-                    pingNow = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue())
-                end)
-
-                if isBlackOn then
-                    infoLabel.Text = string.format(
-                        "XUANTAM HUB v3.2 [SIÊU TỐI ƯU]\\nAcc: %s (%s)\\nFPS Cap: %d | Ping: %dms\\nTreo máy: %02d:%02d:%02d",
-                        LocalPlayer.Name, USER_ID, fpsNow, pingNow, h, m, s
-                    )
-                end
-
-                pcall(function()
-                    if writefile then
-                        local payload = {{
-                            user_id = USER_ID,
-                            username = LocalPlayer.Name,
-                            place_id = tostring(game.PlaceId),
-                            job_id = tostring(game.JobId),
-                            fps = fpsNow,
-                            ping = pingNow,
-                            timestamp = os.time()
-                        }}
-                        writefile(HB_FILE, HttpService:JSONEncode(payload))
-                    end
-                end)
-
-                task.wait(5)
-            end
-        end)
-    end)
-end
-
-task.spawn(setupDarkOverlay)
-"""
-
-# ==============================================================================
 # LỚP HỆ THỐNG & QUÉT TẤT CẢ ROBLOX CLONE BẰNG CHỮ KÝ NHÂN GAME
 # ==============================================================================
 class SystemHelper:
@@ -427,7 +157,7 @@ class SystemHelper:
         except Exception:
             return False
 
-    def run(self, cmd, root=True, timeout=10):
+    def run(self, cmd, root=True, timeout=12):
         try:
             if self.is_uid0 or not root or not self.has_root:
                 proc = subprocess.run(
@@ -473,17 +203,12 @@ class SystemHelper:
             return 0.0
 
     def detect_all_roblox_clones(self):
-        """
-        Quét TOÀN BỘ Roblox & mọi bản Clone bất kể tên gói (Noka, Zam, AppCloner, VNG, Parallel...):
-        1. Quét theo từ khóa tên gói phổ biến
-        2. Quét chữ ký thư viện gốc 'libroblox.so' trong /data/app & /data/data
-        3. Quét thư mục dữ liệu '/data/data/*/files/appData' đặc trưng của Roblox
-        """
         packages = set()
         keywords = (
             "roblox", "noka", "delta", "codex", "fluxus", "arceus",
             "hydrogen", "vega", "krnl", "trigon", "evon", "zam"
         )
+        excluded = ("termux", "vmos", "redfinger", "ugphone", "cloudphone", "repair")
 
         scan_script = """
         pm list packages 2>/dev/null
@@ -509,7 +234,7 @@ class SystemHelper:
                 if section == "PKG":
                     pkg = line.replace("package:", "").strip()
                     low = pkg.lower()
-                    if any(k in low for k in keywords):
+                    if any(k in low for k in keywords) and not any(x in low for x in excluded):
                         packages.add(pkg)
                 elif section == "LIB":
                     for part in line.split("/"):
@@ -541,25 +266,26 @@ class SystemHelper:
         short = pkg.split(".")[-1]
         return f"{short[:10]}{suffix}" if suffix and not short.endswith(nums[-1]) else short[:12]
 
-    def get_all_running_pids(self, packages):
-        pid_map = {p: None for p in packages}
+    def get_running_process_stats(self, packages):
+        """
+        Lấy đồng thời PID và mức RAM thực tế (RSS MB) của từng package chỉ bằng 1 lệnh ps
+        """
+        stats = {p: {"pid": None, "rss_mb": 0} for p in packages}
         if not packages:
-            return pid_map
-        rc, out, _ = self.run("ps -A -o PID,NAME 2>/dev/null || ps -o PID,NAME 2>/dev/null", root=True, timeout=5)
+            return stats
+        rc, out, _ = self.run("ps -A -o PID,RSS,ARGS 2>/dev/null || ps -o PID,RSS,NAME 2>/dev/null", root=True, timeout=5)
         if rc == 0 and out:
             pkg_set = set(packages)
-            for line in out.splitlines():
-                parts = line.strip().split()
-                if len(parts) >= 2 and parts[0].isdigit():
-                    pid, name = parts[0], parts[-1]
-                    if name in pkg_set and pid_map[name] is None:
-                        pid_map[name] = pid
-        else:
-            for p in packages:
-                rc2, out2, _ = self.run(f"pidof {p}", root=True, timeout=2)
-                if rc2 == 0 and out2.strip():
-                    pid_map[p] = out2.strip().split()[0]
-        return pid_map
+            for line in out.splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+                    pid, rss_kb, name = parts[0], int(parts[1]), parts[2]
+                    if ":" in name:
+                        continue
+                    if name in pkg_set and stats[name]["pid"] is None:
+                        stats[name]["pid"] = pid
+                        stats[name]["rss_mb"] = max(1, rss_kb // 1024)
+        return stats
 
     def read_roblox_account_info(self, pkg):
         if not self.has_root:
@@ -578,12 +304,13 @@ class SystemHelper:
         return None, None
 
 # ==============================================================================
-# BỘ TỐI ƯU SIÊU FIX LAG (ANDROID KERNEL + FFLAGS + EXECUTOR AUTOEXECUTE)
+# BỘ SIÊU TỐI ƯU RAM & CPU CẤP KERNEL (KHÔNG AUTOEXECUTE)
 # ==============================================================================
-class LagOptimizer:
+class DeepSystemOptimizer:
     def __init__(self, sys_helper: SystemHelper, logger):
         self.sys = sys_helper
         self.log = logger
+        self.last_dedup_summary = "Chưa chạy"
 
     def apply_fflags_to_packages(self, packages, target_fps=15):
         fflags = dict(ULTRA_POTATO_FFLAGS)
@@ -612,75 +339,166 @@ class LagOptimizer:
             pass
         return len(packages)
 
-    def optimize_android_environment(self):
-        cmd = (
-            "settings put global window_animation_scale 0.0; "
-            "settings put global transition_animation_scale 0.0; "
-            "settings put global animator_duration_scale 0.0; "
-            "settings put global activity_manager_constants max_cached_processes=4; "
-            "am kill-all 2>/dev/null; "
-            "sync; echo 3 > /proc/sys/vm/drop_caches"
-        )
-        self.sys.run(cmd, root=True, timeout=6)
+    def dedup_native_libs(self, packages):
+        """
+        Gộp chung inode cho các thư viện libroblox.so / .vdex trùng lặp giữa các bản clone.
+        Giúp tất cả tab dùng chung 1 vùng Page-Cache trên RAM thay vì nhân đôi dung lượng.
+        """
+        if not self.sys.has_root or len(packages) < 2:
+            self.last_dedup_summary = "Bỏ qua (<2 clone)"
+            return
 
-    def protect_and_boost_pids(self, pid_list):
+        py_code = f"""
+import glob, hashlib, os, stat, subprocess
+
+PKGS = {packages!r}
+def get_se(p):
+    try:
+        out = subprocess.check_output(['ls', '-Z', p], stderr=subprocess.DEVNULL, text=True).strip()
+        return out.split()[0] if out else ''
+    except Exception:
+        return ''
+
+def sha256(p):
+    h = hashlib.sha256()
+    with open(p, 'rb') as f:
+        for ch in iter(lambda: f.read(1048576), b''):
+            h.update(ch)
+    return h.hexdigest()
+
+groups = {{}}
+for pkg in PKGS:
+    pats = [
+        f'/data/app/{{pkg}}-*/lib/arm64/*.so', f'/data/app/~~*/{{pkg}}-*/lib/arm64/*.so',
+        f'/data/app/{{pkg}}-*/lib/arm/*.so', f'/data/app/~~*/{{pkg}}-*/lib/arm/*.so',
+        f'/data/app/{{pkg}}-*/oat/arm64/*.vdex', f'/data/app/~~*/{{pkg}}-*/oat/arm64/*.vdex',
+    ]
+    for pat in pats:
+        for fp in glob.glob(pat):
+            if not os.path.isfile(fp) or os.path.islink(fp): continue
+            try:
+                st = os.stat(fp)
+                if st.st_size < 1048576: continue
+                key = (os.path.basename(fp), st.st_size, st.st_dev, st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+                groups.setdefault(key, []).append((fp, st.st_ino))
+            except Exception:
+                pass
+
+linked = 0
+saved_bytes = 0
+for key, items in groups.items():
+    if len(items) < 2 or len({{ino for _, ino in items}}) <= 1:
+        continue
+    by_sig = {{}}
+    for fp, ino in items:
+        se = get_se(fp)
+        if not se: continue
+        by_sig.setdefault((sha256(fp), se), []).append((fp, ino))
+    for (_, _), matches in by_sig.items():
+        if len(matches) < 2: continue
+        canon_fp, canon_ino = matches[0]
+        for dst_fp, dst_ino in matches[1:]:
+            if dst_ino == canon_ino: continue
+            tmp_fp = dst_fp + '.xt_tmp'
+            try:
+                if os.path.exists(tmp_fp): os.remove(tmp_fp)
+                subprocess.check_call(['ln', canon_fp, tmp_fp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                os.replace(tmp_fp, dst_fp)
+                linked += 1
+                saved_bytes += key[1]
+            except Exception:
+                if os.path.exists(tmp_fp): os.remove(tmp_fp)
+
+print(f"Gộp {{linked}} file (~{{saved_bytes / 1048576.0:.0f}}MB)")
+"""
+        t_lib = "/data/data/com.termux/files/usr/lib"
+        py_bin = f"env LD_LIBRARY_PATH={t_lib} {shlex.quote(sys.executable)}" if os.path.isdir(t_lib) else shlex.quote(sys.executable)
+        rc, out, _ = self.sys.run(f"{py_bin} -c {shlex.quote(py_code)}", root=True, timeout=40)
+        if rc == 0 and out:
+            self.last_dedup_summary = out.strip()
+            self.log(f"[Dedup .so] {self.last_dedup_summary}", "INFO")
+
+    def optimize_android_kernel(self):
+        """
+        Tinh chỉnh tham số VM Kernel, tắt hiệu ứng UI, giới hạn tiến trình nền và nén dịch vụ Google
+        """
+        self_pid = os.getpid()
+        bloat_cmds = " ; ".join(
+            f"if pidof {p} >/dev/null 2>&1; then cmd activity force-stop {p} >/dev/null 2>&1 || am force-stop {p} >/dev/null 2>&1 || true; fi"
+            for p in BLOAT_PACKAGES
+        )
+        cmd = (
+            f"echo -300 > /proc/{self_pid}/oom_score_adj 2>/dev/null || true; "
+            "echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true; "
+            "echo 35 > /proc/sys/vm/swappiness 2>/dev/null || true; "
+            "echo 150 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true; "
+            "echo 0 > /proc/sys/vm/watermark_boost_factor 2>/dev/null || true; "
+            "echo 500 > /proc/sys/vm/dirty_expire_centisecs 2>/dev/null || true; "
+            "settings put global window_animation_scale 0.0 2>/dev/null || true; "
+            "settings put global transition_animation_scale 0.0 2>/dev/null || true; "
+            "settings put global animator_duration_scale 0.0 2>/dev/null || true; "
+            "settings put global activity_manager_constants max_cached_processes=4 2>/dev/null || true; "
+            f"{bloat_cmds}; "
+            "for bp in $(ps -A -o PID,ARGS 2>/dev/null | grep -E 'com\\.google\\.process\\.gservices|com\\.google\\.android\\.gms|android\\.process\\.media' | grep -v grep | awk '{print $1}'); do "
+            "  [ -d \"/proc/$bp\" ] || continue; "
+            "  echo 3 > \"/proc/$bp/clear_refs\" 2>/dev/null || true; "
+            "  echo file > \"/proc/$bp/reclaim\" 2>/dev/null || true; "
+            "done; "
+            "sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true"
+        )
+        self.sys.run(cmd, root=True, timeout=12)
+
+    def tune_and_protect_pids(self, pid_list, enable_thread_tune=True):
+        """
+        1. Khóa oom_score_adj = -900 chống Android lmkd giết nhầm tab game
+        2. Thu hồi bộ nhớ file thừa (clear_refs=3, reclaim=file) mà không làm giật game
+        3. Tinh chỉnh từng luồng con: ép âm thanh/telemetry sang idle, hạ đồ họa xuống +19, giữ nguyên RBX Worker chính
+        """
         if not self.sys.has_root or not pid_list:
             return
-        cmds = [f"echo -900 > /proc/{pid}/oom_score_adj 2>/dev/null" for pid in pid_list if pid]
-        if cmds:
-            self.sys.run(" ; ".join(cmds), root=True, timeout=3)
+        pids_space = " ".join(str(p) for p in pid_list if p)
+        if not pids_space:
+            return
+
+        thread_block = ""
+        if enable_thread_tune:
+            thread_block = (
+                "  for td in /proc/$pid/task/*; do "
+                "    [ -f \"$td/comm\" ] || continue; "
+                "    tid=\"${td##*/}\"; "
+                "    IFS= read -r cn < \"$td/comm\" 2>/dev/null || continue; "
+                "    case \"$cn\" in "
+                "      *FMOD*|*fmod*|*Audio*|*audio*|*Sound*|*sound*|*AAudio*|*OpenSL*|*MediaCodec*|*Crashpad*|*Telemetry*|*Analytics*|*Perfetto*) "
+                "        chrt -i -p 0 \"$tid\" >/dev/null 2>&1 || true; "
+                "        renice -n 19 -p \"$tid\" >/dev/null 2>&1 || true; "
+                "        ;; "
+                "      *RenderThread*|*hwuiTask*|*Profile*|*Jit*|*Shader*|*Vulkan*|*GLThread*|*Mali*|*mali*|*kgsl*|*GPU*|*EGL*|*HWC*) "
+                "        renice -n 19 -p \"$tid\" >/dev/null 2>&1 || true; "
+                "        ;; "
+                "      *\"RBX Worker E\"*|*\"RBX Worker F\"*|*\"RBX Worker G\"*|*\"RBX Worker H\"*) "
+                "        renice -n 16 -p \"$tid\" >/dev/null 2>&1 || true; "
+                "        ;; "
+                "    esac; "
+                "  done; "
+            )
+
+        cmd = (
+            f"for pid in {pids_space}; do "
+            "  [ -d \"/proc/$pid\" ] || continue; "
+            "  echo -900 > \"/proc/$pid/oom_score_adj\" 2>/dev/null || true; "
+            "  ionice -c 2 -n 6 -p \"$pid\" >/dev/null 2>&1 || true; "
+            "  [ -f \"/proc/$pid/clear_refs\" ] && echo 3 > \"/proc/$pid/clear_refs\" 2>/dev/null || true; "
+            "  [ -f \"/proc/$pid/reclaim\" ] && echo file > \"/proc/$pid/reclaim\" 2>/dev/null || true; "
+            f"{thread_block}"
+            "done"
+        )
+        self.sys.run(cmd, root=True, timeout=8)
 
     def clean_ram_now(self):
-        self.sys.run("sync && echo 3 > /proc/sys/vm/drop_caches", root=True, timeout=5)
-
-    def deploy_lua_autoexecute(self, packages, enable_fix_lag=True, enable_black_screen=True, afk_fps=8, active_fps=24):
-        payload = build_lua_payload(enable_fix_lag, enable_black_screen, afk_fps, active_fps)
-        tmp_lua = os.path.join(BASE_DIR, ".tmp_companion.lua")
-        with open(tmp_lua, "w", encoding="utf-8") as f:
-            f.write(payload)
-
-        ae_dirs = set()
-        for sd in ("/sdcard", "/storage/emulated/0"):
-            if os.path.isdir(sd):
-                try:
-                    for entry in os.listdir(sd):
-                        p1 = os.path.join(sd, entry)
-                        if os.path.isdir(p1):
-                            for sub in ("Autoexecute", "autoexecute"):
-                                cand = os.path.join(p1, sub)
-                                if os.path.isdir(cand) or entry.lower() in ("delta", "noka", "codex", "fluxus", "hydrogen", "arceus x", "zam"):
-                                    ae_dirs.add(cand)
-                except Exception:
-                    pass
-
-        for pkg in packages:
-            pkg_files = f"/sdcard/Android/data/{pkg}/files"
-            rc, out, _ = self.sys.run(f"find '{pkg_files}' -maxdepth 3 -iname 'autoexecute' -type d 2>/dev/null", root=True, timeout=4)
-            if rc == 0 and out:
-                for line in out.splitlines():
-                    if line.strip():
-                        ae_dirs.add(line.strip())
-
-        if not ae_dirs:
-            ae_dirs.add("/sdcard/Delta/Autoexecute")
-            ae_dirs.add("/sdcard/Noka/Autoexecute")
-
-        cmds = []
-        for d in ae_dirs:
-            target = os.path.join(d, "xuantam_rejoin_companion.lua")
-            cmds.append(f"mkdir -p '{d}' && cp -f '{tmp_lua}' '{target}'")
-
-        if cmds:
-            self.sys.run(" ; ".join(cmds), root=True, timeout=10)
-
-        try:
-            os.remove(tmp_lua)
-        except Exception:
-            pass
-        return len(ae_dirs)
+        self.optimize_android_kernel()
 
 # ==============================================================================
-# MODULE BÁO CÁO WEB API & API KEY (TẮT MẶC ĐỊNH - SẴN SÀNG KHI LÀM WEB)
+# MODULE BÁO CÁO WEB API & API KEY
 # ==============================================================================
 class WebTelemetryReporter:
     def __init__(self, config_getter, status_getter, sys_helper: SystemHelper, logger):
@@ -748,13 +566,13 @@ class WebTelemetryReporter:
             return resp.status
 
 # ==============================================================================
-# BỘ ĐIỀU KHIỂN AUTO-REJOIN SIÊU NHẸ (WATCHDOG ENGINE)
+# BỘ ĐIỀU KHIỂN AUTO-REJOIN & GIÁM SÁT TIẾN TRÌNH (KHÔNG CẦN AUTOEXECUTE)
 # ==============================================================================
 class XuantamRejoinEngine:
     def __init__(self):
         self.sys = SystemHelper()
         self.config = self.load_config()
-        self.optimizer = LagOptimizer(self.sys, self.log)
+        self.optimizer = DeepSystemOptimizer(self.sys, self.log)
         self.running = False
         self.instances = {}
         self.last_ram_clean = time.time()
@@ -809,50 +627,21 @@ class XuantamRejoinEngine:
             return valid if valid else all_pkgs
         return all_pkgs
 
-    def read_lua_heartbeats(self):
-        hb_map = {}
-        workspace_dirs = []
-        for sd in ("/sdcard", "/storage/emulated/0"):
-            if os.path.isdir(sd):
-                try:
-                    for entry in os.listdir(sd):
-                        ws = os.path.join(sd, entry, "Workspace")
-                        if os.path.isdir(ws):
-                            workspace_dirs.append(ws)
-                except Exception:
-                    pass
-
-        for wdir in workspace_dirs:
-            try:
-                for fname in os.listdir(wdir):
-                    if fname.startswith("xuantam_hb_") and fname.endswith(".json"):
-                        fpath = os.path.join(wdir, fname)
-                        with open(fpath, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                        uid = str(data.get("user_id", ""))
-                        if uid:
-                            prev = hb_map.get(uid)
-                            if not prev or data.get("timestamp", 0) >= prev.get("timestamp", 0):
-                                hb_map[uid] = data
-            except Exception:
-                continue
-        return hb_map
-
     def launch_or_rejoin_package(self, pkg, reason="Khởi động"):
         info = self.instances.setdefault(pkg, {
             "package": pkg,
             "user_id": "Unknown",
             "username": self.sys.format_pkg_short_name(pkg),
             "state": "STARTING",
-            "fps": 0,
-            "ping": 0,
+            "pid": "-",
+            "rss_mb": 0,
             "rejoin_count": 0,
             "last_rejoin": 0,
             "last_reason": reason
         })
 
         now = time.time()
-        cooldown = int(self.config.get("rejoin_cooldown", 30))
+        cooldown = int(self.config.get("rejoin_cooldown", 35))
         if now - info.get("last_rejoin", 0) < cooldown and info.get("last_rejoin", 0) > 0:
             return False
 
@@ -887,23 +676,17 @@ class XuantamRejoinEngine:
     def prepare_environment(self):
         pkgs = self.get_target_packages()
         lag_cfg = self.config.get("lag_fix", {})
-        afk_fps = int(lag_cfg.get("afk_fps_cap", 8))
-        active_fps = int(lag_cfg.get("active_fps_cap", 24))
+        target_fps = int(lag_cfg.get("target_fps_cap", 15))
 
-        if lag_cfg.get("optimize_android", True):
-            self.optimizer.optimize_android_environment()
+        if lag_cfg.get("optimize_kernel", True):
+            self.optimizer.optimize_android_kernel()
+
+        if lag_cfg.get("dedup_libs", True) and len(pkgs) >= 2:
+            self.optimizer.dedup_native_libs(pkgs)
 
         if lag_cfg.get("apply_fflags", True) and pkgs:
-            self.optimizer.apply_fflags_to_packages(pkgs, target_fps=max(afk_fps, 12))
+            self.optimizer.apply_fflags_to_packages(pkgs, target_fps=target_fps)
 
-        if lag_cfg.get("lua_fix_lag", True) or lag_cfg.get("lua_black_screen", True):
-            self.optimizer.deploy_lua_autoexecute(
-                packages=pkgs,
-                enable_fix_lag=lag_cfg.get("lua_fix_lag", True),
-                enable_black_screen=lag_cfg.get("lua_black_screen", True),
-                afk_fps=afk_fps,
-                active_fps=active_fps
-            )
         return pkgs
 
     def render_live_dashboard(self):
@@ -912,19 +695,17 @@ class XuantamRejoinEngine:
         uptime_sec = int(time.time() - self.start_time)
         uh, um, us = uptime_sec // 3600, (uptime_sec % 3600) // 60, uptime_sec % 60
 
-        afk_fps = self.config.get("lag_fix", {}).get("afk_fps_cap", 8)
-        web_on = self.config.get("web_api", {}).get("enabled", False)
-        web_badge = f"{Color.GREEN}ON{Color.RESET}" if web_on else f"{Color.DIM}OFF{Color.RESET}"
         root_badge = f"{Color.GREEN}ROOT OK{Color.RESET}" if self.sys.has_root else f"{Color.RED}NO-ROOT{Color.RESET}"
+        dedup_info = self.optimizer.last_dedup_summary
 
         lines = []
         lines.append("\033[H\033[J")
         lines.append(f"{Color.CYAN}{Color.BOLD}╔════════════════════════════════════════════════════════════╗{Color.RESET}")
-        lines.append(f"{Color.CYAN}{Color.BOLD}║   XUANTAM HUB REJOIN v3.2 - SIÊU TỐI ƯU ALL ROBLOX CLONE   ║{Color.RESET}")
+        lines.append(f"{Color.CYAN}{Color.BOLD}║   XUANTAM HUB REJOIN v3.5 - SIÊU TỐI ƯU RAM/CPU (NO-LUA)   ║{Color.RESET}")
         lines.append(f"{Color.CYAN}{Color.BOLD}╚════════════════════════════════════════════════════════════╝{Color.RESET}")
         lines.append(
-            f" Quyền: [{root_badge}] | FPS Cap AFK: {Color.GREEN}{afk_fps} FPS{Color.RESET} | "
-            f"PlaceID: {Color.YELLOW}{self.config.get('place_id')}{Color.RESET} | Web: [{web_badge}]"
+            f" Quyền: [{root_badge}] | PlaceID: {Color.YELLOW}{self.config.get('place_id')}{Color.RESET} | "
+            f"Dedup .so: {Color.GREEN}{dedup_info}{Color.RESET}"
         )
         lines.append(
             f" RAM: {Color.GREEN}{used_ram}/{total_ram}MB ({ram_pct}%){Color.RESET} | "
@@ -932,7 +713,7 @@ class XuantamRejoinEngine:
             f"Uptime: {uh:02d}:{um:02d}:{us:02d}"
         )
         lines.append(f"{Color.DIM}──────────────────────────────────────────────────────────────{Color.RESET}")
-        lines.append(f"{Color.BOLD} {'TÀI KHOẢN / CLONE':<26} {'TRẠNG THÁI':<13} {'FPS':<5} {'PING':<6} {'REJOIN'}{Color.RESET}")
+        lines.append(f"{Color.BOLD} {'TÀI KHOẢN / CLONE':<25} {'TRẠNG THÁI':<13} {'PID':<7} {'RAM':<7} {'REJOIN'}{Color.RESET}")
         lines.append(f"{Color.DIM}──────────────────────────────────────────────────────────────{Color.RESET}")
 
         if not self.instances:
@@ -941,7 +722,7 @@ class XuantamRejoinEngine:
             for pkg, info in self.instances.items():
                 uname = info.get("username", "Unknown")
                 short_pkg = self.sys.format_pkg_short_name(pkg)
-                display_name = f"{uname[:14]} ({short_pkg[:10]})"
+                display_name = f"{uname[:13]} ({short_pkg[:9]})"
                 state = info.get("state", "INIT")
                 if state == "ONLINE":
                     st_str = f"{Color.GREEN}● ONLINE{Color.RESET}    "
@@ -952,17 +733,19 @@ class XuantamRejoinEngine:
                 else:
                     st_str = f"{Color.RED}✖ OFFLINE{Color.RESET}   "
 
-                fps = info.get("fps", 0)
-                ping = info.get("ping", 0)
+                pid_str = str(info.get("pid") or "-")
+                rss_str = f"{info.get('rss_mb', 0)}M" if info.get("rss_mb", 0) > 0 else "-"
                 rj = info.get("rejoin_count", 0)
-                lines.append(f" {display_name:<26} {st_str} {fps:<5} {ping:<6} {rj} lần")
+                lines.append(f" {display_name:<25} {st_str} {pid_str:<7} {rss_str:<7} {rj} lần")
 
         lines.append(f"{Color.DIM}──────────────────────────────────────────────────────────────{Color.RESET}")
+        lines.append(f" {Color.GREEN}* Chế độ sạch: Không tự chép Lua. Bạn tự Execute script bằng Executor.{Color.RESET}")
         lines.append(f" {Color.DIM}Nhấn [Ctrl + C] để tạm dừng và quay về Menu cấu hình.{Color.RESET}")
         sys.stdout.write("\n".join(lines) + "\n")
         sys.stdout.flush()
 
     def start_watchdog(self):
+        print(f"\n{Color.YELLOW}[*] Đang tinh chỉnh Kernel, gộp thư viện .so & nạp FFlags Ultra-Potato...{Color.RESET}")
         pkgs = self.prepare_environment()
         if not pkgs:
             print(f"\n{Color.RED}[!] Không tìm thấy bản Roblox / Clone nào trên máy ảo!{Color.RESET}")
@@ -982,8 +765,8 @@ class XuantamRejoinEngine:
                 "user_id": uid or "Unknown",
                 "username": uname or self.sys.format_pkg_short_name(pkg),
                 "state": "CHECKING",
-                "fps": 0,
-                "ping": 0,
+                "pid": "-",
+                "rss_mb": 0,
                 "rejoin_count": 0,
                 "last_rejoin": 0,
                 "last_reason": ""
@@ -992,17 +775,15 @@ class XuantamRejoinEngine:
         try:
             while self.running:
                 now = time.time()
+                lag_cfg = self.config.get("lag_fix", {})
 
-                clean_min = int(self.config.get("lag_fix", {}).get("auto_clean_ram_min", 10))
+                clean_min = int(lag_cfg.get("auto_clean_ram_min", 8))
                 if clean_min > 0 and (now - self.last_ram_clean) >= clean_min * 60:
                     self.optimizer.clean_ram_now()
                     self.last_ram_clean = now
 
-                pid_map = self.sys.get_all_running_pids(pkgs)
-                hb_map = self.read_lua_heartbeats()
-                hb_timeout = int(self.config.get("heartbeat_timeout", 60))
+                proc_stats = self.sys.get_running_process_stats(pkgs)
                 launch_delay = int(self.config.get("launch_delay", 8))
-
                 active_pids = []
 
                 for pkg in pkgs:
@@ -1017,47 +798,43 @@ class XuantamRejoinEngine:
                         if uname:
                             info["username"] = uname
 
-                    pid = pid_map.get(pkg)
+                    pstat = proc_stats.get(pkg, {})
+                    pid = pstat.get("pid")
+                    rss_mb = pstat.get("rss_mb", 0)
+
                     if not pid:
                         info["state"] = "OFFLINE"
-                        info["fps"] = 0
-                        if self.launch_or_rejoin_package(pkg, reason="App bị tắt / Crash"):
+                        info["pid"] = "-"
+                        info["rss_mb"] = 0
+                        if self.launch_or_rejoin_package(pkg, reason="App chưa mở / Bị Crash"):
                             self.render_live_dashboard()
                             time.sleep(launch_delay)
                         continue
 
+                    info["pid"] = pid
+                    info["rss_mb"] = rss_mb
                     active_pids.append(pid)
-                    hb = hb_map.get(info["user_id"])
 
-                    if hb:
-                        hb_age = now - float(hb.get("timestamp", 0))
-                        info["fps"] = int(hb.get("fps", 0))
-                        info["ping"] = int(hb.get("ping", 0))
-                        if hb.get("username"):
-                            info["username"] = hb["username"]
+                    # Nếu tiến trình sống nhưng tụt RAM dưới 55MB (treo màn hình đen/zombie) -> Rejoin
+                    since_launch = now - info.get("last_rejoin", 0)
+                    if rss_mb < 55 and (info.get("last_rejoin", 0) == 0 or since_launch > 60):
+                        if self.launch_or_rejoin_package(pkg, reason=f"Tiến trình treo ({rss_mb}MB RAM)"):
+                            self.render_live_dashboard()
+                            time.sleep(launch_delay)
+                        continue
 
-                        if hb_age <= hb_timeout:
-                            info["state"] = "ONLINE"
-                        else:
-                            if now - info.get("last_rejoin", 0) > hb_timeout:
-                                if self.launch_or_rejoin_package(pkg, reason=f"Treo game ({int(hb_age)}s)"):
-                                    self.render_live_dashboard()
-                                    time.sleep(launch_delay)
+                    if info.get("last_rejoin", 0) > 0 and since_launch < 15:
+                        info["state"] = "LOADING"
                     else:
-                        since_launch = now - info.get("last_rejoin", 0)
-                        if info.get("last_rejoin", 0) == 0:
-                            info["state"] = "ONLINE"
-                        elif since_launch > max(hb_timeout + 20, 80):
-                            if self.launch_or_rejoin_package(pkg, reason="Vào game quá lâu"):
-                                self.render_live_dashboard()
-                                time.sleep(launch_delay)
-                        else:
-                            info["state"] = "LOADING"
+                        info["state"] = "ONLINE"
 
-                self.optimizer.protect_and_boost_pids(active_pids)
+                self.optimizer.tune_and_protect_pids(
+                    active_pids,
+                    enable_thread_tune=lag_cfg.get("thread_cpu_tune", True)
+                )
 
                 self.render_live_dashboard()
-                time.sleep(max(4, int(self.config.get("check_interval", 8))))
+                time.sleep(max(5, int(self.config.get("check_interval", 10))))
 
         except KeyboardInterrupt:
             self.running = False
@@ -1086,19 +863,19 @@ def interactive_menu(engine: XuantamRejoinEngine):
             return f"{Color.GREEN}BẬT{Color.RESET}" if flag else f"{Color.RED}TẮT{Color.RESET}"
 
         print(f"{Color.CYAN}{Color.BOLD}╔════════════════════════════════════════════════════════════╗{Color.RESET}")
-        print(f"{Color.CYAN}{Color.BOLD}║      XUANTAM HUB REJOIN v3.2 - SIÊU TỐI ƯU ALL CLONE       ║{Color.RESET}")
+        print(f"{Color.CYAN}{Color.BOLD}║   XUANTAM HUB REJOIN v3.5 - SIÊU TỐI ƯU RAM/CPU (NO-LUA)   ║{Color.RESET}")
         print(f"{Color.CYAN}{Color.BOLD}╚════════════════════════════════════════════════════════════╝{Color.RESET}")
-        print(f"  Trạng thái Root : {badge(engine.sys.has_root)} | Tất cả Roblox Clone tìm thấy: {Color.YELLOW}{len(pkgs)}{Color.RESET}")
+        print(f"  Trạng thái Root : {badge(engine.sys.has_root)} | Roblox Clone tìm thấy: {Color.YELLOW}{len(pkgs)}{Color.RESET}")
         print(f"  Game PlaceID    : {Color.CYAN}{cfg.get('place_id')}{Color.RESET} (PS99: 8737899170)")
-        print(f"  Chế độ mở tab   : {Color.GREEN}{pkg_display}{Color.RESET}")
+        print(f"  Chế độ mở tab   : {Color.GREEN}{pkg_display}{Color.RESET} | AutoExecute: {Color.RED}ĐÃ GỠ BỎ{Color.RESET}")
         print(f"{Color.DIM}──────────────────────────────────────────────────────────────{Color.RESET}")
-        print(f"  {Color.GREEN}{Color.BOLD}[1] BẮT ĐẦU CHẠY ALL ROBLOX CLONE + SIÊU TỐI ƯU GIẢM LAG{Color.RESET}")
+        print(f"  {Color.GREEN}{Color.BOLD}[1] BẮT ĐẦU CHẠY ALL ROBLOX CLONE + SIÊU TỐI ƯU RAM/CPU{Color.RESET}")
         print(f"  {Color.WHITE}[2] Đổi PlaceID hoặc Link VIP Server{Color.RESET}")
         print(f"  {Color.WHITE}[3] Xem & Chọn Roblox Clone (Mặc định mở TẤT CẢ){Color.RESET}")
-        print(f"  {Color.WHITE}[4] Cấu hình Siêu Tối Ưu Giảm Lag:{Color.RESET}")
-        print(f"      - FPS Màn Đen AFK: {Color.CYAN}{lag.get('afk_fps_cap', 8)} FPS{Color.RESET} | FFlags Ultra-Potato: [{badge(lag.get('apply_fflags'))}]")
-        print(f"      - Lua Xóa Đồ Họa : [{badge(lag.get('lua_fix_lag'))}] | Màn Hình Đen AFK   : [{badge(lag.get('lua_black_screen'))}]")
-        print(f"  {Color.WHITE}[5] Dọn RAM & Áp dụng Siêu Fix Lag ngay lập tức{Color.RESET}")
+        print(f"  {Color.WHITE}[4] Cấu hình Siêu Tối Ưu Hệ Thống:{Color.RESET}")
+        print(f"      - Gộp thư viện .so (Tiết kiệm RAM): [{badge(lag.get('dedup_libs'))}] | Ép luồng CPU: [{badge(lag.get('thread_cpu_tune'))}]")
+        print(f"      - FFlags Ultra-Potato ({lag.get('target_fps_cap', 15)} FPS)     : [{badge(lag.get('apply_fflags'))}] | Kernel VM   : [{badge(lag.get('optimize_kernel'))}]")
+        print(f"  {Color.WHITE}[5] Gộp .so & Dọn Sạch RAM Hệ Thống Ngay Lập Tức{Color.RESET}")
         print(f"  {Color.DIM}[6] Cài đặt Web API & API Key [Hiện tại: {badge(web.get('enabled'))}{Color.DIM}]{Color.RESET}")
         print(f"  {Color.RED}[0] Thoát Tool{Color.RESET}")
         print(f"{Color.DIM}──────────────────────────────────────────────────────────────{Color.RESET}")
@@ -1151,36 +928,35 @@ def interactive_menu(engine: XuantamRejoinEngine):
             time.sleep(1)
 
         elif choice == "4":
-            print(f"\n{Color.CYAN}--- CẤU HÌNH SIÊU TỐI ƯU GIẢM LAG ---{Color.RESET}")
-            print(f"  [1] Đổi giới hạn FPS khi bật Màn Đen AFK (Hiện tại: {lag.get('afk_fps_cap', 8)} FPS)")
-            print("  [2] Bật/Tắt FFlags Ultra-Potato (ClientAppSettings.json)")
-            print("  [3] Bật/Tắt Tối ưu Android & Dọn RAM định kỳ")
-            print("  [4] Bật/Tắt Lua Xóa Đồ Họa, Âm Thanh & CoreGui")
-            print("  [5] Bật/Tắt Màn Hình Đen AFK")
+            print(f"\n{Color.CYAN}--- CẤU HÌNH SIÊU TỐI ƯU RAM & CPU ---{Color.RESET}")
+            print(f"  [1] Đổi giới hạn FPS FFlags gốc (Hiện tại: {lag.get('target_fps_cap', 15)} FPS)")
+            print("  [2] Bật/Tắt Gộp thư viện .so/.vdex giữa các clone (Hard-link RAM)")
+            print("  [3] Bật/Tắt Tinh chỉnh luồng CPU (Ép âm thanh/telemetry về idle)")
+            print("  [4] Bật/Tắt FFlags Ultra-Potato (ClientAppSettings.json)")
+            print("  [5] Bật/Tắt Tối ưu Kernel VM & Dọn rác ứng dụng nền")
             sub = input(" ➤ Chọn mục: ").strip()
             if sub == "1":
-                val = input(" ➤ Nhập mức FPS AFK (Khuyên dùng 5 đến 10 FPS): ").strip()
-                if val.isdigit() and 3 <= int(val) <= 30:
-                    lag["afk_fps_cap"] = int(val)
+                val = input(" ➤ Nhập mức FPS gốc (Khuyên dùng 10 đến 20 FPS): ").strip()
+                if val.isdigit() and 5 <= int(val) <= 60:
+                    lag["target_fps_cap"] = int(val)
             elif sub == "2":
-                lag["apply_fflags"] = not lag.get("apply_fflags", True)
+                lag["dedup_libs"] = not lag.get("dedup_libs", True)
             elif sub == "3":
-                lag["optimize_android"] = not lag.get("optimize_android", True)
+                lag["thread_cpu_tune"] = not lag.get("thread_cpu_tune", True)
             elif sub == "4":
-                lag["lua_fix_lag"] = not lag.get("lua_fix_lag", True)
+                lag["apply_fflags"] = not lag.get("apply_fflags", True)
             elif sub == "5":
-                lag["lua_black_screen"] = not lag.get("lua_black_screen", True)
+                lag["optimize_kernel"] = not lag.get("optimize_kernel", True)
             cfg["lag_fix"] = lag
             engine.save_config(cfg)
             print(f"{Color.GREEN}✔ Đã lưu cài đặt Siêu Tối Ưu!{Color.RESET}")
             time.sleep(0.8)
 
         elif choice == "5":
-            print(f"\n{Color.YELLOW}Đang áp dụng FFlags Ultra-Potato, tiêm Lua và dọn RAM...{Color.RESET}")
+            print(f"\n{Color.YELLOW}Đang gộp thư viện .so, tinh chỉnh Kernel và dọn RAM...{Color.RESET}")
             engine.prepare_environment()
-            engine.optimizer.clean_ram_now()
             _, used, avail, pct = engine.sys.get_ram_info()
-            print(f"{Color.GREEN}✔ Hoàn tất! RAM trống hiện tại: {avail} MB ({pct}% đang dùng).{Color.RESET}")
+            print(f"{Color.GREEN}✔ Hoàn tất ({engine.optimizer.last_dedup_summary}) | RAM trống: {avail} MB ({pct}% đang dùng).{Color.RESET}")
             time.sleep(1.5)
 
         elif choice == "6":
