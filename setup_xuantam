@@ -6,7 +6,7 @@ RED='\033[0;31m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
-REPO_RAW="https://raw.githubusercontent.com/xuantam88673-eng/Xuantam-hub/main"
+REPO_RAW="https://raw.githubusercontent.com/namnhamai1010-sudo/xuantam/main"
 TOOL_FILE="xuantam_rejoin.py"
 DEST_DIR="/sdcard/Download"
 
@@ -14,25 +14,25 @@ echo -e "${CYAN}====================================================${NC}"
 echo -e "${CYAN}   CAI DAT XUANTAM HUB REJOIN v3.0 (TERMUX)         ${NC}"
 echo -e "${CYAN}====================================================${NC}"
 
-# 1. Thiet lap quyen bo nho (khong lam treo script neu may ao da co Root)
+# 1. Thiet lap quyen bo nho
 echo -e "${YELLOW}[1/4] Dang thiet lap quyen bo nho...${NC}"
 termux-setup-storage >/dev/null 2>&1 || true
 sleep 2
 
-# 2. Tu dong cap nhat goi & cai Python + Curl (bo qua moi cau hoi Y/N)
+# 2. Tu dong cap nhat goi & cai Python + Curl
 echo -e "${YELLOW}[2/4] Dang cai dat Python va Curl...${NC}"
 export DEBIAN_FRONTEND=noninteractive
 yes "" | pkg update -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" >/dev/null 2>&1 || true
 pkg install -y python curl -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
 
-# 3. Tai file tool chinh tu GitHub va kiem tra ma HTTP
+# 3. Tai file tool chinh tu GitHub namnhamai1010-sudo/xuantam
 echo -e "${YELLOW}[3/4] Dang tai ${TOOL_FILE} tu GitHub...${NC}"
 TMP_PATH="$HOME/${TOOL_FILE}"
 HTTP_CODE=$(curl -sL -w "%{http_code}" "${REPO_RAW}/${TOOL_FILE}" -o "${TMP_PATH}")
 
 if [ "$HTTP_CODE" != "200" ] || [ ! -s "${TMP_PATH}" ]; then
     echo -e "${RED}[LOI] Khong tai duoc ${TOOL_FILE} (Ma loi HTTP: ${HTTP_CODE})!${NC}"
-    echo -e "${YELLOW}Kiem tra lai tren GitHub: Repo phai la Public, nhanh main, ten file dung la '${TOOL_FILE}'.${NC}"
+    echo -e "${YELLOW}Kiem tra lai tren GitHub: Repo 'xuantam' phai la Public, nhanh main, ten file dung la '${TOOL_FILE}'.${NC}"
     rm -f "${TMP_PATH}"
     return 1 2>/dev/null || exit 1
 fi
@@ -40,7 +40,7 @@ fi
 mkdir -p "${DEST_DIR}" 2>/dev/null || su -c "mkdir -p ${DEST_DIR}" 2>/dev/null || true
 cp -f "${TMP_PATH}" "${DEST_DIR}/${TOOL_FILE}" 2>/dev/null || su -c "cp -f ${TMP_PATH} ${DEST_DIR}/${TOOL_FILE}"
 
-# 4. Tao lenh tat 'xuantam' de lan sau mo nhanh
+# 4. Tao lenh tat 'xuantam'
 echo -e "${YELLOW}[4/4] Dang tao lenh khoi chay nhanh...${NC}"
 SHORTCUT="/data/data/com.termux/files/usr/bin/xuantam"
 cat << 'EOF' > "${SHORTCUT}"
@@ -52,4 +52,4 @@ chmod +x "${SHORTCUT}"
 echo -e "${GREEN}====================================================${NC}"
 echo -e "${GREEN}   CAI DAT THANH CONG 100%!                         ${NC}"
 echo -e "${GREEN}====================================================${NC}"
-echo -e "Copy va dan lenh buoc 3 de chay tool (hoac go: ${GREEN}xuantam${GREEN})${NC}"
+echo -e "Dan lenh buoc 3 de chay tool (hoac go: ${GREEN}xuantam${NC})"
