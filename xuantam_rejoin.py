@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-XUANTAM HUB v6.0 - STAGED FAST BOOT & ZERO-STUTTER RAM/EXECUTOR TUNER
-- Mở cuốn chiếu từng tab (chờ nạp xong nhân & Executor mới mở tab kế -> chống nghẽn CPU/Disk)
-- Giữ nóng RAM game/Executor (swappiness=10, không xả cache của game, giữ code_cache)
-- Nhường tài nguyên cho Autoexecute script chính lên ngay khi vào map
+XUANTAM HUB v7.0 - ANTI-CRASH & ANTI-LOBBY-LOOP EDITION
+- Xóa giới hạn max_cached_processes & bỏ sửa .so -> hết văng cả tab
+- Gọi lại game trực tiếp từ sảnh (không force-stop bừa) + đợi 6s nhả phiên server
+- Quét nhịp tim qua Root trên toàn bộ đường dẫn Executor
 """
 
 import os
@@ -12,7 +12,6 @@ import sys
 import re
 import time
 import json
-import shlex
 import signal
 import subprocess
 
@@ -38,12 +37,11 @@ DEFAULT_CONFIG = {
     "place_id": DEFAULT_PLACE_ID,
     "vip_server_link": "",
     "selected_packages": [],
-    "check_interval": 10,
-    "heartbeat_timeout": 75,
-    "boot_wait_max": 14,
-    "rejoin_cooldown": 30,
+    "check_interval": 8,
+    "heartbeat_timeout": 60,
+    "boot_wait_max": 12,
+    "rejoin_cooldown": 25,
     "auto_clean_ram_min": 4,
-    "apply_fflags": False,
 }
 
 BLOAT_PACKAGES = (
@@ -77,16 +75,13 @@ def enforce_single_instance():
 
 
 def build_lua_companion():
-    return """-- [[ XUANTAM HUB v6.0 - YIELDING HEARTBEAT & ANTI-AFK ]]
+    return """-- [[ XUANTAM HUB v7.0 - CLEAN HEARTBEAT & ANTI-AFK ]]
 task.spawn(function()
     repeat task.wait(0.5) until game:IsLoaded()
-    -- Nhường 3 giây đầu cho script Autoexecute chính của bạn khởi chạy trước
-    task.wait(3)
+    task.wait(2)
 
     local Players = game:GetService("Players")
     local VirtualUser = game:GetService("VirtualUser")
-    local TeleportService = game:GetService("TeleportService")
-    local GuiService = game:GetService("GuiService")
     local HttpService = game:GetService("HttpService")
 
     local LocalPlayer = Players.LocalPlayer
@@ -105,26 +100,18 @@ task.spawn(function()
         end)
     end)
 
-    pcall(function()
-        GuiService.ErrorMessageChanged:Connect(function()
-            task.wait(2)
-            pcall(function()
-                TeleportService:Teleport(game.PlaceId, LocalPlayer)
-            end)
-        end)
-    end)
-
     while true do
         pcall(function()
             if writefile then
                 writefile(HB_FILE, HttpService:JSONEncode({
                     user_id = USER_ID,
                     username = LocalPlayer.Name,
+                    place_id = tostring(game.PlaceId),
                     timestamp = os.time()
                 }))
             end
         end)
-        task.wait(8)
+        task.wait(5)
     end
 end)
 """
@@ -205,8 +192,6 @@ class SystemHelper:
 
         scan_script = """
         pm list packages 2>/dev/null
-        echo "===LIB==="
-        find /data/app /data/data -maxdepth 4 -name "libroblox.so" 2>/dev/null
         echo "===DATA==="
         ls -d /data/data/*/files/appData 2>/dev/null
         """
@@ -217,9 +202,6 @@ class SystemHelper:
                 line = line.strip()
                 if not line:
                     continue
-                if line == "===LIB===":
-                    sec = "LIB"
-                    continue
                 if line == "===DATA===":
                     sec = "DATA"
                     continue
@@ -228,12 +210,6 @@ class SystemHelper:
                     low = pkg.lower()
                     if any(k in low for k in keywords) and not any(x in low for x in excluded):
                         packages.add(pkg)
-                elif sec == "LIB":
-                    for part in line.split("/"):
-                        if "." in part and not part.startswith("~~") and not part.endswith(".so"):
-                            clean = part.split("-")[0].strip()
-                            if clean and "." in clean:
-                                packages.add(clean)
                 elif sec == "DATA":
                     parts = line.split("/")
                     if len(parts) >= 4 and "." in parts[3]:
@@ -289,10 +265,9 @@ class SystemHelper:
         return None, None
 
 
-class SmartOptimizer:
+class SafeOptimizer:
     def __init__(self, sys_helper: SystemHelper):
         self.sys = sys_helper
-        self.dedup_text = "0 file"
 
     def deploy_autoexec(self, packages):
         tmp_lua = os.path.join(BASE_DIR, ".tmp_companion.lua")
@@ -302,33 +277,20 @@ class SmartOptimizer:
         except Exception:
             return 0
 
+        find_cmd = (
+            "find /sdcard /sdcard/Android/data /data/data -maxdepth 4 "
+            "-iname 'autoexecute' -type d 2>/dev/null"
+        )
+        rc, out, _ = self.sys.run(find_cmd, root=True, timeout=6)
         ae_dirs = set()
-        for sd in ("/sdcard", "/storage/emulated/0"):
-            if os.path.isdir(sd):
-                try:
-                    for entry in os.listdir(sd):
-                        p1 = os.path.join(sd, entry)
-                        if os.path.isdir(p1):
-                            for sub in ("Autoexecute", "autoexecute"):
-                                cand = os.path.join(p1, sub)
-                                if os.path.isdir(cand) or entry.lower() in (
-                                    "delta", "noka", "codex", "fluxus", "hydrogen", "arceus x", "zam"
-                                ):
-                                    ae_dirs.add(cand)
-                except Exception:
-                    pass
+        if rc == 0 and out:
+            for line in out.splitlines():
+                if line.strip():
+                    ae_dirs.add(line.strip())
 
-        for pkg in packages:
-            pkg_files = f"/sdcard/Android/data/{pkg}/files"
-            rc, out, _ = self.sys.run(
-                f"find '{pkg_files}' -maxdepth 3 -iname 'autoexecute' -type d 2>/dev/null",
-                root=True,
-                timeout=4,
-            )
-            if rc == 0 and out:
-                for line in out.splitlines():
-                    if line.strip():
-                        ae_dirs.add(line.strip())
+        for folder in ("Delta", "Noka", "Codex", "Zam"):
+            if os.path.isdir(f"/sdcard/{folder}"):
+                ae_dirs.add(f"/sdcard/{folder}/Autoexecute")
 
         if not ae_dirs:
             ae_dirs.update({"/sdcard/Delta/Autoexecute", "/sdcard/Noka/Autoexecute"})
@@ -346,100 +308,35 @@ class SmartOptimizer:
             pass
         return len(ae_dirs)
 
-    def dedup_libs(self, packages):
-        if not self.sys.has_root or len(packages) < 2:
-            self.dedup_text = "Bỏ qua"
-            return
-
-        py_code = f"""
-import glob, hashlib, os, stat, subprocess
-PKGS = {packages!r}
-def get_se(p):
-    try:
-        out = subprocess.check_output(['ls', '-Z', p], stderr=subprocess.DEVNULL, text=True).strip()
-        return out.split()[0] if out else ''
-    except Exception:
-        return ''
-def sha256(p):
-    h = hashlib.sha256()
-    with open(p, 'rb') as f:
-        for ch in iter(lambda: f.read(1048576), b''):
-            h.update(ch)
-    return h.hexdigest()
-groups = {{}}
-for pkg in PKGS:
-    for pat in (
-        f'/data/app/{{pkg}}-*/lib/arm64/*.so', f'/data/app/~~*/{{pkg}}-*/lib/arm64/*.so',
-        f'/data/app/{{pkg}}-*/lib/arm/*.so', f'/data/app/~~*/{{pkg}}-*/lib/arm/*.so',
-        f'/data/app/{{pkg}}-*/oat/arm64/*.vdex', f'/data/app/~~*/{{pkg}}-*/oat/arm64/*.vdex',
-    ):
-        for fp in glob.glob(pat):
-            if not os.path.isfile(fp) or os.path.islink(fp): continue
-            try:
-                st = os.stat(fp)
-                if st.st_size < 1048576: continue
-                key = (os.path.basename(fp), st.st_size, st.st_dev, st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
-                groups.setdefault(key, []).append((fp, st.st_ino))
-            except Exception: pass
-linked, saved = 0, 0
-for key, items in groups.items():
-    if len(items) < 2 or len({{ino for _, ino in items}}) <= 1: continue
-    by_sig = {{}}
-    for fp, ino in items:
-        se = get_se(fp)
-        if se: by_sig.setdefault((sha256(fp), se), []).append((fp, ino))
-    for matches in by_sig.values():
-        if len(matches) < 2: continue
-        cfp, cino = matches[0]
-        for dfp, dino in matches[1:]:
-            if dino == cino: continue
-            tmp = dfp + '.xt_tmp'
-            try:
-                if os.path.exists(tmp): os.remove(tmp)
-                subprocess.check_call(['ln', cfp, tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                os.replace(tmp, dfp)
-                linked += 1
-                saved += key[1]
-            except Exception:
-                if os.path.exists(tmp): os.remove(tmp)
-print(f"{{linked}} file (~{{saved / 1048576.0:.0f}}MB)")
-"""
-        t_lib = "/data/data/com.termux/files/usr/lib"
-        py_bin = f"env LD_LIBRARY_PATH={t_lib} {shlex.quote(sys.executable)}" if os.path.isdir(t_lib) else shlex.quote(sys.executable)
-        rc, out, _ = self.sys.run(f"{py_bin} -c {shlex.quote(py_code)}", root=True, timeout=40)
-        if rc == 0 and out:
-            self.dedup_text = out.strip()
-
-    def squeeze_bg_only(self):
-        """Chỉ ép RAM app nền/bloatware, tuyệt đối giữ nóng thư viện của Roblox & Executor."""
+    def optimize_ram_safe(self):
+        """Khôi phục thông số chống giết tab & chỉ dọn RAM app nền."""
         self_pid = os.getpid()
         bloat = " ; ".join(
-            f"if pidof {p} >/dev/null 2>&1; then cmd activity force-stop {p} >/dev/null 2>&1 || am force-stop {p} >/dev/null 2>&1 || true; fi"
+            f"if pidof {p} >/dev/null 2>&1; then am force-stop {p} >/dev/null 2>&1 || true; fi"
             for p in BLOAT_PACKAGES
         )
         squeeze_bg = (
             "for bp in $(ps -A -o PID,ARGS 2>/dev/null | grep -E 'gservices|gms|android\\.process\\.media|webview_zygote|sandboxed_process' | grep -v grep | awk '{print $1}'); do "
             "  [ -d \"/proc/$bp\" ] || continue; "
             "  echo 3 > \"/proc/$bp/clear_refs\" 2>/dev/null || true; "
-            "  echo all > \"/proc/$bp/reclaim\" 2>/dev/null || echo file > \"/proc/$bp/reclaim\" 2>/dev/null || true; "
+            "  echo all > \"/proc/$bp/reclaim\" 2>/dev/null || true; "
             "done; "
         )
         cmd = (
             f"echo -500 > /proc/{self_pid}/oom_score_adj 2>/dev/null || true; "
-            "echo 10 > /proc/sys/vm/swappiness 2>/dev/null || true; "
-            "echo 120 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true; "
-            "echo 0 > /proc/sys/vm/watermark_boost_factor 2>/dev/null || true; "
+            "settings delete global activity_manager_constants 2>/dev/null || true; "
             "settings put global window_animation_scale 0.0 2>/dev/null || true; "
             "settings put global transition_animation_scale 0.0 2>/dev/null || true; "
             "settings put global animator_duration_scale 0.0 2>/dev/null || true; "
-            "settings put global activity_manager_constants max_cached_processes=2 2>/dev/null || true; "
+            "echo 100 > /proc/sys/vm/swappiness 2>/dev/null || true; "
+            "echo 100 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true; "
             f"{bloat}; {squeeze_bg}"
             "echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true"
         )
         self.sys.run(cmd, root=True, timeout=12)
 
-    def tune_game_pids(self, pids):
-        """Ưu tiên I/O ổ cứng & luồng Lua Executor, hạ luồng âm thanh/telemetry xuống idle."""
+    def protect_game_pids(self, pids):
+        """Bảo vệ tab khỏi bị Android LMKD đóng & ưu tiên luồng Lua Executor."""
         if not self.sys.has_root or not pids:
             return
         pids_str = " ".join(str(p) for p in pids if p)
@@ -449,7 +346,7 @@ print(f"{{linked}} file (~{{saved / 1048576.0:.0f}}MB)")
         cmd = (
             f"for pid in {pids_str}; do "
             "  [ -d \"/proc/$pid\" ] || continue; "
-            "  echo -900 > \"/proc/$pid/oom_score_adj\" 2>/dev/null || true; "
+            "  echo -950 > \"/proc/$pid/oom_score_adj\" 2>/dev/null || true; "
             "  ionice -c 2 -n 0 -p \"$pid\" >/dev/null 2>&1 || true; "
             "  for td in /proc/$pid/task/*; do "
             "    [ -f \"$td/comm\" ] || continue; "
@@ -472,7 +369,7 @@ class XuantamEngine:
     def __init__(self):
         self.sys = SystemHelper()
         self.cfg = self.load_config()
-        self.opt = SmartOptimizer(self.sys)
+        self.opt = SafeOptimizer(self.sys)
         self.instances = {}
         self.last_clean = time.time()
         self.start_time = time.time()
@@ -507,71 +404,77 @@ class XuantamEngine:
             return valid if valid else all_pkgs
         return all_pkgs
 
-    def run_ram_cpu_tune(self):
-        pkgs = self.get_targets()
-        self.opt.squeeze_bg_only()
-        if len(pkgs) >= 2:
-            self.opt.dedup_libs(pkgs)
-        if pkgs:
-            st = self.sys.get_running_stats(pkgs)
-            pids = [v["pid"] for v in st.values() if v.get("pid")]
-            if pids:
-                self.opt.tune_game_pids(pids)
-
-    def read_heartbeats(self):
+    def read_heartbeats_root(self):
+        """Đọc tất cả file xuantam_hb_*.json qua quyền Root (không bị chặn Scoped Storage)."""
         hb_map = {}
-        for sd in ("/sdcard", "/storage/emulated/0"):
-            if not os.path.isdir(sd):
-                continue
-            try:
-                for entry in os.listdir(sd):
-                    ws = os.path.join(sd, entry, "Workspace")
-                    if not os.path.isdir(ws):
-                        continue
-                    for fn in os.listdir(ws):
-                        if fn.startswith("xuantam_hb_") and fn.endswith(".json"):
-                            with open(os.path.join(ws, fn), "r", encoding="utf-8") as f:
-                                data = json.load(f)
-                            uid = str(data.get("user_id", ""))
-                            if uid and data.get("timestamp", 0) >= hb_map.get(uid, {}).get("timestamp", 0):
-                                hb_map[uid] = data
-            except Exception:
-                continue
+        cmd = (
+            "head -n 1 -q "
+            "/sdcard/*/Workspace/xuantam_hb_*.json "
+            "/sdcard/Android/data/*/files/*/Workspace/xuantam_hb_*.json "
+            "/sdcard/Android/data/*/files/Workspace/xuantam_hb_*.json "
+            "/data/data/*/files/*/Workspace/xuantam_hb_*.json "
+            "/data/data/*/files/Workspace/xuantam_hb_*.json 2>/dev/null"
+        )
+        rc, out, _ = self.sys.run(cmd, root=True, timeout=5)
+        if rc == 0 and out:
+            for line in out.splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    data = json.loads(line)
+                    uid = str(data.get("user_id", "")).strip()
+                    if uid and data.get("timestamp", 0) >= hb_map.get(uid, {}).get("timestamp", 0):
+                        hb_map[uid] = data
+                except Exception:
+                    continue
         return hb_map
 
-    def launch_pkg_staged(self, pkg):
-        info = self.instances.setdefault(pkg, {
-            "user_id": "Unknown",
-            "username": self.sys.short_name(pkg),
-            "state": "INIT",
-            "rss_mb": 0,
-            "rejoin": 0,
-            "last_rj": 0,
-        })
+    def get_deep_url(self):
+        vip = self.cfg.get("vip_server_link", "").strip()
+        pid = str(self.cfg.get("place_id", DEFAULT_PLACE_ID)).strip()
+        return vip if (vip.startswith("http") or vip.startswith("roblox://")) else f"roblox://placeId={pid}"
+
+    def nudge_into_game(self, pkg):
+        """Gọi thẳng vào game khi tab đang kẹt ở sảnh (KHÔNG force-stop app)."""
+        info = self.instances[pkg]
         now = time.time()
-        cd = int(self.cfg.get("rejoin_cooldown", 30))
+        if now - info.get("last_nudge", 0) < 18:
+            return
+        info["last_nudge"] = now
+        info["state"] = "JOINING"
+        self.print_status(note=f"Đang đưa {self.sys.short_name(pkg)} từ sảnh vào game...")
+        url = self.get_deep_url()
+        cmd = f"am start -a android.intent.action.VIEW -d '{url}' -p {pkg} >/dev/null 2>&1"
+        self.sys.run(cmd, root=True, timeout=6)
+
+    def launch_pkg_clean(self, pkg, was_running=False):
+        """Khởi động lại tab khi app bị tắt/treo, có chờ 6s nhả phiên server."""
+        info = self.instances[pkg]
+        now = time.time()
+        cd = int(self.cfg.get("rejoin_cooldown", 25))
         if info["last_rj"] > 0 and now - info["last_rj"] < cd:
             return False
 
         info["state"] = "BOOTING"
         info["last_rj"] = now
+        info["last_nudge"] = now
         info["rejoin"] += 1
-        self.print_status(note=f"Đang nạp {self.sys.short_name(pkg)} (dồn CPU/Disk cho tab này)...")
 
-        vip = self.cfg.get("vip_server_link", "").strip()
-        pid = str(self.cfg.get("place_id", DEFAULT_PLACE_ID)).strip()
-        url = vip if (vip.startswith("http") or vip.startswith("roblox://")) else f"roblox://placeId={pid}"
+        if was_running:
+            self.print_status(note=f"Đóng {self.sys.short_name(pkg)} & chờ 6s nhả phiên server...")
+            self.sys.run(f"am force-stop {pkg}", root=True, timeout=5)
+            time.sleep(6)
 
-        # Giữ nguyên code_cache để không phải giải nén lại shader/Executor từ đầu
+        self.print_status(note=f"Đang mở {self.sys.short_name(pkg)}...")
+        url = self.get_deep_url()
         cmd = (
-            f"am force-stop {pkg} ; "
             f"am start -a android.intent.action.VIEW -d '{url}' -p {pkg} >/dev/null 2>&1 "
             f"|| monkey -p {pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1"
         )
         self.sys.run(cmd, root=True, timeout=8)
 
-        # Chờ tab này nạp xong nhân game & Executor (RAM >= 220MB) trước khi mở tab tiếp theo
-        max_wait = max(6, int(self.cfg.get("boot_wait_max", 14)))
+        max_wait = max(6, int(self.cfg.get("boot_wait_max", 12)))
         waited = 0
         while waited < max_wait:
             time.sleep(2)
@@ -581,7 +484,7 @@ class XuantamEngine:
             new_rss = st.get("rss_mb", 0)
             info["rss_mb"] = new_rss
             if new_pid:
-                self.opt.tune_game_pids([new_pid])
+                self.opt.protect_game_pids([new_pid])
             if new_pid and new_rss >= 220:
                 break
 
@@ -601,30 +504,30 @@ class XuantamEngine:
         h, m, s = up // 3600, (up % 3600) // 60, up % 60
         rt = f"{GRN}ROOT{R}" if self.sys.has_root else f"{RED}NO-ROOT{R}"
 
-        print(f"{CYN}{B}XUANTAM HUB v6.0{R} [{rt}] | ID:{YLW}{self.cfg.get('place_id')}{R} | {h:02d}:{m:02d}:{s:02d}")
-        print(f"RAM:{GRN}{used}/{tot}M ({pct}%){R} | Trống:{CYN}{avail}M{R} | CPU:{YLW}{cpu}{R} | .so:{self.opt.dedup_text}\n")
+        print(f"{CYN}{B}XUANTAM HUB v7.0{R} [{rt}] | ID:{YLW}{self.cfg.get('place_id')}{R} | {h:02d}:{m:02d}:{s:02d}")
+        print(f"RAM:{GRN}{used}/{tot}M ({pct}%){R} | Trống:{CYN}{avail}M{R} | CPU:{YLW}{cpu}{R}\n")
 
         for pkg, info in self.instances.items():
             short = self.sys.short_name(pkg)
             st = info["state"]
-            col = GRN if st == "ONLINE" else (CYN if st in ("LOADING", "BOOTING") else RED)
+            col = GRN if st == "ONLINE" else (CYN if st in ("LOADING", "BOOTING", "JOINING") else RED)
             ram_s = f"{info['rss_mb']}M" if info["rss_mb"] > 0 else "-"
             print(f" • {info['username']} ({short}) -> {col}{st}{R} | {ram_s} | RJ:{info['rejoin']}")
 
         if note:
             print(f"\n{YLW}➤ {note}{R}")
         else:
-            print(f"\n{D}Mở cuốn chiếu chống lag | Giữ nóng RAM game | Ctrl+C dừng{R}")
+            print(f"\n{D}Chống văng tab & chống lặp sảnh | Ctrl+C để dừng{R}")
 
     def start(self):
         enforce_single_instance()
-        print(f"{YLW}[*] Đang tối ưu RAM nền, gộp thư viện .so & nạp Autoexecute...{R}")
+        print(f"{YLW}[*] Khôi phục thông số chống văng tab & nạp Autoexecute...{R}")
         pkgs = self.get_targets()
         if not pkgs:
-            print(f"{RED}[!] Không tìm thấy Roblox/Clone nào. Kiểm tra Root (su).{R}")
+            print(f"{RED}[!] Không tìm thấy Roblox/Clone nào. Kiểm tra quyền Root (su).{R}")
             return
 
-        self.run_ram_cpu_tune()
+        self.opt.optimize_ram_safe()
         self.opt.deploy_autoexec(pkgs)
         self.start_time = time.time()
 
@@ -637,6 +540,7 @@ class XuantamEngine:
                 "rss_mb": 0,
                 "rejoin": 0,
                 "last_rj": 0,
+                "last_nudge": 0,
             }
 
         try:
@@ -644,12 +548,13 @@ class XuantamEngine:
                 now = time.time()
                 clean_m = int(self.cfg.get("auto_clean_ram_min", 4))
                 if clean_m > 0 and (now - self.last_clean) >= clean_m * 60:
-                    self.opt.squeeze_bg_only()
+                    self.opt.optimize_ram_safe()
                     self.last_clean = now
 
                 proc = self.sys.get_running_stats(pkgs)
-                hb_map = self.read_heartbeats()
-                hb_to = int(self.cfg.get("heartbeat_timeout", 75))
+                hb_map = self.read_heartbeats_root()
+                hb_to = int(self.cfg.get("heartbeat_timeout", 60))
+                target_pid = str(self.cfg.get("place_id", DEFAULT_PLACE_ID)).strip()
                 pids = []
 
                 for pkg in pkgs:
@@ -664,38 +569,53 @@ class XuantamEngine:
                     pid = proc.get(pkg, {}).get("pid")
                     rss = proc.get(pkg, {}).get("rss_mb", 0)
 
+                    # 1. App bị tắt hoàn toàn -> mở lại (đợi 6s nếu vừa mới chạy)
                     if not pid:
+                        was_up = info["state"] in ("ONLINE", "LOADING", "JOINING")
                         info["state"] = "OFFLINE"
                         info["rss_mb"] = 0
-                        self.launch_pkg_staged(pkg)
+                        self.launch_pkg_clean(pkg, was_running=was_up)
                         continue
 
                     info["rss_mb"] = rss
                     pids.append(pid)
                     hb = hb_map.get(info["user_id"])
-                    since = now - info["last_rj"]
+                    since_rj = now - info["last_rj"]
 
                     if hb:
                         age = now - float(hb.get("timestamp", 0))
+                        cur_place = str(hb.get("place_id", "")).strip()
                         if hb.get("username"):
                             info["username"] = hb["username"]
+
                         if age <= hb_to:
-                            info["state"] = "ONLINE"
-                        elif since > hb_to:
-                            self.launch_pkg_staged(pkg)
+                            # Đang ở sảnh (place_id == 0 hoặc khác map) -> gọi thẳng vào map, KHÔNG tắt app
+                            if cur_place and cur_place != "0" and cur_place != target_pid and not self.cfg.get("vip_server_link"):
+                                self.nudge_into_game(pkg)
+                            else:
+                                info["state"] = "ONLINE"
+                        else:
+                            # Nhịp tim ngừng quá 60s -> thử gọi deep-link trước, quá 110s mới force-stop
+                            if age < 110:
+                                self.nudge_into_game(pkg)
+                            elif since_rj > 90:
+                                self.launch_pkg_clean(pkg, was_running=True)
                     else:
-                        if rss < 65 and (info["last_rj"] == 0 or since > 65):
-                            self.launch_pkg_staged(pkg)
-                        elif info["last_rj"] == 0:
+                        # Chưa có nhịp tim (vừa mở hoặc đang kẹt ở sảnh ngoài game)
+                        if info["last_rj"] == 0 and rss >= 180:
                             info["state"] = "ONLINE"
-                        elif since > max(hb_to + 20, 95):
-                            self.launch_pkg_staged(pkg)
+                        elif rss >= 200 and since_rj > 25:
+                            # App đã nạp xong (>200MB) nhưng chưa vào map -> đẩy deep-link vào map
+                            self.nudge_into_game(pkg)
+                        elif rss < 70 and since_rj > 55:
+                            # Tiến trình chết đứng dưới 70MB -> khởi động lại
+                            self.launch_pkg_clean(pkg, was_running=True)
                         else:
                             info["state"] = "LOADING"
 
-                self.opt.tune_game_pids(pids)
+                self.opt.protect_game_pids(pids)
                 self.print_status()
-                time.sleep(max(6, int(self.cfg.get("check_interval", 10))))
+                time.sleep(max(6, int(self.cfg.get("check_interval", 8))))
 
         except KeyboardInterrupt:
             print(f"\n{YLW}[!] Đã dừng.{R}")
@@ -707,12 +627,12 @@ def main():
 
     if args and args[0].lower() in ("ram", "clean"):
         _, _, before, _ = eng.sys.get_ram_info()
-        print(f"{YLW}[*] Đang ép RAM nền & tối ưu CPU Executor...{R}")
-        eng.run_ram_cpu_tune()
+        print(f"{YLW}[*] Đang dọn RAM nền & khôi phục thông số chống văng tab...{R}")
+        eng.opt.optimize_ram_safe()
         _, _, after, pct = eng.sys.get_ram_info()
         diff = after - before
         sign = "+" if diff >= 0 else ""
-        print(f"{GRN}[✔] Xong! RAM trống: {after}MB ({sign}{diff}MB) | Dùng: {pct}% | Gộp: {eng.opt.dedup_text}{R}")
+        print(f"{GRN}[✔] Xong! RAM trống: {after}MB ({sign}{diff}MB) | Dùng: {pct}%{R}")
         return
 
     if args:
