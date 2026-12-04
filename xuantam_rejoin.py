@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-XUANTAM HUB v5.0 FINAL - ULTRA RAM/CPU SQUEEZE & FAST MULTI-TAB
-- Tắt mặc định Fix Lag & không màn đen Lua (tự do dùng script Autoexecute)
-- Mở tab nhanh (2s/tab) + ưu tiên CPU cho luồng Executor/Lua Worker
-- Tự động ép RAM, chống phân mảnh bộ nhớ & gộp thư viện .so định kỳ 3 phút
+XUANTAM HUB v6.0 - STAGED FAST BOOT & ZERO-STUTTER RAM/EXECUTOR TUNER
+- Mở cuốn chiếu từng tab (chờ nạp xong nhân & Executor mới mở tab kế -> chống nghẽn CPU/Disk)
+- Giữ nóng RAM game/Executor (swappiness=10, không xả cache của game, giữ code_cache)
+- Nhường tài nguyên cho Autoexecute script chính lên ngay khi vào map
 """
 
 import os
@@ -13,6 +13,7 @@ import re
 import time
 import json
 import shlex
+import signal
 import subprocess
 
 try:
@@ -30,17 +31,18 @@ CYN = "\033[96m"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "xuantam_config.json")
+PID_FILE = os.path.join(BASE_DIR, "xuantam_rejoin.pid")
 DEFAULT_PLACE_ID = "8737899170"
 
 DEFAULT_CONFIG = {
     "place_id": DEFAULT_PLACE_ID,
     "vip_server_link": "",
     "selected_packages": [],
-    "check_interval": 8,
-    "heartbeat_timeout": 60,
-    "launch_delay": 2,
-    "rejoin_cooldown": 25,
-    "auto_clean_ram_min": 3,
+    "check_interval": 10,
+    "heartbeat_timeout": 75,
+    "boot_wait_max": 14,
+    "rejoin_cooldown": 30,
+    "auto_clean_ram_min": 4,
     "apply_fflags": False,
 }
 
@@ -57,10 +59,29 @@ BLOAT_PACKAGES = (
 )
 
 
+def enforce_single_instance():
+    if os.path.exists(PID_FILE):
+        try:
+            with open(PID_FILE, "r") as f:
+                old_pid = int(f.read().strip())
+            if old_pid != os.getpid() and os.path.exists(f"/proc/{old_pid}"):
+                os.kill(old_pid, signal.SIGKILL)
+                time.sleep(0.3)
+        except Exception:
+            pass
+    try:
+        with open(PID_FILE, "w") as f:
+            f.write(str(os.getpid()))
+    except Exception:
+        pass
+
+
 def build_lua_companion():
-    return """-- [[ XUANTAM HUB v5.0 - FAST NON-BLOCKING HEARTBEAT & ANTI-AFK ]]
+    return """-- [[ XUANTAM HUB v6.0 - YIELDING HEARTBEAT & ANTI-AFK ]]
 task.spawn(function()
-    repeat task.wait(0.2) until game:IsLoaded()
+    repeat task.wait(0.5) until game:IsLoaded()
+    -- Nhường 3 giây đầu cho script Autoexecute chính của bạn khởi chạy trước
+    task.wait(3)
 
     local Players = game:GetService("Players")
     local VirtualUser = game:GetService("VirtualUser")
@@ -70,7 +91,7 @@ task.spawn(function()
 
     local LocalPlayer = Players.LocalPlayer
     while not LocalPlayer do
-        task.wait(0.2)
+        task.wait(0.5)
         LocalPlayer = Players.LocalPlayer
     end
 
@@ -86,7 +107,7 @@ task.spawn(function()
 
     pcall(function()
         GuiService.ErrorMessageChanged:Connect(function()
-            task.wait(1.5)
+            task.wait(2)
             pcall(function()
                 TeleportService:Teleport(game.PlaceId, LocalPlayer)
             end)
@@ -103,7 +124,7 @@ task.spawn(function()
                 }))
             end
         end)
-        task.wait(5)
+        task.wait(8)
     end
 end)
 """
@@ -268,7 +289,7 @@ class SystemHelper:
         return None, None
 
 
-class UltraOptimizer:
+class SmartOptimizer:
     def __init__(self, sys_helper: SystemHelper):
         self.sys = sys_helper
         self.dedup_text = "0 file"
@@ -389,7 +410,8 @@ print(f"{{linked}} file (~{{saved / 1048576.0:.0f}}MB)")
         if rc == 0 and out:
             self.dedup_text = out.strip()
 
-    def squeeze_system_ram(self):
+    def squeeze_bg_only(self):
+        """Chỉ ép RAM app nền/bloatware, tuyệt đối giữ nóng thư viện của Roblox & Executor."""
         self_pid = os.getpid()
         bloat = " ; ".join(
             f"if pidof {p} >/dev/null 2>&1; then cmd activity force-stop {p} >/dev/null 2>&1 || am force-stop {p} >/dev/null 2>&1 || true; fi"
@@ -404,23 +426,20 @@ print(f"{{linked}} file (~{{saved / 1048576.0:.0f}}MB)")
         )
         cmd = (
             f"echo -500 > /proc/{self_pid}/oom_score_adj 2>/dev/null || true; "
-            "echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true; "
-            "echo 65 > /proc/sys/vm/swappiness 2>/dev/null || true; "
-            "echo 200 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true; "
+            "echo 10 > /proc/sys/vm/swappiness 2>/dev/null || true; "
+            "echo 120 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true; "
             "echo 0 > /proc/sys/vm/watermark_boost_factor 2>/dev/null || true; "
-            "echo 10 > /proc/sys/vm/dirty_ratio 2>/dev/null || true; "
-            "echo 5 > /proc/sys/vm/dirty_background_ratio 2>/dev/null || true; "
             "settings put global window_animation_scale 0.0 2>/dev/null || true; "
             "settings put global transition_animation_scale 0.0 2>/dev/null || true; "
             "settings put global animator_duration_scale 0.0 2>/dev/null || true; "
             "settings put global activity_manager_constants max_cached_processes=2 2>/dev/null || true; "
             f"{bloat}; {squeeze_bg}"
-            "sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; "
-            "echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true"
+            "echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true"
         )
-        self.sys.run(cmd, root=True, timeout=14)
+        self.sys.run(cmd, root=True, timeout=12)
 
-    def boost_game_and_executor_pids(self, pids):
+    def tune_game_pids(self, pids):
+        """Ưu tiên I/O ổ cứng & luồng Lua Executor, hạ luồng âm thanh/telemetry xuống idle."""
         if not self.sys.has_root or not pids:
             return
         pids_str = " ".join(str(p) for p in pids if p)
@@ -431,21 +450,17 @@ print(f"{{linked}} file (~{{saved / 1048576.0:.0f}}MB)")
             f"for pid in {pids_str}; do "
             "  [ -d \"/proc/$pid\" ] || continue; "
             "  echo -900 > \"/proc/$pid/oom_score_adj\" 2>/dev/null || true; "
-            "  ionice -c 2 -n 2 -p \"$pid\" >/dev/null 2>&1 || true; "
-            "  [ -f \"/proc/$pid/clear_refs\" ] && echo 3 > \"/proc/$pid/clear_refs\" 2>/dev/null || true; "
-            "  [ -f \"/proc/$pid/reclaim\" ] && echo file > \"/proc/$pid/reclaim\" 2>/dev/null || true; "
+            "  ionice -c 2 -n 0 -p \"$pid\" >/dev/null 2>&1 || true; "
             "  for td in /proc/$pid/task/*; do "
             "    [ -f \"$td/comm\" ] || continue; "
             "    tid=\"${td##*/}\"; "
             "    IFS= read -r cn < \"$td/comm\" 2>/dev/null || continue; "
             "    case \"$cn\" in "
-            "      *\"RBX Worker\"*|*Lua*|*lua*|*Delta*|*Executor*|*ThreadPool*) "
-            "        renice -n -5 -p \"$tid\" >/dev/null 2>&1 || true ;; "
+            "      *\"RBX Worker\"*|*Lua*|*lua*|*Delta*|*Executor*) "
+            "        renice -n -2 -p \"$tid\" >/dev/null 2>&1 || true ;; "
             "      *FMOD*|*fmod*|*Audio*|*audio*|*Sound*|*sound*|*AAudio*|*OpenSL*|*Crashpad*|*Telemetry*|*Perfetto*) "
             "        chrt -i -p 0 \"$tid\" >/dev/null 2>&1 || true; "
             "        renice -n 19 -p \"$tid\" >/dev/null 2>&1 || true ;; "
-            "      *RenderThread*|*hwuiTask*|*Shader*|*Vulkan*|*GLThread*|*Mali*|*mali*|*kgsl*|*GPU*|*EGL*) "
-            "        renice -n 15 -p \"$tid\" >/dev/null 2>&1 || true ;; "
             "    esac; "
             "  done; "
             "done"
@@ -457,7 +472,7 @@ class XuantamEngine:
     def __init__(self):
         self.sys = SystemHelper()
         self.cfg = self.load_config()
-        self.opt = UltraOptimizer(self.sys)
+        self.opt = SmartOptimizer(self.sys)
         self.instances = {}
         self.last_clean = time.time()
         self.start_time = time.time()
@@ -492,16 +507,16 @@ class XuantamEngine:
             return valid if valid else all_pkgs
         return all_pkgs
 
-    def run_full_ram_cpu_tune(self):
+    def run_ram_cpu_tune(self):
         pkgs = self.get_targets()
-        self.opt.squeeze_system_ram()
+        self.opt.squeeze_bg_only()
         if len(pkgs) >= 2:
             self.opt.dedup_libs(pkgs)
         if pkgs:
             st = self.sys.get_running_stats(pkgs)
             pids = [v["pid"] for v in st.values() if v.get("pid")]
             if pids:
-                self.opt.boost_game_and_executor_pids(pids)
+                self.opt.tune_game_pids(pids)
 
     def read_heartbeats(self):
         hb_map = {}
@@ -524,7 +539,7 @@ class XuantamEngine:
                 continue
         return hb_map
 
-    def launch_pkg_fast(self, pkg):
+    def launch_pkg_staged(self, pkg):
         info = self.instances.setdefault(pkg, {
             "user_id": "Unknown",
             "username": self.sys.short_name(pkg),
@@ -534,25 +549,41 @@ class XuantamEngine:
             "last_rj": 0,
         })
         now = time.time()
-        cd = int(self.cfg.get("rejoin_cooldown", 25))
+        cd = int(self.cfg.get("rejoin_cooldown", 30))
         if info["last_rj"] > 0 and now - info["last_rj"] < cd:
             return False
 
-        info["state"] = "REJOIN"
+        info["state"] = "BOOTING"
         info["last_rj"] = now
         info["rejoin"] += 1
+        self.print_status(note=f"Đang nạp {self.sys.short_name(pkg)} (dồn CPU/Disk cho tab này)...")
 
         vip = self.cfg.get("vip_server_link", "").strip()
         pid = str(self.cfg.get("place_id", DEFAULT_PLACE_ID)).strip()
         url = vip if (vip.startswith("http") or vip.startswith("roblox://")) else f"roblox://placeId={pid}"
 
+        # Giữ nguyên code_cache để không phải giải nén lại shader/Executor từ đầu
         cmd = (
             f"am force-stop {pkg} ; "
-            f"rm -rf /data/data/{pkg}/cache/* /data/data/{pkg}/code_cache/* 2>/dev/null ; "
-            f"am start -W -a android.intent.action.VIEW -d '{url}' -p {pkg} >/dev/null 2>&1 "
+            f"am start -a android.intent.action.VIEW -d '{url}' -p {pkg} >/dev/null 2>&1 "
             f"|| monkey -p {pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1"
         )
         self.sys.run(cmd, root=True, timeout=8)
+
+        # Chờ tab này nạp xong nhân game & Executor (RAM >= 220MB) trước khi mở tab tiếp theo
+        max_wait = max(6, int(self.cfg.get("boot_wait_max", 14)))
+        waited = 0
+        while waited < max_wait:
+            time.sleep(2)
+            waited += 2
+            st = self.sys.get_running_stats([pkg]).get(pkg, {})
+            new_pid = st.get("pid")
+            new_rss = st.get("rss_mb", 0)
+            info["rss_mb"] = new_rss
+            if new_pid:
+                self.opt.tune_game_pids([new_pid])
+            if new_pid and new_rss >= 220:
+                break
 
         uid, uname = self.sys.read_account(pkg)
         if uid:
@@ -562,7 +593,7 @@ class XuantamEngine:
         info["state"] = "LOADING"
         return True
 
-    def print_status(self):
+    def print_status(self, note=""):
         os.system("clear")
         tot, used, avail, pct = self.sys.get_ram_info()
         cpu = self.sys.get_cpu_load()
@@ -570,26 +601,30 @@ class XuantamEngine:
         h, m, s = up // 3600, (up % 3600) // 60, up % 60
         rt = f"{GRN}ROOT{R}" if self.sys.has_root else f"{RED}NO-ROOT{R}"
 
-        print(f"{CYN}{B}XUANTAM HUB v5.0{R} [{rt}] | ID:{YLW}{self.cfg.get('place_id')}{R} | {h:02d}:{m:02d}:{s:02d}")
+        print(f"{CYN}{B}XUANTAM HUB v6.0{R} [{rt}] | ID:{YLW}{self.cfg.get('place_id')}{R} | {h:02d}:{m:02d}:{s:02d}")
         print(f"RAM:{GRN}{used}/{tot}M ({pct}%){R} | Trống:{CYN}{avail}M{R} | CPU:{YLW}{cpu}{R} | .so:{self.opt.dedup_text}\n")
 
         for pkg, info in self.instances.items():
             short = self.sys.short_name(pkg)
             st = info["state"]
-            col = GRN if st == "ONLINE" else (CYN if st == "LOADING" else (YLW if st == "REJOIN" else RED))
+            col = GRN if st == "ONLINE" else (CYN if st in ("LOADING", "BOOTING") else RED)
             ram_s = f"{info['rss_mb']}M" if info["rss_mb"] > 0 else "-"
             print(f" • {info['username']} ({short}) -> {col}{st}{R} | {ram_s} | RJ:{info['rejoin']}")
 
-        print(f"\n{D}Tự ép RAM mỗi {self.cfg.get('auto_clean_ram_min', 3)}p | FixLag: OFF | Ctrl+C để dừng{R}")
+        if note:
+            print(f"\n{YLW}➤ {note}{R}")
+        else:
+            print(f"\n{D}Mở cuốn chiếu chống lag | Giữ nóng RAM game | Ctrl+C dừng{R}")
 
     def start(self):
-        print(f"{YLW}[*] Đang siêu ép RAM, tối ưu CPU Executor & nạp Autoexecute...{R}")
+        enforce_single_instance()
+        print(f"{YLW}[*] Đang tối ưu RAM nền, gộp thư viện .so & nạp Autoexecute...{R}")
         pkgs = self.get_targets()
         if not pkgs:
             print(f"{RED}[!] Không tìm thấy Roblox/Clone nào. Kiểm tra Root (su).{R}")
             return
 
-        self.run_full_ram_cpu_tune()
+        self.run_ram_cpu_tune()
         self.opt.deploy_autoexec(pkgs)
         self.start_time = time.time()
 
@@ -607,15 +642,14 @@ class XuantamEngine:
         try:
             while True:
                 now = time.time()
-                clean_m = int(self.cfg.get("auto_clean_ram_min", 3))
+                clean_m = int(self.cfg.get("auto_clean_ram_min", 4))
                 if clean_m > 0 and (now - self.last_clean) >= clean_m * 60:
-                    self.opt.squeeze_system_ram()
+                    self.opt.squeeze_bg_only()
                     self.last_clean = now
 
                 proc = self.sys.get_running_stats(pkgs)
                 hb_map = self.read_heartbeats()
-                hb_to = int(self.cfg.get("heartbeat_timeout", 60))
-                delay = max(1, int(self.cfg.get("launch_delay", 2)))
+                hb_to = int(self.cfg.get("heartbeat_timeout", 75))
                 pids = []
 
                 for pkg in pkgs:
@@ -633,9 +667,7 @@ class XuantamEngine:
                     if not pid:
                         info["state"] = "OFFLINE"
                         info["rss_mb"] = 0
-                        if self.launch_pkg_fast(pkg):
-                            self.print_status()
-                            time.sleep(delay)
+                        self.launch_pkg_staged(pkg)
                         continue
 
                     info["rss_mb"] = rss
@@ -650,26 +682,20 @@ class XuantamEngine:
                         if age <= hb_to:
                             info["state"] = "ONLINE"
                         elif since > hb_to:
-                            if self.launch_pkg_fast(pkg):
-                                self.print_status()
-                                time.sleep(delay)
+                            self.launch_pkg_staged(pkg)
                     else:
-                        if rss < 55 and (info["last_rj"] == 0 or since > 55):
-                            if self.launch_pkg_fast(pkg):
-                                self.print_status()
-                                time.sleep(delay)
+                        if rss < 65 and (info["last_rj"] == 0 or since > 65):
+                            self.launch_pkg_staged(pkg)
                         elif info["last_rj"] == 0:
                             info["state"] = "ONLINE"
-                        elif since > max(hb_to + 15, 75):
-                            if self.launch_pkg_fast(pkg):
-                                self.print_status()
-                                time.sleep(delay)
+                        elif since > max(hb_to + 20, 95):
+                            self.launch_pkg_staged(pkg)
                         else:
                             info["state"] = "LOADING"
 
-                self.opt.boost_game_and_executor_pids(pids)
+                self.opt.tune_game_pids(pids)
                 self.print_status()
-                time.sleep(max(5, int(self.cfg.get("check_interval", 8))))
+                time.sleep(max(6, int(self.cfg.get("check_interval", 10))))
 
         except KeyboardInterrupt:
             print(f"\n{YLW}[!] Đã dừng.{R}")
@@ -681,8 +707,8 @@ def main():
 
     if args and args[0].lower() in ("ram", "clean"):
         _, _, before, _ = eng.sys.get_ram_info()
-        print(f"{YLW}[*] Đang siêu ép RAM, chống phân mảnh & tối ưu CPU...{R}")
-        eng.run_full_ram_cpu_tune()
+        print(f"{YLW}[*] Đang ép RAM nền & tối ưu CPU Executor...{R}")
+        eng.run_ram_cpu_tune()
         _, _, after, pct = eng.sys.get_ram_info()
         diff = after - before
         sign = "+" if diff >= 0 else ""
