@@ -19,21 +19,29 @@ echo -e "${YELLOW}[1/4] Dang thiet lap quyen bo nho...${NC}"
 termux-setup-storage >/dev/null 2>&1 || true
 sleep 2
 
-# 2. Tu dong cap nhat goi & cai Python + Curl
-echo -e "${YELLOW}[2/4] Dang cai dat Python va Curl...${NC}"
+# 2. Cap nhat Python, OpenSSL va Curl dong bo
+echo -e "${YELLOW}[2/4] Dang cai dat Python, OpenSSL va Curl...${NC}"
 export DEBIAN_FRONTEND=noninteractive
 yes "" | pkg update -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" >/dev/null 2>&1 || true
-pkg install -y python curl -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+pkg install -y python openssl curl -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
 
-# 3. Tai file tool chinh tu GitHub namnhamai1010-sudo/xuantam
+# 3. Tai file bang Python (tranh loi xung dot thu vien libcurl)
 echo -e "${YELLOW}[3/4] Dang tai ${TOOL_FILE} tu GitHub...${NC}"
 TMP_PATH="$HOME/${TOOL_FILE}"
-HTTP_CODE=$(curl -sL -w "%{http_code}" "${REPO_RAW}/${TOOL_FILE}" -o "${TMP_PATH}")
+rm -f "${TMP_PATH}"
 
-if [ "$HTTP_CODE" != "200" ] || [ ! -s "${TMP_PATH}" ]; then
-    echo -e "${RED}[LOI] Khong tai duoc ${TOOL_FILE} (Ma loi HTTP: ${HTTP_CODE})!${NC}"
-    echo -e "${YELLOW}Kiem tra lai tren GitHub: Repo 'xuantam' phai la Public, nhanh main, ten file dung la '${TOOL_FILE}'.${NC}"
-    rm -f "${TMP_PATH}"
+python - << EOF
+import urllib.request, sys
+try:
+    urllib.request.urlretrieve("${REPO_RAW}/${TOOL_FILE}", "${TMP_PATH}")
+except Exception as e:
+    print("ERR:", e)
+    sys.exit(1)
+EOF
+
+if [ ! -s "${TMP_PATH}" ]; then
+    echo -e "${RED}[LOI] Khong tai duoc ${TOOL_FILE} tu GitHub!${NC}"
+    echo -e "${YELLOW}Kiem tra lai repo 'xuantam' phai la Public va co file '${TOOL_FILE}' o nhanh main.${NC}"
     return 1 2>/dev/null || exit 1
 fi
 
