@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# XUANTAM REJON v2.6 (Fix 20m Kick on No-3D + Dark Overlay + Noka Autoexec)
+# XUANTAM REJON v2.6 (No White-Screen + Auto Anti-AFK No-GUI)
 import sys
 import glob
 
@@ -46,7 +46,7 @@ C_DIM    = "\033[2m"
 C_RESET  = "\033[0m"
 
 APP_NAME    = "XUANTAM REJON"
-APP_VERSION = "v2.6 No-20m"
+APP_VERSION = "v2.6 Clean AFK"
 
 CHROME_EPOCH_OFFSET       = 11644473600
 COOKIE_TTL_DAYS           = 365
@@ -64,7 +64,7 @@ OC_BRIDGE_SUBDIR          = "oc_bridge"
 TAB_OVERLAY_FILENAME      = "xuantam_tabname.lua"
 CONSOLE_BRIDGE_FILENAME   = "xuantam_local_bridge.lua"
 PS99_TRACKER_FILENAME     = "xuantam_ps99_track.lua"
-HEADLESS_RAM_FILENAME     = "xuantam_headless_ram.lua"
+LEGACY_HEADLESS_FILENAME  = "xuantam_headless_ram.lua"
 ANTIAFK_FILENAME          = "xuantam_antiafk.lua"
 PS99_UNIVERSE_ID          = 3317771874
 
@@ -82,7 +82,7 @@ ROBLOX_CLIENT_KEYWORDS = (
     "hydrogen", "vega", "trigon", "evon", "noka",
 )
 
-ANTIAFK_LUA = r"""-- Managed by XUANTAM REJON v2.6: Anti-AFK xuyên màn đen / No-3D
+ANTIAFK_LUA = r"""-- Managed by XUANTAM REJON v2.6: Headless Anti-AFK (No GUI, No White-Screen)
 local env = (getgenv and getgenv()) or _G
 local runId = (env.__XT_ANTIAFK_RUN or 0) + 1
 env.__XT_ANTIAFK_RUN = runId
@@ -102,6 +102,10 @@ task.spawn(function()
         return game:GetService("VirtualInputManager")
     end)
 
+    pcall(function()
+        RunService:Set3dRenderingEnabled(true)
+    end)
+
     local LocalPlayer = Players.LocalPlayer
     while not LocalPlayer do
         Players.PlayerAdded:Wait()
@@ -112,40 +116,17 @@ task.spawn(function()
 
     local function sendActivityPulse()
         if not env.XuantamAntiAFK or env.__XT_ANTIAFK_RUN ~= runId then return end
-
-        -- Nhả 3D 0.25s để Android SurfaceView nhận sự kiện đầu vào reset mốc 20p
-        local wasNo3D = (env.__XT_NO3D_ENABLED == true)
-        if wasNo3D then
-            pcall(function() RunService:Set3dRenderingEnabled(true) end)
-            task.wait(0.12)
-        end
-
         pcall(function()
-            local cam = workspace.CurrentCamera
-            local cf = cam and cam.CFrame or CFrame.new()
             VirtualUser:CaptureController()
-            VirtualUser:Button2Down(Vector2.new(1, 1), cf)
-            task.wait(0.06)
-            VirtualUser:Button2Up(Vector2.new(1, 1), cf)
+            VirtualUser:ClickButton2(Vector2.new())
         end)
-
-        if type(mouse1click) == "function" then
-            pcall(mouse1click)
-        end
-        if type(keypress) == "function" and type(keyrelease) == "function" then
-            pcall(function()
-                keypress(0x20)
-                task.wait(0.05)
-                keyrelease(0x20)
-            end)
-        elseif okVIM and VirtualInputManager then
+        if okVIM and VirtualInputManager then
             pcall(function()
                 VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
                 task.wait(0.05)
                 VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
             end)
         end
-
         pcall(function()
             local char = LocalPlayer.Character
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -153,15 +134,10 @@ task.spawn(function()
             if hrp and hum and hum.Health > 0 then
                 local origin = hrp.CFrame
                 hrp.CFrame = origin * CFrame.new(0.25, 0, 0)
-                task.wait(0.1)
+                task.wait(0.15)
                 hrp.CFrame = origin
             end
         end)
-
-        if wasNo3D then
-            task.wait(0.08)
-            pcall(function() RunService:Set3dRenderingEnabled(false) end)
-        end
     end
 
     local function unhookIdled()
@@ -193,8 +169,6 @@ task.spawn(function()
             end
         end),
     }
-
-    task.delay(25, sendActivityPulse)
 
     while env.__XT_ANTIAFK_RUN == runId do
         task.wait(intervalSec)
@@ -370,243 +344,9 @@ task.spawn(function()
 end)
 """
 
-HEADLESS_RAM_LUA_TEMPLATE = r"""-- Managed by XUANTAM REJON v2.6: Safe Dark Headless RAM (No White Glare)
-local env = (getgenv and getgenv()) or _G
-local HEADLESS_CFG_SIG = "xt_v26___DISABLE_3D_RENDER_____TARGET_FPS_CAP_____IDLE_FPS_CAP__"
-if env.__XT_HEADLESS_SIG == HEADLESS_CFG_SIG and env.__XT_HEADLESS_ACTIVE then return end
-env.__XT_HEADLESS_ACTIVE = true
-env.__XT_HEADLESS_SIG = HEADLESS_CFG_SIG
-
-local DISABLE_3D_RENDER = __DISABLE_3D_RENDER__
-local TARGET_FPS_CAP = __TARGET_FPS_CAP__
-local IDLE_FPS_CAP = __IDLE_FPS_CAP__
-env.__XT_NO3D_ENABLED = DISABLE_3D_RENDER
-local fpsBoostUntil = os.clock() + 85
-
-local function currentFpsCap()
-    if IDLE_FPS_CAP >= TARGET_FPS_CAP or os.clock() < fpsBoostUntil then
-        return TARGET_FPS_CAP
-    end
-    return IDLE_FPS_CAP
-end
-
-local function ensureDarkCurtain()
-    if not DISABLE_3D_RENDER then return end
-    pcall(function()
-        local CoreGui = game:GetService("CoreGui")
-        local parentGui = (gethui and gethui()) or CoreGui
-        if parentGui:FindFirstChild("XuantamDarkCover") then return end
-        local sg = Instance.new("ScreenGui")
-        sg.Name = "XuantamDarkCover"
-        sg.ResetOnSpawn = false
-        sg.IgnoreGuiInset = true
-        sg.DisplayOrder = 100
-        sg.Parent = parentGui
-
-        local bg = Instance.new("Frame")
-        bg.Size = UDim2.new(1, 0, 1, 0)
-        bg.BackgroundColor3 = Color3.fromRGB(6, 8, 12)
-        bg.BorderSizePixel = 0
-        bg.Active = false
-        bg.Parent = sg
-    end)
-end
-
-local function applyEngineCaps()
-    if type(setfpscap) == "function" then
-        pcall(setfpscap, currentFpsCap())
-    end
-    pcall(function()
-        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
-        settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level01
-    end)
-    pcall(function()
-        local ugs = UserSettings():GetService("UserGameSettings")
-        ugs.MasterVolume = 0
-        ugs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
-    end)
-    ensureDarkCurtain()
-    pcall(function()
-        game:GetService("RunService"):Set3dRenderingEnabled(not DISABLE_3D_RENDER)
-    end)
-    pcall(function()
-        game:GetService("StarterGui"):SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
-    end)
-end
-
-applyEngineCaps()
-
-task.spawn(function()
-    if not game:IsLoaded() then game.Loaded:Wait() end
-    applyEngineCaps()
-
-    local Players = game:GetService("Players")
-    local RunService = game:GetService("RunService")
-    local Lighting = game:GetService("Lighting")
-    local Workspace = game:GetService("Workspace")
-    local ReplicatedStorage = game:GetService("ReplicatedStorage")
-    local SoundService = game:GetService("SoundService")
-
-    local lp = Players.LocalPlayer
-    while not lp do
-        Players.PlayerAdded:Wait()
-        lp = Players.LocalPlayer
-    end
-
-    task.wait(1.5)
-
-    pcall(function()
-        local lib = ReplicatedStorage:FindFirstChild("Library")
-        local varsInst = lib and (lib:FindFirstChild("Variables") or (lib:FindFirstChild("Client") and lib.Client:FindFirstChild("Variables")))
-        if varsInst and varsInst:IsA("ModuleScript") then
-            local okV, vars = pcall(require, varsInst)
-            if okV and type(vars) == "table" then vars.PotatoMode = true end
-        end
-    end)
-
-    pcall(function()
-        Lighting.GlobalShadows = false
-        Lighting.FogEnd = 9e9
-        Lighting.Brightness = 0
-        for _, c in ipairs(Lighting:GetChildren()) do
-            if c:IsA("PostEffect") or c:IsA("Clouds") then
-                c.Enabled = false
-            elseif c:IsA("Atmosphere") then
-                c.Density = 0; c.Glare = 0; c.Haze = 0
-            end
-        end
-    end)
-
-    pcall(function()
-        local ter = Workspace:FindFirstChildOfClass("Terrain")
-        if ter then
-            ter.WaterWaveSize = 0
-            ter.WaterWaveSpeed = 0
-            ter.WaterReflectance = 0
-            ter.WaterTransparency = 1
-            ter.Decoration = false
-        end
-    end)
-
-    local function stripFast(inst)
-        local cls = inst.ClassName
-        if cls == "ParticleEmitter" or cls == "Trail" or cls == "Beam" or cls == "Fire" or cls == "Smoke" or cls == "Sparkles" or cls == "Highlight" then
-            inst.Enabled = false
-        elseif cls == "Decal" or cls == "Texture" then
-            inst.Transparency = 1
-        elseif cls == "Sound" then
-            inst.Volume = 0
-            inst:Stop()
-        elseif cls == "ViewportFrame" then
-            inst.Visible = false
-        elseif cls == "PointLight" or cls == "SpotLight" or cls == "SurfaceLight" then
-            inst.Enabled = false
-        elseif cls == "Part" or cls == "MeshPart" or cls == "UnionOperation" then
-            inst.Material = Enum.Material.SmoothPlastic
-            inst.Reflectance = 0
-            inst.CastShadow = false
-        end
-    end
-
-    for i, inst in ipairs(Workspace:GetDescendants()) do
-        stripFast(inst)
-        if i % 600 == 0 then task.wait() end
-    end
-
-    local stripConn = Workspace.DescendantAdded:Connect(stripFast)
-    task.delay(60, function()
-        if stripConn then stripConn:Disconnect(); stripConn = nil end
-    end)
-
-    local pg = lp:FindFirstChildOfClass("PlayerGui")
-    if pg then
-        for i, inst in ipairs(pg:GetDescendants()) do
-            if inst.ClassName == "ViewportFrame" or inst.ClassName == "ParticleEmitter" then
-                stripFast(inst)
-            end
-            if i % 400 == 0 then task.wait() end
-        end
-        local pgConn = pg.DescendantAdded:Connect(function(inst)
-            local cls = inst.ClassName
-            if cls == "ViewportFrame" or cls == "ParticleEmitter" or cls == "Sound" then
-                stripFast(inst)
-            end
-        end)
-        task.delay(60, function()
-            if pgConn then pgConn:Disconnect(); pgConn = nil end
-        end)
-    end
-
-    local function hideOtherChar(plr)
-        if plr == lp then return end
-        local function onChar(ch)
-            task.delay(1.0, function()
-                if not (ch and ch.Parent) then return end
-                for _, d in ipairs(ch:GetDescendants()) do
-                    if d:IsA("BasePart") then
-                        d.LocalTransparencyModifier = 1
-                    elseif d:IsA("Decal") or d:IsA("Texture") then
-                        d.Transparency = 1
-                    end
-                end
-            end)
-        end
-        if plr.Character then onChar(plr.Character) end
-        plr.CharacterAdded:Connect(onChar)
-    end
-    for _, plr in ipairs(Players:GetPlayers()) do hideOtherChar(plr) end
-    Players.PlayerAdded:Connect(hideOtherChar)
-
-    pcall(function()
-        for _, s in ipairs(SoundService:GetDescendants()) do
-            if s.ClassName == "Sound" then s.Volume = 0; s:Stop() end
-        end
-    end)
-
-    env.__XT_HEADLESS_DONE = true
-
-    while env.__XT_HEADLESS_ACTIVE do
-        task.wait(25.0)
-        if type(setfpscap) == "function" then
-            pcall(setfpscap, currentFpsCap())
-        end
-        ensureDarkCurtain()
-        if DISABLE_3D_RENDER then
-            pcall(function() RunService:Set3dRenderingEnabled(false) end)
-        end
-        local things = Workspace:FindFirstChild("__THINGS")
-        if things then
-            for _, folderName in ipairs({"Orbs", "Lootbags"}) do
-                local f = things:FindFirstChild(folderName)
-                if f then
-                    for _, obj in ipairs(f:GetChildren()) do
-                        if obj:IsA("BasePart") then obj.Transparency = 1 end
-                    end
-                end
-            end
-        end
-    end
-end)
-"""
-
-HEADLESS_CLIENT_FFLAGS = {
-    "DFIntTextureCompositorActiveJobs": "0",
-    "FFlagDisablePostFx": "True",
-    "DFFlagTextureQualityOverrideEnabled": "True",
-    "DFIntTextureQualityOverride": "0",
-    "FIntRenderShadowIntensity": "0",
-    "FFlagDebugSkyGray": "True",
-    "DFIntDebugFRMQualityLevelOverride": "1",
-    "FFlagLuaAppEnableLowMemoryMode": "True",
-    "FIntFRMMinGrassDistance": "0",
-    "FIntFRMMaxGrassDistance": "0",
-    "FIntRenderGrassDetailStrands": "0",
-    "FIntSoundServiceMaxChannels": "1",
-    "DFIntDebugDynamicRenderKiloPixels": "8",
-    "FIntMSAASampleCount": "0",
-    "DFFlagDebugRenderForceTechnologyVoxel": "True",
-}
-
+# ============================================================
+# QUẢN LÝ THƯ MỤC & CẤU HÌNH NỘI BỘ
+# ============================================================
 def get_work_dir():
     sd_dir = "/sdcard/Download/xuantam_rejon"
     home_dir = os.path.expanduser("~/xuantam_rejon")
@@ -641,10 +381,6 @@ DEFAULT_CONFIG = {
     "tab_name_overlay": True,
     "local_bridge": True,
     "ps99_tracker": True,
-    "headless_enabled": True,
-    "headless_no_3d": True,
-    "headless_fps_cap": 10,
-    "headless_idle_fps_cap": 5,
     "headless_root_reclaim": True,
     "headless_memcg_target_mb": 420,
     "auto_compact_enabled": True,
@@ -690,8 +426,6 @@ def load_cfg():
         cfg["stagger_delay"] = max(8, int(cfg.get("stagger_delay", 22) or 22))
         cfg["offline_strikes"] = max(6, min(20, int(cfg.get("offline_strikes", OFFLINE_STRIKES_TO_REJOIN) or OFFLINE_STRIKES_TO_REJOIN)))
         cfg["max_tabs"] = max(0, int(cfg.get("max_tabs", 0) or 0))
-        cfg["headless_fps_cap"] = max(4, min(60, int(cfg.get("headless_fps_cap", 10) or 10)))
-        cfg["headless_idle_fps_cap"] = max(4, min(cfg["headless_fps_cap"], int(cfg.get("headless_idle_fps_cap", 5) or 5)))
         cfg["headless_memcg_target_mb"] = max(180, min(950, int(cfg.get("headless_memcg_target_mb", 420) or 420)))
         ac_int = int(cfg.get("auto_compact_interval", 360) if cfg.get("auto_compact_interval") is not None else 360)
         cfg["auto_compact_interval"] = 0 if ac_int <= 0 else max(30, min(900, ac_int))
@@ -728,6 +462,9 @@ def save_cfg(data):
                 except Exception:
                     pass
 
+# ============================================================
+# SHELL & ROOT HELPERS
+# ============================================================
 def _is_root_uid():
     geteuid = getattr(os, "geteuid", None)
     return bool(geteuid and geteuid() == 0)
@@ -768,6 +505,9 @@ def exec_shell(cmd, timeout=20):
     except Exception:
         return 1
 
+# ============================================================
+# QUÉT GÓI ROBLOX / CLONE, PID & UDP (POSIX AWK FIX)
+# ============================================================
 def pkg_key(pkg, user_id=0):
     return f"{pkg}@{int(user_id)}"
 
@@ -988,6 +728,9 @@ def sync_packages_with_scan(cfg):
     cfg["packages"] = merged
     return merged
 
+# ============================================================
+# ĐO CPU / RAM / SWAP
+# ============================================================
 _PREV_CPU = None
 _PAGE_KB = max(4, (os.sysconf("SC_PAGE_SIZE") // 1024) if hasattr(os, "sysconf") else 4)
 _SYS_HP_LOCK = threading.Lock()
@@ -1071,6 +814,9 @@ def get_pid_rss_mb(pid_str):
     main_p = pick_main_pid(pid_str, snap)
     return rss_from_batch(main_p, snap)
 
+# ============================================================
+# COOKIE INJECTOR, PRESENCE & BATCH LOGCAT
+# ============================================================
 def normalize_cookie(raw_cookie):
     if not raw_cookie:
         return ""
@@ -1360,6 +1106,9 @@ def inject_cookie_to_pkg(pkg, cookie, user_id=0):
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
+# ============================================================
+# ĐỒNG BỘ AUTOEXEC & ANTI-AFK (ĐÃ XOÁ SẠCH MÀN TRẮNG)
+# ============================================================
 _SYNC_SIG = {}
 
 def _write_text_if_changed(dst_path, content):
@@ -1397,11 +1146,7 @@ def _remove_file_quiet(path):
             exec_shell(f"rm -f {shlex.quote(path)}")
 
 def _discover_delta_autoexec_dirs(packages):
-    dirs = [
-        DELTA_PRIMARY_AUTOEXEC,
-        "/sdcard/Noka/Autoexecute",
-        "/sdcard/Noka/Autoexec",
-    ]
+    dirs = [DELTA_PRIMARY_AUTOEXEC, "/sdcard/Noka/Autoexecute"]
     roots = ["/sdcard/Android/data"]
     if HAS_ROOT and os.path.isdir("/data/media/0/Android/data"):
         roots.append("/data/media/0/Android/data")
@@ -1414,26 +1159,13 @@ def _discover_delta_autoexec_dirs(packages):
                 f"{r}/{pkg}/files/gloop/external/Autoexecute",
                 f"{r}/{pkg}/files/Delta/Autoexecute",
                 f"{r}/{pkg}/files/Noka/Autoexecute",
-                f"{r}/{pkg}/files/Noka/Autoexec",
                 f"{r}/{pkg}/files/Autoexecute",
-                f"{r}/{pkg}/files/Autoexec",
             ):
                 if os.path.isdir(sub) and sub not in dirs:
                     dirs.append(sub)
     return dirs
 
 def sync_delta_autoexec(cfg, packages):
-    use_headless = bool(cfg.get("headless_enabled", True))
-    no_3d = "true" if bool(cfg.get("headless_no_3d", True)) else "false"
-    fps_cap = max(4, min(60, int(cfg.get("headless_fps_cap", 10) or 10)))
-    idle_cap = max(4, min(fps_cap, int(cfg.get("headless_idle_fps_cap", 5) or 5)))
-    headless_lua = (
-        HEADLESS_RAM_LUA_TEMPLATE
-        .replace("__DISABLE_3D_RENDER__", no_3d)
-        .replace("__TARGET_FPS_CAP__", str(fps_cap))
-        .replace("__IDLE_FPS_CAP__", str(idle_cap))
-    )
-
     user_script = ""
     if cfg.get("autoexec_enabled", True) and os.path.isfile(SCRIPT_PATH):
         with open(SCRIPT_PATH, "r", encoding="utf-8", errors="ignore") as f:
@@ -1475,23 +1207,16 @@ def sync_delta_autoexec(cfg, packages):
         else:
             _remove_file_quiet(tr_dst)
 
-        hl_dst = os.path.join(ae_dir, HEADLESS_RAM_FILENAME)
-        if use_headless:
-            _write_text_if_changed(hl_dst, headless_lua)
-        else:
-            _remove_file_quiet(hl_dst)
+        # Gỡ bỏ hoàn toàn script màn trắng cũ nếu còn tồn tại
+        _remove_file_quiet(os.path.join(ae_dir, LEGACY_HEADLESS_FILENAME))
 
-    fflags = dict(HEADLESS_CLIENT_FFLAGS)
-    fflags["DFIntTaskSchedulerTargetFps"] = str(max(5, idle_cap))
-    fflags_txt = json.dumps(fflags, indent=2) + "\n"
+    # Gỡ bỏ ClientAppSettings.json cũ gây màn trắng / ép 4 FPS
     for cs_root in (DELTA_ROOT_DIR, "/sdcard/Noka"):
-        if os.path.isdir(cs_root) or cs_root == DELTA_ROOT_DIR:
-            cs_dst = os.path.join(cs_root, "ClientSettings", "ClientAppSettings.json")
-            if use_headless:
-                _write_text_if_changed(cs_dst, fflags_txt)
-            else:
-                _remove_file_quiet(cs_dst)
+        _remove_file_quiet(os.path.join(cs_root, "ClientSettings", "ClientAppSettings.json"))
 
+# ============================================================
+# ÉP RAM AN TOÀN CẤP KERNEL / ZRAM / CGROUP / DEDUP .SO
+# ============================================================
 _KERNEL_TUNED = False
 _DEDUP_DONE = False
 
@@ -1616,6 +1341,9 @@ def compact_tab_root(pid_str, pkg_name="", user_id=0, target_mb=420):
     saved = max(0, rss_before - rss_after) if rss_before > 0 else 0
     return saved, rss_after
 
+# ============================================================
+# ĐỌC TELEMETRY NỘI BỘ TỪ OC_BRIDGE (ĐỦ MỌI ĐƯỜNG DẪN NOKA/DELTA)
+# ============================================================
 def read_local_bridge_telemetry(packages):
     bridge_dirs = [
         os.path.join(DELTA_WORKSPACE_DIR, OC_BRIDGE_SUBDIR),
@@ -1718,6 +1446,9 @@ def fmt_num(n):
         return f"{n/1e3:.1f}K"
     return str(int(n))
 
+# ============================================================
+# ENGINE AUTO-REJOIN + AUTO [6] DỌN RAM AN TOÀN
+# ============================================================
 class XuantamRejonEngine:
     def __init__(self):
         self.cfg = load_cfg()
@@ -1845,7 +1576,7 @@ class XuantamRejonEngine:
         save_cfg(self.cfg)
         sync_delta_autoexec(self.cfg, pkgs)
         tune_kernel_and_dedup_root(pkgs, log_fn=self.add_log)
-        self.add_log(f"{C_GREEN}Đồng bộ xong{C_RESET}: {len(pkgs)} clone | Màn đen + Anti-AFK v2.6")
+        self.add_log(f"{C_GREEN}Đồng bộ xong{C_RESET}: {len(pkgs)} clone | Đã gỡ màn trắng & nạp Anti-AFK")
         if self.cfg.get("auto_compact_enabled", True):
             self.run_compact_all("Auto [6] đồng bộ")
 
@@ -1974,6 +1705,9 @@ class XuantamRejonEngine:
 
             self.stop_event.wait(self.cfg.get("delay", 30))
 
+# ============================================================
+# GIAO DIỆN TERMUX GUI (TUI)
+# ============================================================
 def read_key_nonblocking(timeout=2.5):
     if not HAS_TTY:
         time.sleep(timeout)
@@ -2023,9 +1757,9 @@ def render_tui(engine):
     lines = []
     lines.append("\033[H")
     lines.append(f"{C_CYAN}{C_BOLD}╔══════════════════════════════════════════════════════════════════════════╗{C_RESET}")
-    lines.append(f"{C_CYAN}{C_BOLD}║  ⚡ {APP_NAME} ({APP_VERSION})      │  NO KEY • AUTO [6] ZRAM + AFK      ║{C_RESET}")
+    lines.append(f"{C_CYAN}{C_BOLD}║  ⚡ {APP_NAME} ({APP_VERSION})    │  NO KEY • AUTO [6] ZRAM + AFK      ║{C_RESET}")
     lines.append(f"{C_CYAN}{C_BOLD}╠══════════════════════════════════════════════════════════════════════════╣{C_RESET}")
-    lines.append(_pad(f"{C_CYAN}║{C_RESET} Rejoin: {run_badge} │ {root_badge} │ {ac_badge} │ FPS: {C_GREEN}{cfg.get('headless_idle_fps_cap')}f{C_RESET}", ROW_W) + f"{C_CYAN}║{C_RESET}")
+    lines.append(_pad(f"{C_CYAN}║{C_RESET} Rejoin: {run_badge} │ {root_badge} │ {ac_badge} │ Màn trắng: {C_GREEN}ĐÃ XOÁ{C_RESET}", ROW_W) + f"{C_CYAN}║{C_RESET}")
     body = (
         f"{C_CYAN}║{C_RESET} CPU: {C_YELLOW}{sys_hp['cpu_pct']:>4.1f}%{C_RESET} │ "
         f"RAM: {C_YELLOW}{sys_hp['ram_used_mb']}/{sys_hp['ram_total_mb']}MB ({sys_hp['ram_pct']:.0f}%){C_RESET} │ "
@@ -2076,8 +1810,8 @@ def render_tui(engine):
 
     lines.append(f"{C_CYAN}{C_BOLD}╠══════════════════════════════════════════════════════════════════════════╣{C_RESET}")
     lines.append(f"{C_CYAN}║{C_RESET} {C_GREEN}[1]{C_RESET} Bật/Tắt Rejoin   {C_GREEN}[2]{C_RESET} Quét Clone & Cookie   {C_GREEN}[3]{C_RESET} Đổi Game ID / Link VIP   {C_CYAN}║{C_RESET}")
-    lines.append(f"{C_CYAN}║{C_RESET} {C_GREEN}[4]{C_RESET} Sửa Script Lua   {C_GREEN}[5]{C_RESET} Bật/Tắt Màn Đen RAM   {C_GREEN}[6]{C_RESET} Ép Nén RAM Ngay        {C_CYAN}║{C_RESET}")
-    lines.append(f"{C_CYAN}║{C_RESET} {C_GREEN}[7]{C_RESET} Mở Tất Cả Tab    {C_GREEN}[8]{C_RESET} Dừng Tất Cả Tab       {C_YELLOW}[9]{C_RESET} Cài Đặt   {C_RED}[0]{C_RESET} Thoát   {C_CYAN}║{C_RESET}")
+    lines.append(f"{C_CYAN}║{C_RESET} {C_GREEN}[4]{C_RESET} Sửa Script Lua   {C_GREEN}[6]{C_RESET} Ép Nén RAM Ngay       {C_GREEN}[7]{C_RESET} Mở Tất Cả Tab          {C_CYAN}║{C_RESET}")
+    lines.append(f"{C_CYAN}║{C_RESET} {C_GREEN}[8]{C_RESET} Dừng Tất Cả Tab  {C_YELLOW}[9]{C_RESET} Cài Đặt               {C_RED}[0]{C_RESET} Thoát                    {C_CYAN}║{C_RESET}")
     lines.append(f"{C_CYAN}{C_BOLD}╚══════════════════════════════════════════════════════════════════════════╝{C_RESET}")
     lines.append(f"{C_DIM}Thư mục dữ liệu nội bộ: {WORK_DIR}{C_RESET}\033[J")
     sys.stdout.write("\n".join(lines) + "\n")
@@ -2117,12 +1851,6 @@ def handle_menu_action(engine, key):
                 f.write("\n".join(buf) + "\n")
             sync_delta_autoexec(engine.cfg, engine.cfg.get("packages", []))
             engine.add_log(f"Đã lưu & đồng bộ script.lua ({len(buf)} dòng)")
-    elif key == "5":
-        engine.cfg["headless_enabled"] = not bool(engine.cfg.get("headless_enabled", True))
-        save_cfg(engine.cfg)
-        sync_delta_autoexec(engine.cfg, engine.cfg.get("packages", []))
-        st = "BẬT" if engine.cfg["headless_enabled"] else "TẮT"
-        engine.add_log(f"Màn Đen Headless (No-3D + 5 FPS): {st}")
     elif key == "6":
         threading.Thread(target=engine.run_compact_all, args=("Thủ công [6]",), daemon=True).start()
     elif key == "7":
@@ -2139,7 +1867,6 @@ def handle_menu_action(engine, key):
     elif key == "9":
         d_val = prompt_input(f"Chu kỳ kiểm tra Rejoin (giây) [hiện tại {engine.cfg.get('delay')}]: ")
         ac_val = prompt_input(f"Chu kỳ Auto [6] Dọn RAM (giây, 0=tắt) [hiện tại {engine.cfg.get('auto_compact_interval')}]: ")
-        fps_val = prompt_input(f"FPS treo farm (4-30) [hiện tại {engine.cfg.get('headless_idle_fps_cap')}]: ")
         mem_val = prompt_input(f"Mục tiêu MemCG mỗi tab (MB) [hiện tại {engine.cfg.get('headless_memcg_target_mb')}]: ")
         max_val = prompt_input(f"Số tab tối đa (0 = không giới hạn) [hiện tại {engine.cfg.get('max_tabs')}]: ")
         if d_val.isdigit():
@@ -2148,8 +1875,6 @@ def handle_menu_action(engine, key):
             iv = int(ac_val)
             engine.cfg["auto_compact_interval"] = 0 if iv <= 0 else max(30, min(900, iv))
             engine.cfg["auto_compact_enabled"] = engine.cfg["auto_compact_interval"] > 0
-        if fps_val.isdigit():
-            engine.cfg["headless_idle_fps_cap"] = max(4, min(30, int(fps_val)))
         if mem_val.isdigit():
             engine.cfg["headless_memcg_target_mb"] = max(180, min(950, int(mem_val)))
         if max_val.isdigit():
@@ -2171,7 +1896,7 @@ def main():
             if key == "0":
                 engine.stop_event.set()
                 break
-            elif key in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
+            elif key in ("1", "2", "3", "4", "6", "7", "8", "9"):
                 handle_menu_action(engine, key)
     except KeyboardInterrupt:
         engine.stop_event.set()
