@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# XUANTAM REJON v2.4 Fix False-Rejoin (Noka / Delta / CloudEmulator)
+# XUANTAM REJON v2.5 (Auto Anti-AFK No-GUI + Fix False-Rejoin)
 import sys
 import glob
 
@@ -46,7 +46,7 @@ C_DIM    = "\033[2m"
 C_RESET  = "\033[0m"
 
 APP_NAME    = "XUANTAM REJON"
-APP_VERSION = "v2.4 Stable"
+APP_VERSION = "v2.5 Anti-AFK"
 
 CHROME_EPOCH_OFFSET       = 11644473600
 COOKIE_TTL_DAYS           = 365
@@ -65,6 +65,7 @@ TAB_OVERLAY_FILENAME      = "xuantam_tabname.lua"
 CONSOLE_BRIDGE_FILENAME   = "xuantam_local_bridge.lua"
 PS99_TRACKER_FILENAME     = "xuantam_ps99_track.lua"
 HEADLESS_RAM_FILENAME     = "xuantam_headless_ram.lua"
+ANTIAFK_FILENAME          = "xuantam_antiafk.lua"
 PS99_UNIVERSE_ID          = 3317771874
 
 EXCLUDED_CONTAINER_KEYWORDS = (
@@ -81,7 +82,99 @@ ROBLOX_CLIENT_KEYWORDS = (
     "hydrogen", "vega", "trigon", "evon", "noka",
 )
 
-TAB_OVERLAY_LUA = r"""-- Managed by XUANTAM REJON v2.4
+ANTIAFK_LUA = r"""-- Managed by XUANTAM REJON v2.5: Headless Anti-AFK (No GUI)
+local env = (getgenv and getgenv()) or _G
+local runId = (env.__XT_ANTIAFK_RUN or 0) + 1
+env.__XT_ANTIAFK_RUN = runId
+env.XuantamAntiAFK = true
+
+if env.__XT_ANTIAFK_CONNS then
+    for _, c in ipairs(env.__XT_ANTIAFK_CONNS) do
+        pcall(function() c:Disconnect() end)
+    end
+end
+
+task.spawn(function()
+    local Players = game:GetService("Players")
+    local VirtualUser = game:GetService("VirtualUser")
+    local okVIM, VirtualInputManager = pcall(function()
+        return game:GetService("VirtualInputManager")
+    end)
+
+    local LocalPlayer = Players.LocalPlayer
+    while not LocalPlayer do
+        Players.PlayerAdded:Wait()
+        LocalPlayer = Players.LocalPlayer
+    end
+
+    local intervalSec = 180
+
+    local function sendActivityPulse()
+        if not env.XuantamAntiAFK or env.__XT_ANTIAFK_RUN ~= runId then return end
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+        if okVIM and VirtualInputManager then
+            pcall(function()
+                VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+                task.wait(0.05)
+                VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+            end)
+        end
+        pcall(function()
+            local char = LocalPlayer.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hrp and hum and hum.Health > 0 then
+                local origin = hrp.CFrame
+                hrp.CFrame = origin * CFrame.new(0.25, 0, 0)
+                task.wait(0.15)
+                hrp.CFrame = origin
+            end
+        end)
+    end
+
+    local function unhookIdled()
+        if getconnections then
+            for _, conn in pairs(getconnections(LocalPlayer.Idled)) do
+                pcall(function()
+                    if conn.Disable then
+                        conn:Disable()
+                    elseif conn.Disconnect then
+                        conn:Disconnect()
+                    end
+                end)
+            end
+        end
+    end
+
+    unhookIdled()
+
+    env.__XT_ANTIAFK_CONNS = {
+        LocalPlayer.Idled:Connect(function()
+            if env.XuantamAntiAFK and env.__XT_ANTIAFK_RUN == runId then
+                sendActivityPulse()
+            end
+        end),
+        LocalPlayer.CharacterAdded:Connect(function()
+            task.wait(1)
+            if env.XuantamAntiAFK and env.__XT_ANTIAFK_RUN == runId then
+                unhookIdled()
+            end
+        end),
+    }
+
+    while env.__XT_ANTIAFK_RUN == runId do
+        task.wait(intervalSec)
+        if env.XuantamAntiAFK and env.__XT_ANTIAFK_RUN == runId then
+            sendActivityPulse()
+        end
+    end
+end)
+"""
+
+TAB_OVERLAY_LUA = r"""-- Managed by XUANTAM REJON v2.5
 if getgenv and getgenv().__XT_TAB_OVERLAY then return end
 if getgenv then getgenv().__XT_TAB_OVERLAY = true end
 
@@ -121,7 +214,7 @@ task.spawn(function()
 end)
 """
 
-CONSOLE_BRIDGE_LUA = r"""-- Managed by XUANTAM REJON v2.4: Heartbeat nội bộ chống rejoin oan
+CONSOLE_BRIDGE_LUA = r"""-- Managed by XUANTAM REJON v2.5: Heartbeat nội bộ chống rejoin oan
 local BRIDGE_VER = 3
 if getgenv and getgenv().__XT_LOCAL_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then getgenv().__XT_LOCAL_BRIDGE_VER = BRIDGE_VER end
@@ -186,7 +279,7 @@ task.spawn(function()
 end)
 """
 
-PS99_TRACKER_LUA = r"""-- Managed by XUANTAM REJON v2.4: Thu thập chỉ số PS99 siêu nhẹ
+PS99_TRACKER_LUA = r"""-- Managed by XUANTAM REJON v2.5: Thu thập chỉ số PS99 siêu nhẹ
 local TRACKER_VER = 2
 if getgenv and getgenv().__XT_PS99_TRACKER_VER == TRACKER_VER then return end
 if getgenv then getgenv().__XT_PS99_TRACKER_VER = TRACKER_VER end
@@ -246,8 +339,8 @@ task.spawn(function()
 end)
 """
 
-HEADLESS_RAM_LUA_TEMPLATE = r"""-- Managed by XUANTAM REJON v2.4: Safe Zero-Crash Headless RAM & Anti-AFK
-local HEADLESS_CFG_SIG = "xt_v24___DISABLE_3D_RENDER_____TARGET_FPS_CAP_____IDLE_FPS_CAP__"
+HEADLESS_RAM_LUA_TEMPLATE = r"""-- Managed by XUANTAM REJON v2.5: Safe Zero-Crash Headless RAM
+local HEADLESS_CFG_SIG = "xt_v25___DISABLE_3D_RENDER_____TARGET_FPS_CAP_____IDLE_FPS_CAP__"
 if getgenv and getgenv().__XT_HEADLESS_SIG == HEADLESS_CFG_SIG and getgenv().__XT_HEADLESS_ACTIVE then return end
 if getgenv then
     getgenv().__XT_HEADLESS_ACTIVE = true
@@ -299,22 +392,11 @@ task.spawn(function()
     local Workspace = game:GetService("Workspace")
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
     local SoundService = game:GetService("SoundService")
-    local VirtualUser = game:GetService("VirtualUser")
 
     local lp = Players.LocalPlayer
     while not lp do
         Players.PlayerAdded:Wait()
         lp = Players.LocalPlayer
-    end
-
-    if not (getgenv and getgenv().__XT_ANTIAFK_DONE) then
-        if getgenv then getgenv().__XT_ANTIAFK_DONE = true end
-        lp.Idled:Connect(function()
-            pcall(function()
-                VirtualUser:CaptureController()
-                VirtualUser:ClickButton2(Vector2.new())
-            end)
-        end)
     end
 
     task.wait(1.5)
@@ -503,6 +585,7 @@ DEFAULT_CONFIG = {
     "auto_scan": True,
     "scan_all_users": False,
     "max_tabs": 0,
+    "anti_afk": True,
     "tab_name_overlay": True,
     "local_bridge": True,
     "ps99_tracker": True,
@@ -711,7 +794,6 @@ _BATCH_CACHE = {"ts": 0.0, "data": {}}
 BATCH_TTL = 4.0
 
 def _batch_proc_snapshot(pids, force=False):
-    """Dùng POSIX awk chuẩn Android (không dùng strtonum) để bắt đúng kết nối UDP."""
     pids = [str(p) for p in pids if str(p).isdigit()]
     now = time.time()
     with _BATCH_LOCK:
@@ -1239,7 +1321,7 @@ def inject_cookie_to_pkg(pkg, cookie, user_id=0):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 # ============================================================
-# ĐỒNG BỘ AUTOEXEC & HEADLESS RAM/CPU OPTIMIZER
+# ĐỒNG BỘ AUTOEXEC, ANTI-AFK & HEADLESS RAM/CPU OPTIMIZER
 # ============================================================
 _SYNC_SIG = {}
 
@@ -1279,18 +1361,22 @@ def _remove_file_quiet(path):
 
 def _discover_delta_autoexec_dirs(packages):
     dirs = [DELTA_PRIMARY_AUTOEXEC, "/sdcard/Noka/Autoexecute"]
+    roots = ["/sdcard/Android/data"]
+    if HAS_ROOT and os.path.isdir("/data/media/0/Android/data"):
+        roots.append("/data/media/0/Android/data")
     for item in packages or []:
         pkg = item["pkg"] if isinstance(item, dict) else str(item)
         if not pkg:
             continue
-        for sub in (
-            f"/sdcard/Android/data/{pkg}/files/gloop/external/Autoexecute",
-            f"/sdcard/Android/data/{pkg}/files/Delta/Autoexecute",
-            f"/sdcard/Android/data/{pkg}/files/Noka/Autoexecute",
-            f"/sdcard/Android/data/{pkg}/files/Autoexecute",
-        ):
-            if os.path.isdir(sub) and sub not in dirs:
-                dirs.append(sub)
+        for r in roots:
+            for sub in (
+                f"{r}/{pkg}/files/gloop/external/Autoexecute",
+                f"{r}/{pkg}/files/Delta/Autoexecute",
+                f"{r}/{pkg}/files/Noka/Autoexecute",
+                f"{r}/{pkg}/files/Autoexecute",
+            ):
+                if os.path.isdir(sub) and sub not in dirs:
+                    dirs.append(sub)
     return dirs
 
 def sync_delta_autoexec(cfg, packages):
@@ -1321,6 +1407,12 @@ def sync_delta_autoexec(cfg, packages):
             _write_text_if_changed(user_dst, user_script)
         else:
             _remove_file_quiet(user_dst)
+
+        afk_dst = os.path.join(ae_dir, ANTIAFK_FILENAME)
+        if cfg.get("anti_afk", True):
+            _write_text_if_changed(afk_dst, ANTIAFK_LUA)
+        else:
+            _remove_file_quiet(afk_dst)
 
         ov_dst = os.path.join(ae_dir, TAB_OVERLAY_FILENAME)
         if cfg.get("tab_name_overlay", True):
@@ -1492,16 +1584,21 @@ def read_local_bridge_telemetry(packages):
         os.path.join(DELTA_WORKSPACE_DIR, OC_BRIDGE_SUBDIR),
         os.path.join("/sdcard/Noka/Workspace", OC_BRIDGE_SUBDIR),
     ]
+    roots = ["/sdcard/Android/data"]
+    if HAS_ROOT and os.path.isdir("/data/media/0/Android/data"):
+        roots.append("/data/media/0/Android/data")
     for item in packages or []:
         pkg = item["pkg"] if isinstance(item, dict) else str(item)
         uid_u = int(item.get("user_id", 0)) if isinstance(item, dict) else 0
         if pkg:
-            candidates = [
-                f"/sdcard/Android/data/{pkg}/files/Workspace/{OC_BRIDGE_SUBDIR}",
-                f"/sdcard/Android/data/{pkg}/files/gloop/external/Workspace/{OC_BRIDGE_SUBDIR}",
-                f"/sdcard/Android/data/{pkg}/files/Delta/Workspace/{OC_BRIDGE_SUBDIR}",
-                f"/sdcard/Android/data/{pkg}/files/Noka/Workspace/{OC_BRIDGE_SUBDIR}",
-            ]
+            candidates = []
+            for r in roots:
+                candidates.extend([
+                    f"{r}/{pkg}/files/Workspace/{OC_BRIDGE_SUBDIR}",
+                    f"{r}/{pkg}/files/gloop/external/Workspace/{OC_BRIDGE_SUBDIR}",
+                    f"{r}/{pkg}/files/Delta/Workspace/{OC_BRIDGE_SUBDIR}",
+                    f"{r}/{pkg}/files/Noka/Workspace/{OC_BRIDGE_SUBDIR}",
+                ])
             if HAS_ROOT:
                 base = get_data_dir(pkg, uid_u)
                 candidates.extend([
@@ -1714,7 +1811,7 @@ class XuantamRejonEngine:
         save_cfg(self.cfg)
         sync_delta_autoexec(self.cfg, pkgs)
         tune_kernel_and_dedup_root(pkgs, log_fn=self.add_log)
-        self.add_log(f"{C_GREEN}Đồng bộ xong{C_RESET}: {len(pkgs)} clone | Chống Rejoin Oan đã bật")
+        self.add_log(f"{C_GREEN}Đồng bộ xong{C_RESET}: {len(pkgs)} clone | Anti-AFK No-GUI đã nạp")
         if self.cfg.get("auto_compact_enabled", True):
             self.run_compact_all("Auto [6] đồng bộ")
 
@@ -1895,7 +1992,7 @@ def render_tui(engine):
     lines = []
     lines.append("\033[H")
     lines.append(f"{C_CYAN}{C_BOLD}╔══════════════════════════════════════════════════════════════════════════╗{C_RESET}")
-    lines.append(f"{C_CYAN}{C_BOLD}║  ⚡ {APP_NAME} ({APP_VERSION})       │  NO KEY • AUTO [6] ZRAM + LUA      ║{C_RESET}")
+    lines.append(f"{C_CYAN}{C_BOLD}║  ⚡ {APP_NAME} ({APP_VERSION})     │  NO KEY • AUTO [6] ZRAM + AFK      ║{C_RESET}")
     lines.append(f"{C_CYAN}{C_BOLD}╠══════════════════════════════════════════════════════════════════════════╣{C_RESET}")
     lines.append(_pad(f"{C_CYAN}║{C_RESET} Rejoin: {run_badge} │ {root_badge} │ {ac_badge} │ FPS: {C_GREEN}{cfg.get('headless_idle_fps_cap')}f{C_RESET}", ROW_W) + f"{C_CYAN}║{C_RESET}")
     body = (
