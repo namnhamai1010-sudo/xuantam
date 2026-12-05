@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# XUANTAM REJON v2.3 Anti-Crash (tối ưu treo 24/7)
+# XUANTAM REJON v2.4 Fix False-Rejoin (Noka / Delta / CloudEmulator)
 import sys
 import glob
 
@@ -46,14 +46,14 @@ C_DIM    = "\033[2m"
 C_RESET  = "\033[0m"
 
 APP_NAME    = "XUANTAM REJON"
-APP_VERSION = "v2.3 Anti-Crash"
+APP_VERSION = "v2.4 Stable"
 
 CHROME_EPOCH_OFFSET       = 11644473600
 COOKIE_TTL_DAYS           = 365
 ROBLOX_PREFS_USER_KEYS    = ("userid_long", "username", "displayName", "under13")
 ROBLOX_DISCONNECT_CODES   = ("260", "261", "262", "264", "266", "267", "268", "272", "273", "274", "275", "277", "278", "279", "529")
-LAUNCH_GRACE_SECONDS      = 105
-OFFLINE_STRIKES_TO_REJOIN = 6
+LAUNCH_GRACE_SECONDS      = 120
+OFFLINE_STRIKES_TO_REJOIN = 10
 ROBLOX_HTTP_UA            = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
 
 DELTA_ROOT_DIR            = "/sdcard/Delta"
@@ -81,7 +81,7 @@ ROBLOX_CLIENT_KEYWORDS = (
     "hydrogen", "vega", "trigon", "evon", "noka",
 )
 
-TAB_OVERLAY_LUA = r"""-- Managed by XUANTAM REJON v2.3
+TAB_OVERLAY_LUA = r"""-- Managed by XUANTAM REJON v2.4
 if getgenv and getgenv().__XT_TAB_OVERLAY then return end
 if getgenv then getgenv().__XT_TAB_OVERLAY = true end
 
@@ -121,8 +121,8 @@ task.spawn(function()
 end)
 """
 
-CONSOLE_BRIDGE_LUA = r"""-- Managed by XUANTAM REJON v2.3: Heartbeat nội bộ chống rejoin oan
-local BRIDGE_VER = 2
+CONSOLE_BRIDGE_LUA = r"""-- Managed by XUANTAM REJON v2.4: Heartbeat nội bộ chống rejoin oan
+local BRIDGE_VER = 3
 if getgenv and getgenv().__XT_LOCAL_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then getgenv().__XT_LOCAL_BRIDGE_VER = BRIDGE_VER end
 
@@ -178,7 +178,7 @@ task.spawn(function()
         })
         pcall(writefile, hbPath, payload)
         tickN = tickN + 1
-        if tickN % 3 == 0 then
+        if tickN % 2 == 0 then
             pcall(writefile, namePath, payload)
         end
         task.wait(8.0)
@@ -186,7 +186,7 @@ task.spawn(function()
 end)
 """
 
-PS99_TRACKER_LUA = r"""-- Managed by XUANTAM REJON v2.3: Thu thập chỉ số PS99 siêu nhẹ
+PS99_TRACKER_LUA = r"""-- Managed by XUANTAM REJON v2.4: Thu thập chỉ số PS99 siêu nhẹ
 local TRACKER_VER = 2
 if getgenv and getgenv().__XT_PS99_TRACKER_VER == TRACKER_VER then return end
 if getgenv then getgenv().__XT_PS99_TRACKER_VER = TRACKER_VER end
@@ -246,8 +246,8 @@ task.spawn(function()
 end)
 """
 
-HEADLESS_RAM_LUA_TEMPLATE = r"""-- Managed by XUANTAM REJON v2.3: Safe Zero-Crash Headless RAM & Anti-AFK
-local HEADLESS_CFG_SIG = "xt_v23___DISABLE_3D_RENDER_____TARGET_FPS_CAP_____IDLE_FPS_CAP__"
+HEADLESS_RAM_LUA_TEMPLATE = r"""-- Managed by XUANTAM REJON v2.4: Safe Zero-Crash Headless RAM & Anti-AFK
+local HEADLESS_CFG_SIG = "xt_v24___DISABLE_3D_RENDER_____TARGET_FPS_CAP_____IDLE_FPS_CAP__"
 if getgenv and getgenv().__XT_HEADLESS_SIG == HEADLESS_CFG_SIG and getgenv().__XT_HEADLESS_ACTIVE then return end
 if getgenv then
     getgenv().__XT_HEADLESS_ACTIVE = true
@@ -553,7 +553,7 @@ def load_cfg():
         cfg["wait_join"] = max(45, min(300, int(cfg.get("wait_join", LAUNCH_GRACE_SECONDS) or LAUNCH_GRACE_SECONDS)))
         cfg["rejoin_delay"] = max(2, min(180, int(cfg.get("rejoin_delay", 6) or 6)))
         cfg["stagger_delay"] = max(8, int(cfg.get("stagger_delay", 22) or 22))
-        cfg["offline_strikes"] = max(2, min(12, int(cfg.get("offline_strikes", 6) or 6)))
+        cfg["offline_strikes"] = max(6, min(20, int(cfg.get("offline_strikes", OFFLINE_STRIKES_TO_REJOIN) or OFFLINE_STRIKES_TO_REJOIN)))
         cfg["max_tabs"] = max(0, int(cfg.get("max_tabs", 0) or 0))
         cfg["headless_fps_cap"] = max(4, min(60, int(cfg.get("headless_fps_cap", 10) or 10)))
         cfg["headless_idle_fps_cap"] = max(3, min(cfg["headless_fps_cap"], int(cfg.get("headless_idle_fps_cap", 4) or 4)))
@@ -637,7 +637,7 @@ def exec_shell(cmd, timeout=20):
         return 1
 
 # ============================================================
-# QUÉT GÓI ROBLOX / CLONE, PID & UDP (v2.3 BATCH)
+# QUÉT GÓI ROBLOX / CLONE, PID & UDP (POSIX AWK FIX)
 # ============================================================
 def pkg_key(pkg, user_id=0):
     return f"{pkg}@{int(user_id)}"
@@ -706,14 +706,12 @@ def get_pkg_pid(pkg, user_id=0, force_refresh=False):
         return run_shell(f"pidof {shlex.quote(pkg)}").strip()
     return ""
 
-# ------------------------------------------------------------
-# v2.3: BATCH STATS — 1 lần su duy nhất cho statm + UDP mọi tab
-# ------------------------------------------------------------
 _BATCH_LOCK = threading.Lock()
 _BATCH_CACHE = {"ts": 0.0, "data": {}}
 BATCH_TTL = 4.0
 
 def _batch_proc_snapshot(pids, force=False):
+    """Dùng POSIX awk chuẩn Android (không dùng strtonum) để bắt đúng kết nối UDP."""
     pids = [str(p) for p in pids if str(p).isdigit()]
     now = time.time()
     with _BATCH_LOCK:
@@ -725,8 +723,7 @@ def _batch_proc_snapshot(pids, force=False):
     for p in pids[:64]:
         parts.append(
             f"echo 'P {p}'; cat /proc/{p}/statm 2>/dev/null | cut -d' ' -f1,2,3; "
-            f"awk '$3!~/^00000000:|^00000000000000000000000000000000:/{{"
-            f"split($3,a,\":\"); if(strtonum(\"0x\" a[2])>=49152){{print \"U\";exit}}}}' "
+            f"awk 'NR>1 && $3 !~ /^0+:0000$/ && $3 ~ /:/ {{print \"U\"; exit}}' "
             f"/proc/{p}/net/udp /proc/{p}/net/udp6 2>/dev/null"
         )
     out = run_shell(";".join(parts), timeout=6)
@@ -753,7 +750,6 @@ def _batch_proc_snapshot(pids, force=False):
     return data
 
 def pick_main_pid(pid_str, snap):
-    """Chọn PID chính có RSS (statm) lớn nhất để tránh đo nhầm tiến trình phụ."""
     pids = [p for p in str(pid_str or "").split() if p.isdigit()]
     if not pids:
         return ""
@@ -788,9 +784,6 @@ def has_active_game_udp(pid_str):
     main_p = pick_main_pid(pid_str, snap)
     return udp_from_batch(main_p, snap)
 
-# ------------------------------------------------------------
-# Cache nhận diện tài khoản (tránh đọc appStorage mỗi chu kỳ)
-# ------------------------------------------------------------
 _IDENT_CACHE = {}
 _IDENT_LOCK = threading.Lock()
 _IDENT_TTL = 300.0
@@ -868,7 +861,7 @@ def sync_packages_with_scan(cfg):
     return merged
 
 # ============================================================
-# ĐO CPU / RAM / SWAP (cache 2s)
+# ĐO CPU / RAM / SWAP
 # ============================================================
 _PREV_CPU = None
 _PAGE_KB = max(4, (os.sysconf("SC_PAGE_SIZE") // 1024) if hasattr(os, "sysconf") else 4)
@@ -1048,12 +1041,11 @@ def check_presences_batch(accounts):
 _LOGCAT_RE = re.compile(r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+(\d+)\s")
 
 def detect_disconnect_errors_batch(pid_to_key):
-    """Lọc logcat theo PID Roblox ngay trong shell → nhanh gấp ~4 lần."""
     if not pid_to_key:
         return {}
     pid_filter = "|".join(re.escape(p) for p in pid_to_key) or "0"
     logs = run_shell(
-        f"logcat -d -v threadtime -t 200 2>/dev/null | grep -E ' +({pid_filter}) ' || true",
+        f"logcat -d -v threadtime -t 150 2>/dev/null | grep -E ' +({pid_filter}) ' || true",
         timeout=4,
     )
     if not logs:
@@ -1252,7 +1244,6 @@ def inject_cookie_to_pkg(pkg, cookie, user_id=0):
 _SYNC_SIG = {}
 
 def _write_text_if_changed(dst_path, content):
-    """Chữ ký nội dung trong RAM → không đọc lại file mỗi chu kỳ."""
     sig = (len(content), hash(content) & 0xFFFFFFFF)
     if _SYNC_SIG.get(dst_path) == sig and os.path.isfile(dst_path):
         return False
@@ -1296,6 +1287,7 @@ def _discover_delta_autoexec_dirs(packages):
             f"/sdcard/Android/data/{pkg}/files/gloop/external/Autoexecute",
             f"/sdcard/Android/data/{pkg}/files/Delta/Autoexecute",
             f"/sdcard/Android/data/{pkg}/files/Noka/Autoexecute",
+            f"/sdcard/Android/data/{pkg}/files/Autoexecute",
         ):
             if os.path.isdir(sub) and sub not in dirs:
                 dirs.append(sub)
@@ -1431,7 +1423,6 @@ def tune_kernel_and_dedup_root(packages, log_fn=None):
             log_fn(f"Gộp .so trùng lặp: tiết kiệm {out.split('SAVED_MB=')[1]} MB RAM")
 
 def compact_tab_root(pid_str, pkg_name="", user_id=0, target_mb=420):
-    """Dọn File Cache nhẹ nhàng vào ZRAM (không bóp GPU/RenderThread), trả về (saved_mb, rss_after)."""
     if not HAS_ROOT or not pid_str:
         return 0, 0
     pids = [p for p in str(pid_str).split() if p.isdigit()]
@@ -1494,7 +1485,7 @@ def compact_tab_root(pid_str, pkg_name="", user_id=0, target_mb=420):
     return saved, rss_after
 
 # ============================================================
-# ĐỌC TELEMETRY NỘI BỘ TỪ OC_BRIDGE
+# ĐỌC TELEMETRY NỘI BỘ TỪ OC_BRIDGE (ĐỦ MỌI ĐƯỜNG DẪN NOKA/DELTA)
 # ============================================================
 def read_local_bridge_telemetry(packages):
     bridge_dirs = [
@@ -1503,12 +1494,22 @@ def read_local_bridge_telemetry(packages):
     ]
     for item in packages or []:
         pkg = item["pkg"] if isinstance(item, dict) else str(item)
+        uid_u = int(item.get("user_id", 0)) if isinstance(item, dict) else 0
         if pkg:
-            for p in (
+            candidates = [
+                f"/sdcard/Android/data/{pkg}/files/Workspace/{OC_BRIDGE_SUBDIR}",
                 f"/sdcard/Android/data/{pkg}/files/gloop/external/Workspace/{OC_BRIDGE_SUBDIR}",
                 f"/sdcard/Android/data/{pkg}/files/Delta/Workspace/{OC_BRIDGE_SUBDIR}",
                 f"/sdcard/Android/data/{pkg}/files/Noka/Workspace/{OC_BRIDGE_SUBDIR}",
-            ):
+            ]
+            if HAS_ROOT:
+                base = get_data_dir(pkg, uid_u)
+                candidates.extend([
+                    f"{base}/files/Workspace/{OC_BRIDGE_SUBDIR}",
+                    f"{base}/files/Noka/Workspace/{OC_BRIDGE_SUBDIR}",
+                    f"{base}/files/Delta/Workspace/{OC_BRIDGE_SUBDIR}",
+                ])
+            for p in candidates:
                 if os.path.isdir(p) and p not in bridge_dirs:
                     bridge_dirs.append(p)
 
@@ -1528,7 +1529,7 @@ def read_local_bridge_telemetry(packages):
                 try:
                     with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
                         hb = json.load(f)
-                    if isinstance(hb, dict) and (now - float(hb.get("ts", 0))) < 150:
+                    if isinstance(hb, dict) and (now - float(hb.get("ts", 0))) < 180:
                         uname_k = str(hb.get("username") or "").strip().lower()
                         uid_k = str(hb.get("user_id") or "").strip()
                         if uname_k:
@@ -1547,7 +1548,7 @@ def read_local_bridge_telemetry(packages):
                 try:
                     with open(hb_file, "r", encoding="utf-8", errors="ignore") as f:
                         hb = json.load(f)
-                    if isinstance(hb, dict) and (now - float(hb.get("ts", 0))) < 150:
+                    if isinstance(hb, dict) and (now - float(hb.get("ts", 0))) < 180:
                         info["hb"] = hb
                         uname_k = str(hb.get("username") or "").strip().lower()
                         if uname_k:
@@ -1674,6 +1675,7 @@ class XuantamRejonEngine:
                 if r_delay > 0:
                     time.sleep(min(r_delay, 10))
 
+            exec_shell("logcat -c 2>/dev/null || true", timeout=2)
             rc = exec_shell(f"{ANDROID_AM} start {user_flag} -a android.intent.action.VIEW -d {q_uri} -p {q_pkg}")
             if rc != 0:
                 exec_shell(f"{ANDROID_AM} start {user_flag} -a android.intent.action.VIEW -d {q_uri} {q_pkg}")
@@ -1712,7 +1714,7 @@ class XuantamRejonEngine:
         save_cfg(self.cfg)
         sync_delta_autoexec(self.cfg, pkgs)
         tune_kernel_and_dedup_root(pkgs, log_fn=self.add_log)
-        self.add_log(f"{C_GREEN}Đồng bộ xong{C_RESET}: {len(pkgs)} clone | Anti-Crash sẵn sàng")
+        self.add_log(f"{C_GREEN}Đồng bộ xong{C_RESET}: {len(pkgs)} clone | Chống Rejoin Oan đã bật")
         if self.cfg.get("auto_compact_enabled", True):
             self.run_compact_all("Auto [6] đồng bộ")
 
@@ -1759,7 +1761,7 @@ class XuantamRejonEngine:
             logcat_errors = detect_disconnect_errors_batch(pid_to_key)
             launched_this_cycle = False
             wait_join = self.cfg.get("wait_join", LAUNCH_GRACE_SECONDS)
-            max_strikes = int(self.cfg.get("offline_strikes", 6) or 6)
+            max_strikes = int(self.cfg.get("offline_strikes", OFFLINE_STRIKES_TO_REJOIN) or OFFLINE_STRIKES_TO_REJOIN)
 
             for p_info in pkgs:
                 if self.stop_event.is_set():
@@ -1781,11 +1783,9 @@ class XuantamRejonEngine:
                 if not rbx_name and hb.get("username"):
                     rbx_name = str(hb["username"])
 
-                in_game_hb = bool(hb) and (now - float(hb.get("ts", 0))) < 75 and not hb.get("error_code")
+                in_game_hb = bool(hb) and (now - float(hb.get("ts", 0))) < 120 and not hb.get("error_code")
                 in_game_api = (presence_map.get(rbx_uid) is True)
-                in_game_udp = False
-                if main_pid and not in_game_hb and not in_game_api:
-                    in_game_udp = udp_from_batch(main_pid, snap)
+                in_game_udp = bool(main_pid) and udp_from_batch(main_pid, snap)
                 is_online = bool(pid) and (in_game_hb or in_game_api or in_game_udp)
 
                 err_code = hb.get("error_code") or logcat_errors.get(k) or ""
@@ -1870,7 +1870,6 @@ def prompt_input(label):
         return ""
 
 def _pad(text, width):
-    """Đệm/khoá độ dài hiển thị (bỏ qua mã ANSI) để khung không lệch."""
     visible = re.sub(r"\033\[[0-9;]*m", "", text)
     extra = width - len(visible)
     return text + (" " * extra if extra > 0 else "")
@@ -1896,7 +1895,7 @@ def render_tui(engine):
     lines = []
     lines.append("\033[H")
     lines.append(f"{C_CYAN}{C_BOLD}╔══════════════════════════════════════════════════════════════════════════╗{C_RESET}")
-    lines.append(f"{C_CYAN}{C_BOLD}║  ⚡ {APP_NAME} ({APP_VERSION})     │  NO KEY • AUTO [6] ZRAM + LUA      ║{C_RESET}")
+    lines.append(f"{C_CYAN}{C_BOLD}║  ⚡ {APP_NAME} ({APP_VERSION})       │  NO KEY • AUTO [6] ZRAM + LUA      ║{C_RESET}")
     lines.append(f"{C_CYAN}{C_BOLD}╠══════════════════════════════════════════════════════════════════════════╣{C_RESET}")
     lines.append(_pad(f"{C_CYAN}║{C_RESET} Rejoin: {run_badge} │ {root_badge} │ {ac_badge} │ FPS: {C_GREEN}{cfg.get('headless_idle_fps_cap')}f{C_RESET}", ROW_W) + f"{C_CYAN}║{C_RESET}")
     body = (
