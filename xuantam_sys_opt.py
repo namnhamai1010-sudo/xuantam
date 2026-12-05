@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# XUANTAM REJON v2.7 (Root Purge White-Screen + Real Mobile Anti-AFK)
+# XUANTAM REJON v2.8 (Zero False-Rejoin + Root Bridge + Safe RAM)
 import sys
 import glob
 
@@ -46,7 +46,7 @@ C_DIM    = "\033[2m"
 C_RESET  = "\033[0m"
 
 APP_NAME    = "XUANTAM REJON"
-APP_VERSION = "v2.7 No-WhiteScreen"
+APP_VERSION = "v2.8 No-FalseRejoin"
 
 CHROME_EPOCH_OFFSET       = 11644473600
 COOKIE_TTL_DAYS           = 365
@@ -82,7 +82,7 @@ ROBLOX_CLIENT_KEYWORDS = (
     "hydrogen", "vega", "trigon", "evon", "noka",
 )
 
-ANTIAFK_LUA = r"""-- Managed by XUANTAM REJON v2.7: Anti-WhiteScreen Guard + Real Mobile Anti-AFK
+ANTIAFK_LUA = r"""-- Managed by XUANTAM REJON v2.8: Safe Mobile Anti-AFK (No Menu Click, No WhiteScreen)
 local env = (getgenv and getgenv()) or _G
 local runId = (env.__XT_ANTIAFK_RUN or 0) + 1
 env.__XT_ANTIAFK_RUN = runId
@@ -98,7 +98,6 @@ end
 task.spawn(function()
     local Players = game:GetService("Players")
     local RunService = game:GetService("RunService")
-    local Workspace = game:GetService("Workspace")
     local CoreGui = game:GetService("CoreGui")
     local VirtualUser = game:GetService("VirtualUser")
     local okVIM, VirtualInputManager = pcall(function()
@@ -161,14 +160,9 @@ task.spawn(function()
     local function sendActivityPulse()
         if not env.XuantamAntiAFK or env.__XT_ANTIAFK_RUN ~= runId then return end
         unhookIdled()
-        local cam = Workspace.CurrentCamera
-        local cf = cam and cam.CFrame or CFrame.new()
         pcall(function()
             VirtualUser:CaptureController()
-            VirtualUser:Button1Down(Vector2.new(10, 10), cf)
-            task.wait(0.05)
-            VirtualUser:Button1Up(Vector2.new(10, 10), cf)
-            VirtualUser:ClickButton2(Vector2.new(10, 10), cf)
+            VirtualUser:ClickButton2(Vector2.new(500, 500))
         end)
         if okVIM and VirtualInputManager then
             pcall(function()
@@ -181,11 +175,6 @@ task.spawn(function()
             local char = LocalPlayer.Character
             local hum = char and char:FindFirstChildOfClass("Humanoid")
             if hum and hum.Health > 0 then
-                hum:Move(Vector3.new(0.15, 0, 0), true)
-                task.wait(0.15)
-                hum:Move(Vector3.new(-0.15, 0, 0), true)
-                task.wait(0.15)
-                hum:Move(Vector3.zero, true)
                 hum.Jump = true
             end
         end)
@@ -211,13 +200,13 @@ task.spawn(function()
 
     local elapsed = 0
     while env.__XT_ANTIAFK_RUN == runId do
-        task.wait(3)
-        elapsed = elapsed + 3
+        task.wait(4)
+        elapsed = elapsed + 4
         forceNormalScreen()
-        if elapsed % 30 == 0 then
+        if elapsed % 20 == 0 then
             unhookIdled()
         end
-        if elapsed >= 90 then
+        if elapsed >= 80 then
             elapsed = 0
             sendActivityPulse()
         end
@@ -225,7 +214,7 @@ task.spawn(function()
 end)
 """
 
-TAB_OVERLAY_LUA = r"""-- Managed by XUANTAM REJON v2.7
+TAB_OVERLAY_LUA = r"""-- Managed by XUANTAM REJON v2.8
 if getgenv and getgenv().__XT_TAB_OVERLAY then return end
 if getgenv then getgenv().__XT_TAB_OVERLAY = true end
 
@@ -265,8 +254,8 @@ task.spawn(function()
 end)
 """
 
-CONSOLE_BRIDGE_LUA = r"""-- Managed by XUANTAM REJON v2.7: Heartbeat nội bộ chống rejoin oan
-local BRIDGE_VER = 3
+CONSOLE_BRIDGE_LUA = r"""-- Managed by XUANTAM REJON v2.8: Heartbeat nội bộ chống rejoin oan
+local BRIDGE_VER = 4
 if getgenv and getgenv().__XT_LOCAL_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then getgenv().__XT_LOCAL_BRIDGE_VER = BRIDGE_VER end
 
@@ -330,7 +319,7 @@ task.spawn(function()
 end)
 """
 
-PS99_TRACKER_LUA = r"""-- Managed by XUANTAM REJON v2.7: Thu thập chỉ số PS99 siêu nhẹ
+PS99_TRACKER_LUA = r"""-- Managed by XUANTAM REJON v2.8: Thu thập chỉ số PS99 siêu nhẹ
 local TRACKER_VER = 2
 if getgenv and getgenv().__XT_PS99_TRACKER_VER == TRACKER_VER then return end
 if getgenv then getgenv().__XT_PS99_TRACKER_VER = TRACKER_VER end
@@ -420,6 +409,7 @@ DEFAULT_CONFIG = {
     "rejoin_delay": 6,
     "stagger_delay": 22,
     "offline_strikes": OFFLINE_STRIKES_TO_REJOIN,
+    "strict_strike_rejoin": False,
     "auto_scan": True,
     "scan_all_users": False,
     "max_tabs": 0,
@@ -428,9 +418,9 @@ DEFAULT_CONFIG = {
     "local_bridge": True,
     "ps99_tracker": True,
     "headless_root_reclaim": True,
-    "headless_memcg_target_mb": 420,
+    "headless_memcg_target_mb": 650,
     "auto_compact_enabled": True,
-    "auto_compact_interval": 360,
+    "auto_compact_interval": 480,
     "autoexec_enabled": True,
     "autoexec_filename": "xuantam_auto.lua",
     "packages": [],
@@ -472,9 +462,9 @@ def load_cfg():
         cfg["stagger_delay"] = max(8, int(cfg.get("stagger_delay", 22) or 22))
         cfg["offline_strikes"] = max(6, min(20, int(cfg.get("offline_strikes", OFFLINE_STRIKES_TO_REJOIN) or OFFLINE_STRIKES_TO_REJOIN)))
         cfg["max_tabs"] = max(0, int(cfg.get("max_tabs", 0) or 0))
-        cfg["headless_memcg_target_mb"] = max(180, min(950, int(cfg.get("headless_memcg_target_mb", 420) or 420)))
-        ac_int = int(cfg.get("auto_compact_interval", 360) if cfg.get("auto_compact_interval") is not None else 360)
-        cfg["auto_compact_interval"] = 0 if ac_int <= 0 else max(30, min(900, ac_int))
+        cfg["headless_memcg_target_mb"] = max(350, min(1200, int(cfg.get("headless_memcg_target_mb", 650) or 650)))
+        ac_int = int(cfg.get("auto_compact_interval", 480) if cfg.get("auto_compact_interval") is not None else 480)
+        cfg["auto_compact_interval"] = 0 if ac_int <= 0 else max(60, min(1200, ac_int))
         cfg["auto_compact_enabled"] = cfg["auto_compact_interval"] > 0
 
         norm_pkgs = []
@@ -690,14 +680,6 @@ def udp_from_batch(pid, snap):
     info = snap.get(str(pid))
     return bool(info and info["udp"])
 
-def has_active_game_udp(pid_str):
-    pids = [p for p in str(pid_str or "").split() if p.isdigit()]
-    if not pids:
-        return False
-    snap = _batch_proc_snapshot(pids, force=True)
-    main_p = pick_main_pid(pid_str, snap)
-    return udp_from_batch(main_p, snap)
-
 _IDENT_CACHE = {}
 _IDENT_LOCK = threading.Lock()
 _IDENT_TTL = 300.0
@@ -851,14 +833,6 @@ def get_system_health():
         _SYS_HP_CACHE["ts"] = time.time()
         _SYS_HP_CACHE["val"] = val
     return val
-
-def get_pid_rss_mb(pid_str):
-    pids = [p for p in str(pid_str or "").split() if p.isdigit()]
-    if not pids:
-        return 0
-    snap = _batch_proc_snapshot(pids)
-    main_p = pick_main_pid(pid_str, snap)
-    return rss_from_batch(main_p, snap)
 
 # ============================================================
 # COOKIE INJECTOR, PRESENCE & BATCH LOGCAT
@@ -1367,7 +1341,7 @@ def tune_kernel_and_dedup_root(packages, log_fn=None):
         if "SAVED_MB=" in out and callable(log_fn):
             log_fn(f"Gộp .so trùng lặp: tiết kiệm {out.split('SAVED_MB=')[1]} MB RAM")
 
-def compact_tab_root(pid_str, pkg_name="", user_id=0, target_mb=420):
+def compact_tab_root(pid_str, pkg_name="", user_id=0, target_mb=650):
     if not HAS_ROOT or not pid_str:
         return 0, 0
     pids = [p for p in str(pid_str).split() if p.isdigit()]
@@ -1380,12 +1354,12 @@ def compact_tab_root(pid_str, pkg_name="", user_id=0, target_mb=420):
         base = get_data_dir(pkg_name, int(user_id))
         exec_shell(
             f"pkill -9 -f {shlex.quote(pkg_name + ':crashpad')} 2>/dev/null || true; "
-            f"rm -rf {shlex.quote(base + '/cache')}/* {shlex.quote(base + '/code_cache')}/* "
-            f"{shlex.quote(base + '/app_webview/Default/Cache')}/* {shlex.quote(base + '/app_webview/Default/Code Cache')}/* 2>/dev/null || true",
+            f"rm -rf {shlex.quote(base + '/cache')}/* "
+            f"{shlex.quote(base + '/app_webview/Default/Cache')}/* 2>/dev/null || true",
             timeout=5,
         )
 
-    t_mb = max(180, min(950, int(target_mb or 420)))
+    t_mb = max(350, min(1200, int(target_mb or 650)))
     pids_space = " ".join(pids)
     cmd = (
         "cg_r=''; for c in /dev/memcg /sys/fs/cgroup/memory; do [ -f \"$c/memory.soft_limit_in_bytes\" ] && cg_r=\"$c\" && break; done; "
@@ -1430,42 +1404,83 @@ def compact_tab_root(pid_str, pkg_name="", user_id=0, target_mb=420):
     return saved, rss_after
 
 # ============================================================
-# ĐỌC TELEMETRY NỘI BỘ TỪ OC_BRIDGE
+# ĐỌC TELEMETRY NỘI BỘ TỪ OC_BRIDGE QUA ROOT (CHỐNG REJOIN OAN)
 # ============================================================
 def read_local_bridge_telemetry(packages):
     bridge_dirs = [
         os.path.join(DELTA_WORKSPACE_DIR, OC_BRIDGE_SUBDIR),
         os.path.join("/sdcard/Noka/Workspace", OC_BRIDGE_SUBDIR),
     ]
-    roots = ["/sdcard/Android/data"]
-    if HAS_ROOT and os.path.isdir("/data/media/0/Android/data"):
-        roots.append("/data/media/0/Android/data")
+    roots = ["/sdcard/Android/data", "/data/media/0/Android/data"]
     for item in packages or []:
         pkg = item["pkg"] if isinstance(item, dict) else str(item)
         uid_u = int(item.get("user_id", 0)) if isinstance(item, dict) else 0
-        if pkg:
-            candidates = []
-            for r in roots:
-                candidates.extend([
-                    f"{r}/{pkg}/files/Workspace/{OC_BRIDGE_SUBDIR}",
-                    f"{r}/{pkg}/files/gloop/external/Workspace/{OC_BRIDGE_SUBDIR}",
-                    f"{r}/{pkg}/files/Delta/Workspace/{OC_BRIDGE_SUBDIR}",
-                    f"{r}/{pkg}/files/Noka/Workspace/{OC_BRIDGE_SUBDIR}",
-                ])
-            if HAS_ROOT:
-                base = get_data_dir(pkg, uid_u)
-                candidates.extend([
-                    f"{base}/files/Workspace/{OC_BRIDGE_SUBDIR}",
-                    f"{base}/files/Noka/Workspace/{OC_BRIDGE_SUBDIR}",
-                    f"{base}/files/Delta/Workspace/{OC_BRIDGE_SUBDIR}",
-                ])
-            for p in candidates:
-                if os.path.isdir(p) and p not in bridge_dirs:
+        if not pkg:
+            continue
+        for r in roots:
+            for sub in (
+                f"Workspace/{OC_BRIDGE_SUBDIR}",
+                f"gloop/external/Workspace/{OC_BRIDGE_SUBDIR}",
+                f"Delta/Workspace/{OC_BRIDGE_SUBDIR}",
+                f"Noka/Workspace/{OC_BRIDGE_SUBDIR}",
+            ):
+                p = f"{r}/{pkg}/files/{sub}"
+                if p not in bridge_dirs:
                     bridge_dirs.append(p)
+        base = get_data_dir(pkg, uid_u)
+        for sub in (
+            f"Workspace/{OC_BRIDGE_SUBDIR}",
+            f"Noka/Workspace/{OC_BRIDGE_SUBDIR}",
+            f"Delta/Workspace/{OC_BRIDGE_SUBDIR}",
+        ):
+            p = f"{base}/files/{sub}"
+            if p not in bridge_dirs:
+                bridge_dirs.append(p)
 
     by_uid = {}
     by_name = {}
     now = time.time()
+
+    def _ingest_json(raw_txt, kind):
+        try:
+            obj = json.loads(raw_txt)
+        except Exception:
+            return
+        if not isinstance(obj, dict):
+            return
+        ts_val = float(obj.get("ts", 0) or 0)
+        max_age = 180 if kind == "hb" else 300
+        if (now - ts_val) >= max_age:
+            return
+        uname_k = str(obj.get("username") or "").strip().lower()
+        uid_k = str(obj.get("user_id") or "").strip()
+        if uname_k:
+            by_name.setdefault(uname_k, {})[kind] = obj
+        if uid_k:
+            by_uid.setdefault(uid_k, {})[kind] = obj
+
+    if HAS_ROOT:
+        q_dirs = " ".join(shlex.quote(d) for d in bridge_dirs)
+        raw_out = run_shell(
+            f"for d in {q_dirs}; do "
+            f"  [ -d \"$d\" ] || continue; "
+            f"  for f in \"$d\"/user_*.json \"$d\"/*/heartbeat.json; do "
+            f"    [ -f \"$f\" ] && echo -n 'HB:' && cat \"$f\" && echo ''; "
+            f"  done; "
+            f"  for f in \"$d\"/*/telemetry.json; do "
+            f"    [ -f \"$f\" ] && echo -n 'TL:' && cat \"$f\" && echo ''; "
+            f"  done; "
+            f"done",
+            timeout=5,
+        )
+        for ln in raw_out.splitlines():
+            ln = ln.strip()
+            if ln.startswith("HB:"):
+                _ingest_json(ln[3:], "hb")
+            elif ln.startswith("TL:"):
+                _ingest_json(ln[3:], "tel")
+        return by_uid, by_name
+
     for bdir in bridge_dirs:
         if not os.path.isdir(bdir):
             continue
@@ -1478,45 +1493,24 @@ def read_local_bridge_telemetry(packages):
             if os.path.isfile(full_path) and entry.startswith("user_") and entry.endswith(".json"):
                 try:
                     with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
-                        hb = json.load(f)
-                    if isinstance(hb, dict) and (now - float(hb.get("ts", 0))) < 180:
-                        uname_k = str(hb.get("username") or "").strip().lower()
-                        uid_k = str(hb.get("user_id") or "").strip()
-                        if uname_k:
-                            by_name.setdefault(uname_k, {})["hb"] = hb
-                        if uid_k:
-                            by_uid.setdefault(uid_k, {})["hb"] = hb
+                        _ingest_json(f.read(), "hb")
                 except Exception:
                     pass
-                continue
-
-            if not os.path.isdir(full_path):
-                continue
-            info = by_uid.setdefault(entry, {})
-            hb_file = os.path.join(full_path, "heartbeat.json")
-            if os.path.isfile(hb_file):
-                try:
-                    with open(hb_file, "r", encoding="utf-8", errors="ignore") as f:
-                        hb = json.load(f)
-                    if isinstance(hb, dict) and (now - float(hb.get("ts", 0))) < 180:
-                        info["hb"] = hb
-                        uname_k = str(hb.get("username") or "").strip().lower()
-                        if uname_k:
-                            by_name.setdefault(uname_k, {})["hb"] = hb
-                except Exception:
-                    pass
-            tel_file = os.path.join(full_path, "telemetry.json")
-            if os.path.isfile(tel_file):
-                try:
-                    with open(tel_file, "r", encoding="utf-8", errors="ignore") as f:
-                        tel = json.load(f)
-                    if isinstance(tel, dict) and (now - float(tel.get("ts", 0))) < 300:
-                        info["tel"] = tel
-                        uname_k = str(tel.get("username") or "").strip().lower()
-                        if uname_k:
-                            by_name.setdefault(uname_k, {})["tel"] = tel
-                except Exception:
-                    pass
+            elif os.path.isdir(full_path):
+                hb_file = os.path.join(full_path, "heartbeat.json")
+                if os.path.isfile(hb_file):
+                    try:
+                        with open(hb_file, "r", encoding="utf-8", errors="ignore") as f:
+                            _ingest_json(f.read(), "hb")
+                    except Exception:
+                        pass
+                tel_file = os.path.join(full_path, "telemetry.json")
+                if os.path.isfile(tel_file):
+                    try:
+                        with open(tel_file, "r", encoding="utf-8", errors="ignore") as f:
+                            _ingest_json(f.read(), "tel")
+                    except Exception:
+                        pass
     return by_uid, by_name
 
 def fmt_num(n):
@@ -1566,7 +1560,7 @@ class XuantamRejonEngine:
         try:
             self.last_auto_compact_ts = time.time()
             exec_shell("sync; echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true", timeout=4)
-            target_mb = self.cfg.get("headless_memcg_target_mb", 420)
+            target_mb = self.cfg.get("headless_memcg_target_mb", 650)
             pkgs = list(self.cfg.get("packages") or [])
             compacted_cnt = 0
             total_saved = 0
@@ -1590,7 +1584,7 @@ class XuantamRejonEngine:
             self.compact_lock.release()
 
     def auto_compact_loop(self):
-        self.stop_event.wait(12.0)
+        self.stop_event.wait(15.0)
         if not self.stop_event.is_set() and self.cfg.get("auto_compact_enabled", True):
             self.run_compact_all("Auto [6] khởi động")
 
@@ -1598,7 +1592,7 @@ class XuantamRejonEngine:
             self.stop_event.wait(5.0)
             if self.stop_event.is_set():
                 break
-            interval = int(self.cfg.get("auto_compact_interval", 360) or 0)
+            interval = int(self.cfg.get("auto_compact_interval", 480) or 0)
             if interval <= 0:
                 continue
             now = time.time()
@@ -1606,9 +1600,9 @@ class XuantamRejonEngine:
             if elapsed >= interval:
                 self.run_compact_all(f"Auto [6] ({interval}s)")
                 continue
-            if elapsed >= 60:
+            if elapsed >= 90:
                 hp = get_system_health()
-                if 0 < hp["ram_avail_mb"] < 450:
+                if 0 < hp["ram_avail_mb"] < 350:
                     self.run_compact_all("Auto [6] khẩn cấp")
 
     def launch_tab(self, pkg, user_id=0, reason="Khởi chạy"):
@@ -1664,7 +1658,7 @@ class XuantamRejonEngine:
         save_cfg(self.cfg)
         sync_delta_autoexec(self.cfg, pkgs)
         tune_kernel_and_dedup_root(pkgs, log_fn=self.add_log)
-        self.add_log(f"{C_GREEN}Đồng bộ xong{C_RESET}: {len(pkgs)} clone | Đã xoá màn trắng & nạp Anti-AFK v2.7")
+        self.add_log(f"{C_GREEN}Đồng bộ xong{C_RESET}: {len(pkgs)} clone | Chống rejoin oan v2.8")
         if self.cfg.get("auto_compact_enabled", True):
             self.run_compact_all("Auto [6] đồng bộ")
 
@@ -1712,6 +1706,7 @@ class XuantamRejonEngine:
             launched_this_cycle = False
             wait_join = self.cfg.get("wait_join", LAUNCH_GRACE_SECONDS)
             max_strikes = int(self.cfg.get("offline_strikes", OFFLINE_STRIKES_TO_REJOIN) or OFFLINE_STRIKES_TO_REJOIN)
+            strict_strike = bool(self.cfg.get("strict_strike_rejoin", False))
 
             for p_info in pkgs:
                 if self.stop_event.is_set():
@@ -1733,7 +1728,7 @@ class XuantamRejonEngine:
                 if not rbx_name and hb.get("username"):
                     rbx_name = str(hb["username"])
 
-                in_game_hb = bool(hb) and (now - float(hb.get("ts", 0))) < 120 and not hb.get("error_code")
+                in_game_hb = bool(hb) and (now - float(hb.get("ts", 0))) < 150 and not hb.get("error_code")
                 in_game_api = (presence_map.get(rbx_uid) is True)
                 in_game_udp = bool(main_pid) and udp_from_batch(main_pid, snap)
                 is_online = bool(pid) and (in_game_hb or in_game_api or in_game_udp)
@@ -1750,7 +1745,7 @@ class XuantamRejonEngine:
                 elif in_grace:
                     status_txt = "LOADING..."
                 else:
-                    status_txt = f"CHECK ({self.offline_strikes.get(k, 0)})"
+                    status_txt = "ALIVE (Giữ)" if not strict_strike else f"CHECK ({self.offline_strikes.get(k, 0)})"
 
                 self.tab_states[k] = {
                     "pkg": pkg,
@@ -1784,7 +1779,7 @@ class XuantamRejonEngine:
 
                 if is_online:
                     self.offline_strikes[k] = 0
-                else:
+                elif strict_strike:
                     strikes = self.offline_strikes.get(k, 0) + 1
                     self.offline_strikes[k] = strikes
                     if strikes >= max_strikes and not launched_this_cycle:
@@ -1832,7 +1827,7 @@ def render_tui(engine):
     root_badge = f"{C_GREEN}ROOT: OK{C_RESET}" if HAS_ROOT else f"{C_RED}NO ROOT{C_RESET}"
     run_badge = f"{C_GREEN}{C_BOLD}● CHẠY{C_RESET}" if engine.running else f"{C_YELLOW}{C_BOLD}■ DỪNG{C_RESET}"
 
-    ac_int = int(cfg.get("auto_compact_interval", 360) or 0)
+    ac_int = int(cfg.get("auto_compact_interval", 480) or 0)
     if ac_int > 0:
         rem = max(0, int(ac_int - (time.time() - engine.last_auto_compact_ts)))
         ac_badge = f"{C_GREEN}Auto[6]: ON ({rem}s){C_RESET}"
@@ -1847,7 +1842,7 @@ def render_tui(engine):
     lines.append(f"{C_CYAN}{C_BOLD}╔══════════════════════════════════════════════════════════════════════════╗{C_RESET}")
     lines.append(f"{C_CYAN}{C_BOLD}║  ⚡ {APP_NAME} ({APP_VERSION}) │  NO KEY • AUTO [6] ZRAM + AFK      ║{C_RESET}")
     lines.append(f"{C_CYAN}{C_BOLD}╠══════════════════════════════════════════════════════════════════════════╣{C_RESET}")
-    lines.append(_pad(f"{C_CYAN}║{C_RESET} Rejoin: {run_badge} │ {root_badge} │ {ac_badge} │ Màn trắng: {C_GREEN}ĐÃ XOÁ{C_RESET}", ROW_W) + f"{C_CYAN}║{C_RESET}")
+    lines.append(_pad(f"{C_CYAN}║{C_RESET} Rejoin: {run_badge} │ {root_badge} │ {ac_badge} │ Rejoin Oan: {C_GREEN}CHẶN{C_RESET}", ROW_W) + f"{C_CYAN}║{C_RESET}")
     body = (
         f"{C_CYAN}║{C_RESET} CPU: {C_YELLOW}{sys_hp['cpu_pct']:>4.1f}%{C_RESET} │ "
         f"RAM: {C_YELLOW}{sys_hp['ram_used_mb']}/{sys_hp['ram_total_mb']}MB ({sys_hp['ram_pct']:.0f}%){C_RESET} │ "
@@ -1873,7 +1868,7 @@ def render_tui(engine):
             short_pkg = p_info["pkg"].replace("com.roblox.", "rblx.")[:20]
             uname = str(st.get("username") or "Chờ nhận...")[:16]
             raw_status = str(st.get("status") or ("TẮT" if not p_info.get("active", True) else "CHỜ..."))[:13]
-            if "IN-GAME" in raw_status:
+            if "IN-GAME" in raw_status or "ALIVE" in raw_status:
                 st_col = f"{C_GREEN}{raw_status:<13}{C_RESET}"
             elif "ERR" in raw_status or "OFFLINE" in raw_status:
                 st_col = f"{C_RED}{raw_status:<13}{C_RESET}"
@@ -1961,10 +1956,10 @@ def handle_menu_action(engine, key):
             engine.cfg["delay"] = max(8, int(d_val))
         if ac_val.isdigit():
             iv = int(ac_val)
-            engine.cfg["auto_compact_interval"] = 0 if iv <= 0 else max(30, min(900, iv))
+            engine.cfg["auto_compact_interval"] = 0 if iv <= 0 else max(60, min(1200, iv))
             engine.cfg["auto_compact_enabled"] = engine.cfg["auto_compact_interval"] > 0
         if mem_val.isdigit():
-            engine.cfg["headless_memcg_target_mb"] = max(180, min(950, int(mem_val)))
+            engine.cfg["headless_memcg_target_mb"] = max(350, min(1200, int(mem_val)))
         if max_val.isdigit():
             engine.cfg["max_tabs"] = max(0, int(max_val))
         save_cfg(engine.cfg)
