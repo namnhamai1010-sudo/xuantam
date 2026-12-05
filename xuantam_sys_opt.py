@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# XUANTAM REJON v2.2 Ultra-Light (tối ưu treo 24/7)
+# XUANTAM REJON v2.3 Anti-Crash (tối ưu treo 24/7)
 import sys
 import glob
 
@@ -46,7 +46,7 @@ C_DIM    = "\033[2m"
 C_RESET  = "\033[0m"
 
 APP_NAME    = "XUANTAM REJON"
-APP_VERSION = "v2.2 Ultra-Light"
+APP_VERSION = "v2.3 Anti-Crash"
 
 CHROME_EPOCH_OFFSET       = 11644473600
 COOKIE_TTL_DAYS           = 365
@@ -81,7 +81,7 @@ ROBLOX_CLIENT_KEYWORDS = (
     "hydrogen", "vega", "trigon", "evon", "noka",
 )
 
-TAB_OVERLAY_LUA = r"""-- Managed by XUANTAM REJON v2.2
+TAB_OVERLAY_LUA = r"""-- Managed by XUANTAM REJON v2.3
 if getgenv and getgenv().__XT_TAB_OVERLAY then return end
 if getgenv then getgenv().__XT_TAB_OVERLAY = true end
 
@@ -121,7 +121,7 @@ task.spawn(function()
 end)
 """
 
-CONSOLE_BRIDGE_LUA = r"""-- Managed by XUANTAM REJON v2.2: Heartbeat nội bộ chống rejoin oan
+CONSOLE_BRIDGE_LUA = r"""-- Managed by XUANTAM REJON v2.3: Heartbeat nội bộ chống rejoin oan
 local BRIDGE_VER = 2
 if getgenv and getgenv().__XT_LOCAL_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then getgenv().__XT_LOCAL_BRIDGE_VER = BRIDGE_VER end
@@ -186,7 +186,7 @@ task.spawn(function()
 end)
 """
 
-PS99_TRACKER_LUA = r"""-- Managed by XUANTAM REJON v2.2: Thu thập chỉ số PS99 siêu nhẹ
+PS99_TRACKER_LUA = r"""-- Managed by XUANTAM REJON v2.3: Thu thập chỉ số PS99 siêu nhẹ
 local TRACKER_VER = 2
 if getgenv and getgenv().__XT_PS99_TRACKER_VER == TRACKER_VER then return end
 if getgenv then getgenv().__XT_PS99_TRACKER_VER = TRACKER_VER end
@@ -246,8 +246,8 @@ task.spawn(function()
 end)
 """
 
-HEADLESS_RAM_LUA_TEMPLATE = r"""-- Managed by XUANTAM REJON v2.2: Ultra Zero-GC Headless RAM & CPU Optimizer
-local HEADLESS_CFG_SIG = "xt_v22___DISABLE_3D_RENDER_____TARGET_FPS_CAP_____IDLE_FPS_CAP__"
+HEADLESS_RAM_LUA_TEMPLATE = r"""-- Managed by XUANTAM REJON v2.3: Safe Zero-Crash Headless RAM & Anti-AFK
+local HEADLESS_CFG_SIG = "xt_v23___DISABLE_3D_RENDER_____TARGET_FPS_CAP_____IDLE_FPS_CAP__"
 if getgenv and getgenv().__XT_HEADLESS_SIG == HEADLESS_CFG_SIG and getgenv().__XT_HEADLESS_ACTIVE then return end
 if getgenv then
     getgenv().__XT_HEADLESS_ACTIVE = true
@@ -264,26 +264,6 @@ local function currentFpsCap()
         return TARGET_FPS_CAP
     end
     return IDLE_FPS_CAP
-end
-
-local function applyFastFlags()
-    if not setfflag or (getgenv and getgenv().__XT_FF_DONE) then return end
-    if getgenv then getgenv().__XT_FF_DONE = true end
-    local FFLAGS = {
-        {"DebugPauseVoxelizer", "true"}, {"TextureCompositorActiveJobs", "0"},
-        {"DisablePostFx", "true"}, {"TextureQualityOverrideEnabled", "true"},
-        {"TextureQualityOverride", "0"}, {"RenderShadowIntensity", "0"},
-        {"DebugSkyGray", "true"}, {"DebugFRMQualityLevelOverride", "1"},
-        {"LuaAppEnableLowMemoryMode", "true"}, {"FRMMinGrassDistance", "0"},
-        {"FRMMaxGrassDistance", "0"}, {"RenderGrassDetailStrands", "0"},
-        {"TaskSchedulerAutoThreadLimit", "1"}, {"SoundServiceMaxChannels", "1"},
-        {"DebugDynamicRenderKiloPixels", "8"}, {"MSAASampleCount", "0"},
-        {"MaxFrameBufferSize", "1"}, {"DebugRenderForceTechnologyVoxel", "true"},
-        {"AssetPreloading", "0"}, {"NumAssetsMaxToPreload", "0"},
-    }
-    for _, item in ipairs(FFLAGS) do
-        pcall(setfflag, item[1], item[2])
-    end
 end
 
 local function applyEngineCaps()
@@ -307,12 +287,10 @@ local function applyEngineCaps()
     end)
 end
 
-applyFastFlags()
 applyEngineCaps()
 
 task.spawn(function()
     if not game:IsLoaded() then game.Loaded:Wait() end
-    applyFastFlags()
     applyEngineCaps()
 
     local Players = game:GetService("Players")
@@ -321,12 +299,24 @@ task.spawn(function()
     local Workspace = game:GetService("Workspace")
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
     local SoundService = game:GetService("SoundService")
+    local VirtualUser = game:GetService("VirtualUser")
 
     local lp = Players.LocalPlayer
     while not lp do
         Players.PlayerAdded:Wait()
         lp = Players.LocalPlayer
     end
+
+    if not (getgenv and getgenv().__XT_ANTIAFK_DONE) then
+        if getgenv then getgenv().__XT_ANTIAFK_DONE = true end
+        lp.Idled:Connect(function()
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton2(Vector2.new())
+            end)
+        end)
+    end
+
     task.wait(1.5)
 
     pcall(function()
@@ -387,7 +377,6 @@ task.spawn(function()
         if i % 600 == 0 then task.wait() end
     end
 
-    -- v2.2: tự ngắt sau 60s để không rò rỉ callback khi rejoin nhiều lần
     local stripConn = Workspace.DescendantAdded:Connect(stripFast)
     task.delay(60, function()
         if stripConn then stripConn:Disconnect(); stripConn = nil end
@@ -412,7 +401,6 @@ task.spawn(function()
         end)
     end
 
-    -- v2.2: ẨN thay vì Destroy Character người khác (tránh anti-cheat kick)
     local function hideOtherChar(plr)
         if plr == lp then return end
         local function onChar(ch)
@@ -465,7 +453,6 @@ end)
 """
 
 HEADLESS_CLIENT_FFLAGS = {
-    "DFFlagDebugPauseVoxelizer": "True",
     "DFIntTextureCompositorActiveJobs": "0",
     "FFlagDisablePostFx": "True",
     "DFFlagTextureQualityOverrideEnabled": "True",
@@ -477,14 +464,10 @@ HEADLESS_CLIENT_FFLAGS = {
     "FIntFRMMinGrassDistance": "0",
     "FIntFRMMaxGrassDistance": "0",
     "FIntRenderGrassDetailStrands": "0",
-    "FIntTaskSchedulerAutoThreadLimit": "1",
     "FIntSoundServiceMaxChannels": "1",
     "DFIntDebugDynamicRenderKiloPixels": "8",
     "FIntMSAASampleCount": "0",
-    "DFIntMaxFrameBufferSize": "1",
     "DFFlagDebugRenderForceTechnologyVoxel": "True",
-    "DFIntAssetPreloading": "0",
-    "DFIntNumAssetsMaxToPreload": "0",
 }
 
 # ============================================================
@@ -530,7 +513,7 @@ DEFAULT_CONFIG = {
     "headless_root_reclaim": True,
     "headless_memcg_target_mb": 420,
     "auto_compact_enabled": True,
-    "auto_compact_interval": 120,
+    "auto_compact_interval": 360,
     "autoexec_enabled": True,
     "autoexec_filename": "xuantam_auto.lua",
     "packages": [],
@@ -575,8 +558,8 @@ def load_cfg():
         cfg["headless_fps_cap"] = max(4, min(60, int(cfg.get("headless_fps_cap", 10) or 10)))
         cfg["headless_idle_fps_cap"] = max(3, min(cfg["headless_fps_cap"], int(cfg.get("headless_idle_fps_cap", 4) or 4)))
         cfg["headless_memcg_target_mb"] = max(180, min(950, int(cfg.get("headless_memcg_target_mb", 420) or 420)))
-        ac_int = int(cfg.get("auto_compact_interval", 120) if cfg.get("auto_compact_interval") is not None else 120)
-        cfg["auto_compact_interval"] = 0 if ac_int <= 0 else max(15, min(600, ac_int))
+        ac_int = int(cfg.get("auto_compact_interval", 360) if cfg.get("auto_compact_interval") is not None else 360)
+        cfg["auto_compact_interval"] = 0 if ac_int <= 0 else max(30, min(900, ac_int))
         cfg["auto_compact_enabled"] = cfg["auto_compact_interval"] > 0
 
         norm_pkgs = []
@@ -654,7 +637,7 @@ def exec_shell(cmd, timeout=20):
         return 1
 
 # ============================================================
-# QUÉT GÓI ROBLOX / CLONE, PID & UDP (v2.2 BATCH)
+# QUÉT GÓI ROBLOX / CLONE, PID & UDP (v2.3 BATCH)
 # ============================================================
 def pkg_key(pkg, user_id=0):
     return f"{pkg}@{int(user_id)}"
@@ -724,7 +707,7 @@ def get_pkg_pid(pkg, user_id=0, force_refresh=False):
     return ""
 
 # ------------------------------------------------------------
-# v2.2: BATCH STATS — 1 lần su duy nhất cho statm + UDP mọi tab
+# v2.3: BATCH STATS — 1 lần su duy nhất cho statm + UDP mọi tab
 # ------------------------------------------------------------
 _BATCH_LOCK = threading.Lock()
 _BATCH_CACHE = {"ts": 0.0, "data": {}}
@@ -769,6 +752,22 @@ def _batch_proc_snapshot(pids, force=False):
         _BATCH_CACHE["data"] = data
     return data
 
+def pick_main_pid(pid_str, snap):
+    """Chọn PID chính có RSS (statm) lớn nhất để tránh đo nhầm tiến trình phụ."""
+    pids = [p for p in str(pid_str or "").split() if p.isdigit()]
+    if not pids:
+        return ""
+    if len(pids) == 1:
+        return pids[0]
+    best = pids[0]
+    best_statm = -1
+    for p in pids:
+        st = (snap.get(p) or {}).get("statm", 0)
+        if st > best_statm:
+            best_statm = st
+            best = p
+    return best
+
 def rss_from_batch(pid, snap):
     info = snap.get(str(pid))
     if not info or not info["statm"]:
@@ -782,15 +781,15 @@ def udp_from_batch(pid, snap):
     return bool(info and info["udp"])
 
 def has_active_game_udp(pid_str):
-    """Fallback đơn tab (dùng khi chưa có snapshot batch)."""
     pids = [p for p in str(pid_str or "").split() if p.isdigit()]
     if not pids:
         return False
     snap = _batch_proc_snapshot(pids, force=True)
-    return udp_from_batch(pids[0], snap)
+    main_p = pick_main_pid(pid_str, snap)
+    return udp_from_batch(main_p, snap)
 
 # ------------------------------------------------------------
-# v2.2: Cache nhận diện tài khoản (tránh đọc appStorage mỗi chu kỳ)
+# Cache nhận diện tài khoản (tránh đọc appStorage mỗi chu kỳ)
 # ------------------------------------------------------------
 _IDENT_CACHE = {}
 _IDENT_LOCK = threading.Lock()
@@ -869,7 +868,7 @@ def sync_packages_with_scan(cfg):
     return merged
 
 # ============================================================
-# ĐO CPU / RAM / SWAP (v2.2 — giữ logic gốc, cache 2s)
+# ĐO CPU / RAM / SWAP (cache 2s)
 # ============================================================
 _PREV_CPU = None
 _PAGE_KB = max(4, (os.sysconf("SC_PAGE_SIZE") // 1024) if hasattr(os, "sysconf") else 4)
@@ -951,7 +950,8 @@ def get_pid_rss_mb(pid_str):
     if not pids:
         return 0
     snap = _batch_proc_snapshot(pids)
-    return rss_from_batch(pids[0], snap)
+    main_p = pick_main_pid(pid_str, snap)
+    return rss_from_batch(main_p, snap)
 
 # ============================================================
 # COOKIE INJECTOR, PRESENCE & BATCH LOGCAT
@@ -1048,7 +1048,7 @@ def check_presences_batch(accounts):
 _LOGCAT_RE = re.compile(r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+(\d+)\s")
 
 def detect_disconnect_errors_batch(pid_to_key):
-    """v2.2: lọc logcat theo PID Roblox ngay trong shell → nhanh gấp ~4 lần."""
+    """Lọc logcat theo PID Roblox ngay trong shell → nhanh gấp ~4 lần."""
     if not pid_to_key:
         return {}
     pid_filter = "|".join(re.escape(p) for p in pid_to_key) or "0"
@@ -1252,7 +1252,7 @@ def inject_cookie_to_pkg(pkg, cookie, user_id=0):
 _SYNC_SIG = {}
 
 def _write_text_if_changed(dst_path, content):
-    """v2.2: chữ ký nội dung trong RAM → không đọc lại file mỗi chu kỳ."""
+    """Chữ ký nội dung trong RAM → không đọc lại file mỗi chu kỳ."""
     sig = (len(content), hash(content) & 0xFFFFFFFF)
     if _SYNC_SIG.get(dst_path) == sig and os.path.isfile(dst_path):
         return False
@@ -1366,7 +1366,7 @@ def sync_delta_autoexec(cfg, packages):
                 _remove_file_quiet(cs_dst)
 
 # ============================================================
-# ÉP RAM SÂU CẤP KERNEL / ZRAM / CGROUP / DEDUP .SO
+# ÉP RAM AN TOÀN CẤP KERNEL / ZRAM / CGROUP / DEDUP .SO
 # ============================================================
 _KERNEL_TUNED = False
 _DEDUP_DONE = False
@@ -1381,7 +1381,6 @@ def tune_kernel_and_dedup_root(packages, log_fn=None):
         exec_shell(
             f"echo -500 > /proc/{self_pid}/oom_score_adj 2>/dev/null || true; "
             "echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true; "
-            # v2.2: swappiness 60 (mặc định Android). Trước đây 100 gây nén/giải nén liên tục → giật.
             "echo 60 > /proc/sys/vm/swappiness 2>/dev/null || true; "
             "echo 200 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true; "
             "echo 10 > /proc/sys/vm/dirty_ratio 2>/dev/null || true; "
@@ -1432,14 +1431,15 @@ def tune_kernel_and_dedup_root(packages, log_fn=None):
             log_fn(f"Gộp .so trùng lặp: tiết kiệm {out.split('SAVED_MB=')[1]} MB RAM")
 
 def compact_tab_root(pid_str, pkg_name="", user_id=0, target_mb=420):
-    """Ép nén Anonymous Heap + File Cache vào ZRAM, trả về (saved_mb, rss_after)."""
+    """Dọn File Cache nhẹ nhàng vào ZRAM (không bóp GPU/RenderThread), trả về (saved_mb, rss_after)."""
     if not HAS_ROOT or not pid_str:
         return 0, 0
     pids = [p for p in str(pid_str).split() if p.isdigit()]
     if not pids:
         return 0, 0
     snap_before = _batch_proc_snapshot(pids, force=True)
-    rss_before = rss_from_batch(pids[0], snap_before)
+    main_pid = pick_main_pid(pid_str, snap_before)
+    rss_before = rss_from_batch(main_pid, snap_before)
     if pkg_name:
         base = get_data_dir(pkg_name, int(user_id))
         exec_shell(
@@ -1456,11 +1456,11 @@ def compact_tab_root(pid_str, pkg_name="", user_id=0, target_mb=420):
         "cpu_r=''; for c in /dev/cpuctl /sys/fs/cgroup/cpu; do [ -f \"$c/cpu.shares\" ] && cpu_r=\"$c\" && break; done; "
         "for p in %s; do "
         "  [ -d \"/proc/$p\" ] || continue; "
-        "  echo -100 > \"/proc/$p/oom_score_adj\" 2>/dev/null || true; "
-        "  renice -n 12 -p \"$p\" >/dev/null 2>&1 || true; "
+        "  echo 150 > \"/proc/$p/oom_score_adj\" 2>/dev/null || true; "
+        "  renice -n 10 -p \"$p\" >/dev/null 2>&1 || true; "
         "  ionice -c 3 -p \"$p\" >/dev/null 2>&1 || true; "
         "  if [ -f \"/proc/$p/reclaim\" ]; then "
-        "    echo all > \"/proc/$p/reclaim\" 2>/dev/null || echo file > \"/proc/$p/reclaim\" 2>/dev/null || true; "
+        "    echo file > \"/proc/$p/reclaim\" 2>/dev/null || true; "
         "  fi; "
         "  if [ -n \"$cg_r\" ]; then "
         "    cg=\"$cg_r/xt_tab_$p\"; mkdir -p \"$cg\" 2>/dev/null || true; "
@@ -1481,7 +1481,7 @@ def compact_tab_root(pid_str, pkg_name="", user_id=0, target_mb=420):
         "    tid=\"${td##*/}\"; "
         "    IFS= read -r cn < \"$td/comm\" 2>/dev/null || continue; "
         "    case \"$cn\" in "
-        "      *FMOD*|*Audio*|*AAudio*|*OpenSL*|*Sound*|*Crashpad*|*Telemetry*|*Perfetto*|*RenderThread*|*hwuiTask*|*Vulkan*|*GLThread*|*Mali*|*kgsl*|*GPU*) "
+        "      *FMOD*|*Audio*|*AAudio*|*OpenSL*|*Sound*|*Crashpad*|*Telemetry*|*Perfetto*) "
         "        chrt -i -p 0 \"$tid\" >/dev/null 2>&1 || true; renice -n 19 -p \"$tid\" >/dev/null 2>&1 || true ;; "
         "    esac; "
         "  done; "
@@ -1489,7 +1489,7 @@ def compact_tab_root(pid_str, pkg_name="", user_id=0, target_mb=420):
     ) % (pids_space, t_mb)
     exec_shell(cmd, timeout=10)
     snap_after = _batch_proc_snapshot(pids, force=True)
-    rss_after = rss_from_batch(pids[0], snap_after)
+    rss_after = rss_from_batch(main_pid, snap_after)
     saved = max(0, rss_before - rss_after) if rss_before > 0 else 0
     return saved, rss_after
 
@@ -1584,7 +1584,7 @@ def fmt_num(n):
     return str(int(n))
 
 # ============================================================
-# ENGINE AUTO-REJOIN + AUTO [6] ÉP RAM ĐỘC LẬP
+# ENGINE AUTO-REJOIN + AUTO [6] DỌN RAM AN TOÀN
 # ============================================================
 class XuantamRejonEngine:
     def __init__(self):
@@ -1633,13 +1633,13 @@ class XuantamRejonEngine:
             hp = get_system_health()
             if compacted_cnt > 0:
                 self.add_log(
-                    f"{C_GREEN}{reason}{C_RESET}: nén {compacted_cnt} tab (-{total_saved}MB) │ RAM trống {hp['ram_avail_mb']}MB"
+                    f"{C_GREEN}{reason}{C_RESET}: dọn {compacted_cnt} tab (-{total_saved}MB) │ RAM trống {hp['ram_avail_mb']}MB"
                 )
         finally:
             self.compact_lock.release()
 
     def auto_compact_loop(self):
-        self.stop_event.wait(6.0)
+        self.stop_event.wait(12.0)
         if not self.stop_event.is_set() and self.cfg.get("auto_compact_enabled", True):
             self.run_compact_all("Auto [6] khởi động")
 
@@ -1647,7 +1647,7 @@ class XuantamRejonEngine:
             self.stop_event.wait(5.0)
             if self.stop_event.is_set():
                 break
-            interval = int(self.cfg.get("auto_compact_interval", 120) or 0)
+            interval = int(self.cfg.get("auto_compact_interval", 360) or 0)
             if interval <= 0:
                 continue
             now = time.time()
@@ -1655,9 +1655,9 @@ class XuantamRejonEngine:
             if elapsed >= interval:
                 self.run_compact_all(f"Auto [6] ({interval}s)")
                 continue
-            if elapsed >= 15:
+            if elapsed >= 60:
                 hp = get_system_health()
-                if 0 < hp["ram_avail_mb"] < 1800:
+                if 0 < hp["ram_avail_mb"] < 450:
                     self.run_compact_all("Auto [6] khẩn cấp")
 
     def launch_tab(self, pkg, user_id=0, reason="Khởi chạy"):
@@ -1712,7 +1712,7 @@ class XuantamRejonEngine:
         save_cfg(self.cfg)
         sync_delta_autoexec(self.cfg, pkgs)
         tune_kernel_and_dedup_root(pkgs, log_fn=self.add_log)
-        self.add_log(f"{C_GREEN}Đồng bộ xong{C_RESET}: {len(pkgs)} clone | Headless 4-FPS sẵn sàng")
+        self.add_log(f"{C_GREEN}Đồng bộ xong{C_RESET}: {len(pkgs)} clone | Anti-Crash sẵn sàng")
         if self.cfg.get("auto_compact_enabled", True):
             self.run_compact_all("Auto [6] đồng bộ")
 
@@ -1745,7 +1745,6 @@ class XuantamRejonEngine:
 
             presence_map = check_presences_batch(list(acc_map.values()))
 
-            # --- v2.2: thu PID 1 lần, rồi 1 lần su lấy statm + UDP cho tất cả ---
             pkg_pids = {}
             pid_to_key = {}
             for p_info in pkgs:
@@ -1773,8 +1772,8 @@ class XuantamRejonEngine:
                 rbx_name = str(acc.get("username") or "")
 
                 pid = pkg_pids.get(k, "")
-                first_pid = pid.split()[0] if pid else ""
-                rss_mb = rss_from_batch(first_pid, snap) if first_pid else 0
+                main_pid = pick_main_pid(pid, snap) if pid else ""
+                rss_mb = rss_from_batch(main_pid, snap) if main_pid else 0
 
                 bridge_info = by_uid.get(rbx_uid) or by_name.get(rbx_name.lower()) or {}
                 hb = bridge_info.get("hb", {})
@@ -1785,8 +1784,8 @@ class XuantamRejonEngine:
                 in_game_hb = bool(hb) and (now - float(hb.get("ts", 0))) < 75 and not hb.get("error_code")
                 in_game_api = (presence_map.get(rbx_uid) is True)
                 in_game_udp = False
-                if first_pid and not in_game_hb and not in_game_api:
-                    in_game_udp = udp_from_batch(first_pid, snap)
+                if main_pid and not in_game_hb and not in_game_api:
+                    in_game_udp = udp_from_batch(main_pid, snap)
                 is_online = bool(pid) and (in_game_hb or in_game_api or in_game_udp)
 
                 err_code = hb.get("error_code") or logcat_errors.get(k) or ""
@@ -1884,7 +1883,7 @@ def render_tui(engine):
     root_badge = f"{C_GREEN}ROOT: OK{C_RESET}" if HAS_ROOT else f"{C_RED}NO ROOT{C_RESET}"
     run_badge = f"{C_GREEN}{C_BOLD}● CHẠY{C_RESET}" if engine.running else f"{C_YELLOW}{C_BOLD}■ DỪNG{C_RESET}"
 
-    ac_int = int(cfg.get("auto_compact_interval", 120) or 0)
+    ac_int = int(cfg.get("auto_compact_interval", 360) or 0)
     if ac_int > 0:
         rem = max(0, int(ac_int - (time.time() - engine.last_auto_compact_ts)))
         ac_badge = f"{C_GREEN}Auto[6]: ON ({rem}s){C_RESET}"
@@ -1895,10 +1894,9 @@ def render_tui(engine):
     target_str = f"VIP: {ps_link[:28]}..." if len(ps_link) > 28 else (f"VIP: {ps_link}" if ps_link else f"PlaceID: {cfg.get('game_id')}")
 
     lines = []
-    # v2.2: chỉ về góc trên, KHÔNG xoá màn hình → hết nhấp nháy
     lines.append("\033[H")
     lines.append(f"{C_CYAN}{C_BOLD}╔══════════════════════════════════════════════════════════════════════════╗{C_RESET}")
-    lines.append(f"{C_CYAN}{C_BOLD}║  ⚡ {APP_NAME} ({APP_VERSION})    │  NO KEY • AUTO [6] ZRAM + LUA      ║{C_RESET}")
+    lines.append(f"{C_CYAN}{C_BOLD}║  ⚡ {APP_NAME} ({APP_VERSION})     │  NO KEY • AUTO [6] ZRAM + LUA      ║{C_RESET}")
     lines.append(f"{C_CYAN}{C_BOLD}╠══════════════════════════════════════════════════════════════════════════╣{C_RESET}")
     lines.append(_pad(f"{C_CYAN}║{C_RESET} Rejoin: {run_badge} │ {root_badge} │ {ac_badge} │ FPS: {C_GREEN}{cfg.get('headless_idle_fps_cap')}f{C_RESET}", ROW_W) + f"{C_CYAN}║{C_RESET}")
     body = (
@@ -2013,7 +2011,7 @@ def handle_menu_action(engine, key):
         engine.add_log(f"{C_RED}Đã dừng toàn bộ tab Roblox{C_RESET}")
     elif key == "9":
         d_val = prompt_input(f"Chu kỳ kiểm tra Rejoin (giây) [hiện tại {engine.cfg.get('delay')}]: ")
-        ac_val = prompt_input(f"Chu kỳ Auto [6] Ép RAM (giây, 0=tắt) [hiện tại {engine.cfg.get('auto_compact_interval')}]: ")
+        ac_val = prompt_input(f"Chu kỳ Auto [6] Dọn RAM (giây, 0=tắt) [hiện tại {engine.cfg.get('auto_compact_interval')}]: ")
         fps_val = prompt_input(f"FPS treo farm (3-30) [hiện tại {engine.cfg.get('headless_idle_fps_cap')}]: ")
         mem_val = prompt_input(f"Mục tiêu MemCG mỗi tab (MB) [hiện tại {engine.cfg.get('headless_memcg_target_mb')}]: ")
         max_val = prompt_input(f"Số tab tối đa (0 = không giới hạn) [hiện tại {engine.cfg.get('max_tabs')}]: ")
@@ -2021,7 +2019,7 @@ def handle_menu_action(engine, key):
             engine.cfg["delay"] = max(8, int(d_val))
         if ac_val.isdigit():
             iv = int(ac_val)
-            engine.cfg["auto_compact_interval"] = 0 if iv <= 0 else max(15, min(600, iv))
+            engine.cfg["auto_compact_interval"] = 0 if iv <= 0 else max(30, min(900, iv))
             engine.cfg["auto_compact_enabled"] = engine.cfg["auto_compact_interval"] > 0
         if fps_val.isdigit():
             engine.cfg["headless_idle_fps_cap"] = max(3, min(30, int(fps_val)))
