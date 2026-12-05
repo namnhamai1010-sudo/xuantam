@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+# XUANTAM REJON v2.4 PRO — Android/Termux read-only monitor
+# Inspired by safe engineering patterns in the supplied reference:
+# TTL caches, bounded ring logs, stale-data checks, atomic config, guarded workers.
+# No credentials, game executors, injection, auto-rejoin, force-stop, or kernel tuning.
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import tempfile
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any, Callable
+
+APP_NAME = "XUANTAM REJON"
+APP_VERSION = "v2.4 PRO"
+BASE_DIR = Path.home() / ".xuantam_rejon"
+CONFIG_PATH = BASE_DIR / "config.json"
+LOG_PATH = BASE_DIR / "runtime.log"
+PAGE_SIZE = max(4096, int(os.sysconf("SC_PAGE_SIZE")))
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "refresh_seconds": 2,
+    "process_refresh_seconds": 8,
+    "process_limit": 12,
+    "show_processes": True,
+    "log_lines": 6,
+    "log_max_bytes": 524288,
+    "stale_after_seconds": 12,
+    "adaptive_backoff": True,
+}
+ANSI = {
+    "reset": "\033[0m", "cyan": "\033[96m", "green": "\033[92m",
+    "yellow": "\033[93m", "red": "\033[91m", "dim": "\033[2m",
+    "bold": "\033[1m",
+}
+LOG_RING: deque[str] = deque(maxlen=200)
+LOG_LOCK = threading.Lock()
+
+
+def color(key: str, text: str) -> str:
+    return f"{ANSI.get(key, '')}{text}{ANSI['reset']}"
+
+
+def bounded_int(value: Any, low: int, high: int, default: int) -> int:
+    try:
+        return max(low, min(high, int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def ensure_dir() -> None:
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def log(message: str, level: str = "INFO") -> None:
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {message}"
+    with LOG_LOCK:
+        LOG_RING.append(line)
+        try:
+            ensure_dir()
+            max_bytes = DEFAULT_CONFIG["log_max_bytes"]
+            if LOG_PATH.exists() and LOG_PATH.stat().st_size >= max_bytes:
+                old = LOG_PATH.with_suffix(".log.1")
+                try:
+                    old.unlink(missing_ok=True)
+                    LOG_PATH.replace(old)
+                except OSError:
+                    pass
+            with LOG_PATH.open("a", encoding="utf-8") as fp:
+                fp.write(line + "\n")
+        except OSError:
+            # Terminal monitoring remains available even if storage is read-only.
+            pass
+
+
+def normalize_config(raw: Any) -> dict[str, Any]:
+    source = raw if isinstance(raw, dict) else {}
+    cfg = {**DEFAULT_CONFIG, **source}
+    cfg["refresh_seconds"] = bounded_int(cfg.get("refresh_seconds"), 1, 30, 2)
+    cfg["process_refresh_seconds"] = bounded_int(
+        cfg.get("process_refresh_seconds"), 3, 120, 8
+    )
+    cfg["process_limit"] = bounded_int(cfg.get("process_limit"), 1, 40, 12)
+    cfg["log_lines"] = bounded_int(cfg.get("log_lines"), 1, 12, 6)
+    cfg["log_max_bytes"] = bounded_int(
+        cfg.get("log_max_bytes"), 65536, 4194304, 524288
+    )
+    cfg["stale_after_seconds"] = bounded_int(
+        cfg.get("stale_after_seconds"), 3, 120, 12
+    )
+    cfg["show_processes"] = bool(cfg.get("show_processes", True))
+    cfg["adaptive_backoff"] = bool(cfg.get("adaptive_backoff", True))
+    return cfg
+
+
+def load_config() -> dict[str, Any]:
+    ensure_dir()
+    try:
+        with CONFIG_PATH.open("r", encoding="utf-8") as fp:
+            return normalize_config(json.load(fp))
+    except FileNotFoundError:
+        cfg = normalize_config({})
+        save_config(cfg)
+        return cfg
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        log(f"Config lỗi, dùng mặc định: {exc}", "WARN")
+        return normalize_config({})
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    ensure_dir()
+    clean = normalize_config(cfg)
+    fd, temp_name = tempfile.mkstemp(prefix="config-", suffix=".tmp", dir=str(BASE_DIR))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(clean, fp, ensure_ascii=False, indent=2)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(temp_name, CONFIG_PATH)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
+class TTLCache:
+    """Small thread-safe TTL cache with a hard entry limit."""
+    def __init__(self, max_entries: int = 256) -> None:
+        self.max_entries = max(8, max_entries)
+        self._items: dict[str, tuple[float, Any]] = {}
+        self._lock = threading.Lock()
+
+    def get(self, key: str, ttl: float) -> Any | None:
+        now = time.monotonic()
+        with self._lock:
+            item = self._items.get(key)
+            if item is None:
+                return None
+            stamp, value = item
+            if now - stamp > ttl:
+                self._items.pop(key, None)
+                return None
+            return value
+
+    def put(self, key: str, value: Any) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._items) >= self.max_entries and key not in self._items:
+                oldest = min(self._items, key=lambda k: self._items[k][0])
+                self._items.pop(oldest, None)
+            self._items[key] = (now, value)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+
+def read_meminfo() -> dict[str, int]:
+    result: dict[str, int] = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii") as fp:
+            for line in fp:
+                key, sep, rest = line.partition(":")
+                fields = rest.split()
+                if sep and fields and fields[0].isdigit():
+                    result[key] = int(fields[0])
+    except OSError:
+        pass
+    return result
+
+
+def read_cpu_counters() -> tuple[int, int] | None:
+    try:
+        with open("/proc/stat", "r", encoding="ascii") as fp:
+            fields = fp.readline().split()
+        if not fields or fields[0] != "cpu":
+            return None
+        nums = [int(x) for x in fields[1:]]
+        if len(nums) < 4:
+            return None
+        idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+        return sum(nums), idle
+    except (OSError, ValueError):
+        return None
+
+
+def read_system_metrics(previous_cpu: tuple[int, int] | None) -> tuple[dict[str, Any], tuple[int, int] | None]:
+    current = read_cpu_counters()
+    cpu_pct: float | None = None
+    if previous_cpu and current:
+        total_delta = current[0] - previous_cpu[0]
+        idle_delta = current[1] - previous_cpu[1]
+        if total_delta > 0 and idle_delta >= 0:
+            cpu_pct = round(
+                100.0 * (1.0 - min(idle_delta, total_delta) / total_delta), 1
+            )
+
+    mem = read_meminfo()
+    total = mem.get("MemTotal", 0)
+    available = mem.get("MemAvailable")
+    if available is None:
+        available = (
+            mem.get("MemFree", 0) + mem.get("Buffers", 0)
+            + max(0, mem.get("Cached", 0) - mem.get("Shmem", 0))
+            + mem.get("SReclaimable", 0)
+        )
+    available = max(0, min(total, available)) if total else 0
+    used = max(0, total - available)
+    swap_total, swap_free = mem.get("SwapTotal", 0), mem.get("SwapFree", 0)
+    result = {
+        "cpu_pct": cpu_pct,
+        "ram_total_mb": total // 1024,
+        "ram_used_mb": used // 1024,
+        "ram_available_mb": available // 1024,
+        "ram_pct": round(100 * used / total, 1) if total else 0.0,
+        "swap_total_mb": swap_total // 1024,
+        "swap_used_mb": max(0, swap_total - swap_free) // 1024,
+        "sampled_at": time.time(),
+        "sample_time": time.strftime("%H:%M:%S"),
+    }
+    return result, current
+
+
+def scan_processes(limit: int, cache: TTLCache | None = None) -> list[dict[str, Any]]:
+    """One /proc directory pass; RSS is resident pages, not PSS."""
+    rows: list[dict[str, Any]] = []
+    try:
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                pid = entry.name
+                try:
+                    base = Path("/proc") / pid
+                    # Cache names briefly; RSS is always re-read to avoid stale memory.
+                    name = cache.get(pid, 10.0) if cache else None
+                    if name is None:
+                        name = (base / "comm").read_text(
+                            encoding="utf-8", errors="replace"
+                        ).strip()[:32] or "?"
+                        if cache:
+                            cache.put(pid, name)
+                    statm = (base / "statm").read_text(encoding="ascii").split()
+                    if len(statm) < 2:
+                        continue
+                    rss_pages = int(statm[1])
+                    rows.append({
+                        "pid": int(pid),
+                        "name": name,
+                        "rss_mb": rss_pages * PAGE_SIZE / (1024 * 1024),
+                    })
+                except (OSError, ValueError, IndexError, ProcessLookupError):
+                    continue
+    except OSError:
+        return []
+    rows.sort(key=lambda row: row["rss_mb"], reverse=True)
+    return rows[:limit]
+
+
+class Monitor:
+    def __init__(self) -> None:
+        self.cfg = load_config()
+        self.stop_event = threading.Event()
+        self.wake_event = threading.Event()
+        self.lock = threading.Lock()
+        self.cache = TTLCache(512)
+        self.stats: dict[str, Any] = {}
+        self.processes: list[dict[str, Any]] = []
+        self.last_error = ""
+        self.last_success = 0.0
+        self.previous_cpu = read_cpu_counters()
+        self.worker = threading.Thread(
+            target=self._worker_loop, name="rejon-sampler", daemon=True
+        )
+
+    def start(self) -> None:
+        self.worker.start()
+        log(f"{APP_NAME} {APP_VERSION} started")
+
+    def _worker_loop(self) -> None:
+        failures = 0
+        last_process_scan = 0.0
+        while not self.stop_event.is_set():
+            try:
+                stats, self.previous_cpu = read_system_metrics(self.previous_cpu)
+                now = time.monotonic()
+                if (
+                    self.cfg["show_processes"]
+                    and now - last_process_scan >= self.cfg["process_refresh_seconds"]
+                ):
+                    processes = scan_processes(self.cfg["process_limit"], self.cache)
+                    last_process_scan = now
+                    with self.lock:
+                        self.processes = processes
+                with self.lock:
+                    self.stats = stats
+                    self.last_success = time.time()
+                    self.last_error = ""
+                failures = 0
+                wait_s = self.cfg["refresh_seconds"]
+            except Exception as exc:
+                failures += 1
+                message = f"{type(exc).__name__}: {exc}"
+                with self.lock:
+                    self.last_error = message
+                log(f"Sampler error: {message}", "ERROR")
+                # Back off progressively, capped to avoid a hot failure loop.
+                wait_s = min(30, self.cfg["refresh_seconds"] * (2 ** min(failures, 4)))
+                if not self.cfg["adaptive_backoff"]:
+                    wait_s = self.cfg["refresh_seconds"]
+
+            self.wake_event.wait(wait_s)
+            self.wake_event.clear()
+
+    def snapshot(self) -> tuple[dict[str, Any], list[dict[str, Any]], str, float]:
+        with self.lock:
+            return dict(self.stats), list(self.processes), self.last_error, self.last_success
+
+    def change(self, **updates: Any) -> None:
+        self.cfg = normalize_config({**self.cfg, **updates})
+        save_config(self.cfg)
+        self.wake_event.set()
+
+    def reload(self) -> None:
+        self.cfg = load_config()
+        self.wake_event.set()
+        log("Đã nạp lại cấu hình")
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.wake_event.set()
+        if self.worker.is_alive():
+            self.worker.join(timeout=3)
+        log("Monitor stopped")
+
+
+def render(app: Monitor) -> None:
+    stats, processes, error, last_success = app.snapshot()
+    stale = not last_success or (time.time() - last_success) > app.cfg["stale_after_seconds"]
+    cpu = stats.get("cpu_pct")
+    cpu_text = "--" if cpu is None else f"{cpu:.1f}%"
+    ram_text = (
+        f"{stats.get('ram_used_mb', 0)}/"
+        f"{stats.get('ram_total_mb', 0)} MB ({stats.get('ram_pct', 0):.1f}%)"
+    )
+    state = color("red", "STALE") if stale else color("green", "LIVE")
+    out = [
+        "\033[2J\033[H",
+        color("cyan", "╔══════════════════════════════════════════════════════════════╗"),
+        color("cyan", f"║ {APP_NAME} {APP_VERSION:<49}║"),
+        color("cyan", "╠══════════════════════════════════════════════════════════════╣"),
+        f"║ State: {state:<12} CPU: {color('yellow', cpu_text):<15} RAM: {color('yellow', ram_text):<27}║",
+        f"║ Available RAM: {stats.get('ram_available_mb', 0)} MB"
+        f" | Swap used: {stats.get('swap_used_mb', 0)} MB"
+        f" | Updated: {stats.get('sample_time', '--'):<8}║",
+        color("cyan", "╠══════════════════════════════════════════════════════════════╣"),
+    ]
+    if error:
+        out.append(color("red", "Worker error: " + error[:75]))
+    if app.cfg["show_processes"]:
+        out.append(" PID       RSS(MB)   PROCESS")
+        out.extend(
+            f" {p['pid']:<9} {p['rss_mb']:>8.1f}   {p['name']}"
+            for p in processes
+        )
+    out.extend([
+        color("cyan", "╠══════════════════════════════════════════════════════════════╣"),
+        f" [r] Reload config | [+/-] Refresh {app.cfg['refresh_seconds']}s",
+        f" [</>] Process scan {app.cfg['process_refresh_seconds']}s",
+        " [p] Toggle processes | [q] Quit",
+        color("cyan", "╚══════════════════════════════════════════════════════════════╝"),
+    ])
+    with LOG_LOCK:
+        out.extend(["", "RECENT LOGS", *list(LOG_RING)[-app.cfg["log_lines"]:]])
+    sys.stdout.write("\n".join(out) + "\n")
+    sys.stdout.flush()
+
+
+def run_ui(app: Monitor) -> None:
+    old_tty = None
+    try:
+        if sys.stdin.isatty():
+            import termios
+            import tty
+            old_tty = termios.tcgetattr(sys.stdin.fileno())
+            tty.setcbreak(sys.stdin.fileno())
+        while not app.stop_event.is_set():
+            render(app)
+            key = ""
+            try:
+                import select
+                ready, _, _ = select.select([sys.stdin], [], [], 0.7)
+                if ready:
+                    key = sys.stdin.read(1).lower()
+            except (OSError, ValueError):
+                app.stop_event.wait(0.7)
+            if key == "q":
+                break
+            if key == "+":
+                app.change(refresh_seconds=min(30, app.cfg["refresh_seconds"] + 1))
+            elif key == "-":
+                app.change(refresh_seconds=max(1, app.cfg["refresh_seconds"] - 1))
+            elif key == ">":
+                app.change(process_refresh_seconds=min(120, app.cfg["process_refresh_seconds"] + 1))
+            elif key == "<":
+                app.change(process_refresh_seconds=max(3, app.cfg["process_refresh_seconds"] - 1))
+            elif key == "p":
+                app.change(show_processes=not app.cfg["show_processes"])
+            elif key == "r":
+                app.reload()
+    finally:
+        if old_tty is not None:
+            try:
+                import termios
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_tty)
+            except (OSError, ValueError):
+                pass
+
+
+def self_test() -> int:
+    assert bounded_int("99", 1, 30, 3) == 30
+    assert bounded_int("bad", 1, 30, 3) == 3
+    cfg = normalize_config({"refresh_seconds": 0, "process_limit": 999})
+    assert cfg["refresh_seconds"] == 1 and cfg["process_limit"] == 40
+    cache = TTLCache(8)
+    cache.put("a", 123)
+    assert cache.get("a", 5) == 123
+    assert cache.get("missing", 5) is None
+    metrics, _ = read_system_metrics(None)
+    assert "ram_total_mb" in metrics and "cpu_pct" in metrics
+    rows = scan_processes(3)
+    assert isinstance(rows, list) and len(rows) <= 3
+    print("SELF-TEST OK: config, TTL cache, /proc metrics, process scan")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=f"{APP_NAME} {APP_VERSION}")
+    parser.add_argument("--self-test", action="store_true", help="Run local checks and exit")
+    args = parser.parse_args()
+    if args.self_test:
+        return self_test()
+
+    app = Monitor()
+    app.start()
+
+    def request_stop(_sig: int, _frame: Any) -> None:
+        app.stop_event.set()
+        app.wake_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, request_stop)
+        except (ValueError, OSError):
+            pass
+
+    try:
+        run_ui(app)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        app.stop()
+        print("\nĐã thoát an toàn.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
