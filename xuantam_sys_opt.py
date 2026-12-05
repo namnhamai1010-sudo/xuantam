@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# XUANTAM REJON v3.2 - Auto [2+7] Once on Start + Visible Farm + 120s RAM/CPU Sweep
+# XUANTAM REJON v3.3 - Fast Autoexec + Real Tab RAM/CPU Trim + Visible Farm
 import json
 import os
 import re
@@ -35,17 +35,16 @@ ROBLOX_DISCONNECT_CODES = ("260", "261", "262", "264", "266", "267", "268", "272
 CLIENT_KEYWORDS         = ("roblox", "codex", "delta", "noka", "arceus", "fluxus", "hydrogen", "vega", "trigon", "evon")
 EXCLUDED_KEYWORDS       = ("vmos", "redfinger", "ugphone", "cloudphone", "termux", "repair", "parallel", "dualspace", "virtual")
 
-def build_ultra_lua(fps_cap=15):
-    return f"""-- XUANTAM REJON v3.2: Visible Farm + Anti-AFK (No Backdrop)
-if getgenv and getgenv().__XT_ULTRA_VER == 32 then return end
-if getgenv then getgenv().__XT_ULTRA_VER = 32 end
+def build_ultra_lua(fps_cap=8):
+    return f"""-- XUANTAM REJON v3.3: Fast Executor Init -> Delayed 8FPS & Effect Strip (No Backdrop)
+if getgenv and getgenv().__XT_ULTRA_VER == 33 then return end
+if getgenv then getgenv().__XT_ULTRA_VER = 33 end
 
 task.spawn(function()
     local FPS_TARGET = {int(fps_cap)}
-    if setfpscap then pcall(setfpscap, FPS_TARGET) end
-
     local Players = game:GetService("Players")
     local RunService = game:GetService("RunService")
+    local Lighting = game:GetService("Lighting")
     local CoreGui = game:GetService("CoreGui")
     local VirtualUser = game:GetService("VirtualUser")
 
@@ -55,27 +54,25 @@ task.spawn(function()
         lp = Players.LocalPlayer
     end
 
-    -- Xoa sach lop nen den/trang cu & giu nguyen man hinh game de xem farm
-    local function ensureVisibleGame()
-        pcall(function()
-            RunService:Set3dRenderingEnabled(true)
-        end)
+    -- 1. Xoa sach lop nen & nhan cu, giu nguyen man hinh 3D de xem farm
+    local function cleanOldOverlays()
+        pcall(function() RunService:Set3dRenderingEnabled(true) end)
         local roots = {{CoreGui}}
         if gethui then
             pcall(function() table.insert(roots, gethui()) end)
         end
         for _, r in ipairs(roots) do
             pcall(function()
-                for _, name in ipairs({{"XT_BlackBackdrop", "RF_BlackBackdrop"}}) do
+                for _, name in ipairs({{"XT_BlackBackdrop", "RF_BlackBackdrop", "XuantamTabLabel"}}) do
                     local old = r:FindFirstChild(name)
                     if old then old:Destroy() end
                 end
             end)
         end
     end
-    ensureVisibleGame()
+    cleanOldOverlays()
 
-    -- Anti-AFK ngam (khong cham nham menu, khong che man hinh)
+    -- 2. Anti-AFK ngam
     local function unhookIdled()
         if getconnections then
             pcall(function()
@@ -101,14 +98,44 @@ task.spawn(function()
         keepAlivePulse()
     end)
 
-    -- Tat am thanh nen cho nhe CPU, giu nguyen hinh anh
+    -- 3. CHO 30 GIAY DE NOKA & SCRIPT FARM LOAD XONG 100% MOI HA FPS (Tranh nghen Autoexec)
+    if not game:IsLoaded() then game.Loaded:Wait() end
+    task.wait(30)
+
+    if setfpscap then pcall(setfpscap, FPS_TARGET) end
     pcall(function()
         UserSettings():GetService("UserGameSettings").MasterVolume = 0
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 9e9
+        for _, v in ipairs(Lighting:GetChildren()) do
+            if v:IsA("PostEffect") or v:IsA("Atmosphere") or v:IsA("Sky") or v:IsA("Clouds") then
+                pcall(function() v.Enabled = false end)
+            end
+        end
+    end)
+
+    -- 4. Tat hat hieu ung trung/pet & bong do de giam tai CPU ve 3D (van nhin ro map & nhan vat)
+    local function lightenObj(obj)
+        if obj:IsA("BasePart") then
+            obj.CastShadow = false
+            obj.Reflectance = 0
+        elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") or obj:IsA("Fire") or obj:IsA("Smoke") or obj:IsA("Sparkles") or obj:IsA("Highlight") then
+            obj.Enabled = false
+        elseif obj:IsA("Sound") then
+            obj.Volume = 0
+        end
+    end
+    for _, d in ipairs(workspace:GetDescendants()) do
+        pcall(lightenObj, d)
+    end
+    workspace.DescendantAdded:Connect(function(d)
+        pcall(lightenObj, d)
     end)
 
     while task.wait(45) do
         if setfpscap then pcall(setfpscap, FPS_TARGET) end
-        ensureVisibleGame()
+        cleanOldOverlays()
         keepAlivePulse()
     end
 end)
@@ -138,9 +165,11 @@ DEFAULT_CFG = {
     "private_server": "",
     "check_interval": 15,
     "rejoin_delay": 6,
-    "join_grace": 110,
+    "join_grace": 120,
+    "stagger_sec": 25,
     "auto_trim_sec": 120,
-    "fps_cap": 15,
+    "fps_cap": 8,
+    "v33_migrated": True,
     "packages": [],
     "accounts": {},
 }
@@ -206,8 +235,14 @@ def load_cfg():
     cfg = dict(DEFAULT_CFG)
     if isinstance(raw, dict):
         cfg.update(raw)
+        if not raw.get("v33_migrated"):
+            cfg["fps_cap"] = 8
+            cfg["stagger_sec"] = 25
+            cfg["v33_migrated"] = True
+            save_cfg(cfg)
     cfg["auto_trim_sec"] = max(30, int(cfg.get("auto_trim_sec", 120) or 120))
-    cfg["fps_cap"] = max(5, min(60, int(cfg.get("fps_cap", 15) or 15)))
+    cfg["fps_cap"] = max(5, min(60, int(cfg.get("fps_cap", 8) or 8)))
+    cfg["stagger_sec"] = max(15, int(cfg.get("stagger_sec", 25) or 25))
     return cfg
 
 def save_cfg(cfg):
@@ -291,7 +326,7 @@ def inject_cookie(pkg, ck):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 # ============================================================
-# TỐI ƯU CẤP HỆ THỐNG REDFINGER (ZRAM 4GB + RECLAIM + DEDUP .SO)
+# TỐI ƯU CẤP HỆ THỐNG + ÉP XẢ HEAP THẬT CỦA TỪNG TAB ROBLOX
 # ============================================================
 def optimize_redfinger_boot(packages):
     if not HAS_ROOT:
@@ -302,25 +337,12 @@ def optimize_redfinger_boot(packages):
         "echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true; "
         "echo 100 > /proc/sys/vm/swappiness 2>/dev/null || true; "
         "echo 200 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true; "
-        "echo 5 > /proc/sys/vm/dirty_ratio 2>/dev/null || true; "
-        "echo 2 > /proc/sys/vm/dirty_background_ratio 2>/dev/null || true; "
-        "if [ -b /dev/block/zram0 ]; then "
-        "  cur_z=$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0); "
-        "  if [ \"$cur_z\" -lt 4294967296 ] 2>/dev/null; then "
-        "    swapoff /dev/block/zram0 2>/dev/null || true; "
-        "    echo 1 > /sys/block/zram0/reset 2>/dev/null || true; "
-        "    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true; "
-        "    echo 4294967296 > /sys/block/zram0/disksize 2>/dev/null || true; "
-        "    mkswap /dev/block/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/block/zram0 >/dev/null 2>&1 || true; "
-        "  fi; "
-        "fi; "
         "for d in logd statsd traced tombstoned mdnsd; do p=$(pidof $d 2>/dev/null); [ -n \"$p\" ] && renice -n 19 -p $p >/dev/null 2>&1; done; "
         "settings put global window_animation_scale 0 2>/dev/null || true; "
         "settings put global transition_animation_scale 0 2>/dev/null || true; "
         "settings put global animator_duration_scale 0 2>/dev/null || true; "
-        "pm trim-caches 8G 2>/dev/null || true; "
         "am kill-all 2>/dev/null || true",
-        timeout=12,
+        timeout=10,
     )
     if len(packages) >= 2:
         py_code = (
@@ -353,26 +375,25 @@ def optimize_redfinger_boot(packages):
 def sweep_ram_and_cpu_120s(packages, pid_map):
     if not HAS_ROOT:
         return
-    _, _, _, swap_free_gb = get_cpu_ram_swap()
-    reclaim_mode = "all" if swap_free_gb >= 1.2 else "file"
-
     all_pids = [p for plist in pid_map.values() for p in plist if str(p).isdigit()]
     pids_str = " ".join(all_pids)
-    cache_rm = " ".join(
-        f"/data/data/{pkg}/cache/* /data/data/{pkg}/app_webview/Default/Cache/* /data/data/{pkg}/files/Roblox/logs/*"
-        for pkg in packages
-    )
+    trim_cmds = []
+    cache_rm = []
+    for pkg in packages:
+        trim_cmds.append(f"{AM_BIN} send-trim-memory {shlex.quote(pkg)} RUNNING_LOW 2>/dev/null || true")
+        trim_cmds.append(f"pkill -9 -f {shlex.quote(pkg + ':crashpad')} 2>/dev/null || true")
+        cache_rm.append(f"/data/data/{pkg}/cache/* /data/data/{pkg}/app_webview/Default/Cache/* /data/data/{pkg}/files/Roblox/logs/*")
+
     cmd = (
-        "sync; "
-        "echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; "
-        "echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true; "
-        f"rm -rf {cache_rm} 2>/dev/null || true; "
+        f"{'; '.join(trim_cmds)}; "
+        "sync; echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true; "
+        f"rm -rf {' '.join(cache_rm)} 2>/dev/null || true; "
         "am kill-all 2>/dev/null || true; "
         f"for p in {pids_str}; do "
         "  [ -d \"/proc/$p\" ] || continue; "
         "  echo 50 > \"/proc/$p/oom_score_adj\" 2>/dev/null || true; "
         "  ionice -c 3 -p \"$p\" >/dev/null 2>&1 || true; "
-        f"  [ -f \"/proc/$p/reclaim\" ] && echo {reclaim_mode} > \"/proc/$p/reclaim\" 2>/dev/null || true; "
+        "  [ -f \"/proc/$p/reclaim\" ] && echo all > \"/proc/$p/reclaim\" 2>/dev/null || true; "
         "  for td in /proc/$p/task/*; do "
         "    [ -f \"$td/comm\" ] || continue; "
         "    tid=\"${td##*/}\"; "
@@ -387,11 +408,12 @@ def sweep_ram_and_cpu_120s(packages, pid_map):
     )
     exec_sh(cmd, timeout=12)
 
-def sync_autoexec(packages, fps_cap=15):
+def sync_autoexec(packages, fps_cap=8):
     if HAS_ROOT:
+        # Xoa sach toan bo file cu de tranh xung dot / nhan [XT] sot lai
         exec_sh(
             "find /sdcard /data/media/0 /data/data -maxdepth 6 "
-            "\\( -name 'xuantam_headless_ram.lua' -o -name 'ClientAppSettings.json' -o -name 'rf_antiafk.lua' -o -name 'rf_optimize.lua' \\) -exec rm -f {} + 2>/dev/null || true",
+            "\\( -name 'xuantam_*.lua' -o -name 'ClientAppSettings.json' -o -name 'rf_antiafk.lua' -o -name 'rf_optimize.lua' \\) -exec rm -f {} + 2>/dev/null || true",
             timeout=8,
         )
     user_lua = ""
@@ -425,7 +447,7 @@ def sync_autoexec(packages, fps_cap=15):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 # ============================================================
-# QUÉT GÓI, PID, UDP & ĐO CPU/RAM/SWAP
+# QUÉT GÓI, PID, UDP & ĐO CPU/RAM THỰC TẾ CỦA 4 TAB
 # ============================================================
 def scan_roblox_packages():
     found = set()
@@ -488,6 +510,20 @@ def get_running_pids(packages):
                 pid_map[name].append(parts[0])
     return pid_map
 
+def get_tabs_rss_gb(pid_map):
+    total_pages = 0
+    for plist in pid_map.values():
+        for pid in plist:
+            try:
+                with open(f"/proc/{pid}/statm", "r") as f:
+                    parts = f.read().split()
+                if len(parts) >= 3:
+                    rp, sp = int(parts[1]), int(parts[2])
+                    total_pages += max(rp // 2, rp - (sp // 2))
+            except Exception:
+                continue
+    return round((total_pages * 4) / 1048576.0, 2)
+
 def has_game_udp(pids):
     for pid in pids:
         for netf in (f"/proc/{pid}/net/udp", f"/proc/{pid}/net/udp6"):
@@ -529,7 +565,7 @@ def get_disconnect_errors(pid_map):
     return errs
 
 _PREV_CPU = None
-def get_cpu_ram_swap():
+def get_cpu_ram():
     global _PREV_CPU
     cpu = 0.0
     try:
@@ -544,7 +580,7 @@ def get_cpu_ram_swap():
     except Exception:
         pass
 
-    used_gb, tot_gb, swap_free_gb = 0.0, 0.0, 0.0
+    used_gb, tot_gb = 0.0, 0.0
     try:
         mi = {}
         with open("/proc/meminfo", "r") as f:
@@ -556,10 +592,9 @@ def get_cpu_ram_swap():
         avail_kb = mi.get("MemAvailable", mi.get("MemFree", 0) + mi.get("Cached", 0))
         tot_gb = round(tot_kb / 1048576.0, 2)
         used_gb = round(max(0, tot_kb - avail_kb) / 1048576.0, 2)
-        swap_free_gb = round(mi.get("SwapFree", 0) / 1048576.0, 2)
     except Exception:
         pass
-    return cpu, used_gb, tot_gb, swap_free_gb
+    return cpu, used_gb, tot_gb
 
 def mask_username(name):
     if not name:
@@ -608,20 +643,20 @@ def read_key(timeout):
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
-def draw_ui(cfg, rows, start_ts, running, note, next_sweep_sec):
+def draw_ui(cfg, rows, start_ts, running, note, next_sweep_sec, tab_ram_gb=0.0):
     cols = shutil.get_terminal_size((50, 24)).columns
-    cpu, used_gb, tot_gb, _ = get_cpu_ram_swap()
+    cpu, used_gb, tot_gb = get_cpu_ram()
     up_str = fmt_uptime(time.time() - start_ts)
     inst_cnt = len(rows)
     state_tag = f"{C_GREEN}RUN{C_RESET}" if running else f"{C_YELLOW}PAUSE{C_RESET}"
-    fps_tag = f"{cfg.get('fps_cap', 15)}fps"
+    fps_tag = f"{cfg.get('fps_cap', 8)}fps"
 
     out = ["\033[H"]
     if cols < 76:
         w = max(40, cols - 2)
         bar = "─" * w
         out.append(f"{C_CYAN}{C_BOLD}┌{bar}┐{C_RESET}")
-        out.append(f"{C_CYAN}{C_BOLD}│ ⚡ XUANTAM REJON ({fps_tag} • XemFarm:ON)".ljust(w + 1) + f"│{C_RESET}")
+        out.append(f"{C_CYAN}{C_BOLD}│ ⚡ XUANTAM REJON ({fps_tag} • TabRAM:{tab_ram_gb:.2f}G)".ljust(w + 1) + f"│{C_RESET}")
         out.append(f"{C_CYAN}{C_BOLD}└{bar}┘{C_RESET}")
         out.append(f" CPU:{C_CYAN}{cpu:.1f}%{C_RESET} │ RAM:{C_YELLOW}{used_gb:.2f}/{tot_gb:.1f}G{C_RESET} │ Quet:{C_GREEN}{next_sweep_sec}s{C_RESET}")
         out.append(f" Tab:{C_GREEN}{inst_cnt}{C_RESET} │ Up:{up_str} [{state_tag}]")
@@ -648,14 +683,14 @@ def draw_ui(cfg, rows, start_ts, running, note, next_sweep_sec):
         out.append(f"{C_CYAN}{C_BOLD}│   >  <| |_| / _ \\| .` |   | |/ _ \\| | |\\/| | | |_) |  _|  _  | | | | |  \\| |│{C_RESET}")
         out.append(f"{C_CYAN}{C_BOLD}│  /_/\\_\\\\___/_/ \\_\\_|\\_|   |_/_/ \\_\\_|_|  |_| |  _ <| |___| |_| | |_| | |\\  |│{C_RESET}")
         out.append(f"{C_CYAN}{C_BOLD}│                                              |_| \\_\\_____|\\___/ \\___/|_| \\_|│{C_RESET}")
-        out.append(f"{C_CYAN}{C_BOLD}│  {C_WHITE}Auto [2+7] Khoi Dong • Giu Nguyen Man Hinh Farm ({fps_tag} • Quet 120s){C_CYAN}       │{C_RESET}")
+        out.append(f"{C_CYAN}{C_BOLD}│  {C_WHITE}Auto [2+7] Khoi Dong • Xem Farm ({fps_tag} sau 30s • Quet 120s){C_CYAN}             │{C_RESET}")
         out.append(f"{C_CYAN}{C_BOLD}└────────────────────────────────────────────────────────────────────────────┘{C_RESET}")
         out.append(
-            f" 🖥  CPU: {C_CYAN}{cpu:.1f}%{C_RESET} | "
-            f"🧠 RAM: {C_YELLOW}{used_gb:.2f}GB/{tot_gb:.2f}GB{C_RESET} | "
-            f"🔥 Tab: {C_GREEN}{inst_cnt}{C_RESET} | "
-            f"🧹 Quet sau: {C_GREEN}{next_sweep_sec}s{C_RESET} | "
-            f"⏱ {up_str} [{state_tag}]"
+            f" 🖥 CPU:{C_CYAN}{cpu:.1f}%{C_RESET} │ "
+            f"🧠 SysRAM:{C_YELLOW}{used_gb:.2f}/{tot_gb:.1f}G{C_RESET} │ "
+            f"🎮 TabRAM:{C_GREEN}{tab_ram_gb:.2f}G{C_RESET} │ "
+            f"🧹 {C_GREEN}{next_sweep_sec}s{C_RESET} │ "
+            f"{up_str} [{state_tag}]"
         )
         sep = "+-----------------------+-------------+------------+----------------------+-------------+-------+"
         out.append(sep)
@@ -697,14 +732,15 @@ def run_scan_and_sync(cfg):
                 if v and inject_cookie(pkg, v["cookie"]):
                     cfg.setdefault("accounts", {})[pkg] = {"uid": v["uid"], "name": v["name"]}
     save_cfg(cfg)
-    sync_autoexec(pkgs, cfg.get("fps_cap", 15))
+    sync_autoexec(pkgs, cfg.get("fps_cap", 8))
     optimize_redfinger_boot(pkgs)
     return pkgs
 
 def relaunch_all_tabs(cfg, pkgs, start_ts, running, launch_ts, next_sweep_sec):
-    sync_autoexec(pkgs, cfg.get("fps_cap", 15))
+    sync_autoexec(pkgs, cfg.get("fps_cap", 8))
     uri = build_uri(cfg.get("game_id"), cfg.get("private_server"))
     r_delay = int(cfg.get("rejoin_delay", 6))
+    stagger = int(cfg.get("stagger_sec", 25))
     for idx, pkg in enumerate(pkgs, 1):
         now_clock = time.strftime("%I:%M:%S %p")
         preview_rows = [
@@ -713,21 +749,21 @@ def relaunch_all_tabs(cfg, pkgs, start_ts, running, launch_ts, next_sweep_sec):
                 "user": mask_username((cfg.get("accounts") or {}).get(p, {}).get("name", "")),
                 "online": i < idx,
                 "joining": i == idx,
-                "info": "Da mo lai" if i < idx else ("Dang mo lai..." if i == idx else "Cho den luot..."),
+                "info": "Da mo lai" if i < idx else ("Dang mo & load..." if i == idx else "Cho den luot..."),
                 "short_info": "Done" if i < idx else ("Opening" if i == idx else "Wait"),
                 "time": now_clock,
                 "delay": r_delay,
             }
             for i, p in enumerate(pkgs, 1)
         ]
-        draw_ui(cfg, preview_rows, start_ts, running, f"Auto [7]: Mo tab {idx}/{len(pkgs)} ({pkg})", next_sweep_sec)
+        draw_ui(cfg, preview_rows, start_ts, running, f"Auto [7]: Mo tab {idx}/{len(pkgs)} (cho {stagger}s load Noka)", next_sweep_sec)
         exec_sh(f"{AM_BIN} force-stop {shlex.quote(pkg)}")
         time.sleep(3)
         exec_sh("logcat -c 2>/dev/null || true", timeout=2)
         exec_sh(f"{AM_BIN} start -a android.intent.action.VIEW -d {shlex.quote(uri)} -p {shlex.quote(pkg)}")
         launch_ts[pkg] = time.time()
         if idx < len(pkgs):
-            time.sleep(16)
+            time.sleep(stagger)
 
 def main():
     cfg = load_cfg()
@@ -736,24 +772,25 @@ def main():
     running = True
     sweep_int = int(cfg.get("auto_trim_sec", 120))
 
-    # Tự động thực hiện [2] và [7] đúng 1 lần ngay khi bật tool
-    draw_ui(cfg, [], start_ts, running, "Auto [2]: Dang quet clone & xoa nen den...", sweep_int)
+    draw_ui(cfg, [], start_ts, running, "Auto [2]: Quet clone & xoa file cu...", sweep_int)
     pkgs = run_scan_and_sync(cfg)
     if pkgs:
         relaunch_all_tabs(cfg, pkgs, start_ts, running, launch_ts, sweep_int)
-    sweep_ram_and_cpu_120s(pkgs, get_running_pids(pkgs))
+    pid_map = get_running_pids(pkgs)
+    sweep_ram_and_cpu_120s(pkgs, pid_map)
     last_sweep_ts = time.time()
-    note = f"Da auto [2+7] xong {len(pkgs)} tab (Hien nguyen game)"
+    note = f"Da auto [2+7] xong {len(pkgs)} tab"
 
     while True:
         pkgs = cfg.get("packages") or []
         accounts = cfg.get("accounts") or {}
         pid_map = get_running_pids(pkgs)
+        tab_ram_gb = get_tabs_rss_gb(pid_map)
         errs = get_disconnect_errors(pid_map)
         now = time.time()
         now_clock = time.strftime("%I:%M:%S %p")
         r_delay = int(cfg.get("rejoin_delay", 6))
-        grace = int(cfg.get("join_grace", 110))
+        grace = int(cfg.get("join_grace", 120))
         sweep_int = int(cfg.get("auto_trim_sec", 120))
 
         rows = []
@@ -816,12 +853,16 @@ def main():
                     note = f"Da mo lai {pkg}"
 
         if (now - last_sweep_ts) >= sweep_int:
+            before_ram = tab_ram_gb
             sweep_ram_and_cpu_120s(pkgs, pid_map)
             last_sweep_ts = time.time()
-            note = f"Da quet & nen RAM/CPU ({sweep_int}s)"
+            after_ram = get_tabs_rss_gb(get_running_pids(pkgs))
+            saved_mb = max(0, int(round((before_ram - after_ram) * 1024)))
+            tab_ram_gb = after_ram
+            note = f"Quet 120s: giam {saved_mb}MB TabRAM"
 
         next_sweep_sec = max(0, int(sweep_int - (time.time() - last_sweep_ts)))
-        draw_ui(cfg, rows, start_ts, running, note, next_sweep_sec)
+        draw_ui(cfg, rows, start_ts, running, note, next_sweep_sec, tab_ram_gb)
 
         key = read_key(float(cfg.get("check_interval", 15)))
         if key == "0":
@@ -830,7 +871,7 @@ def main():
             running = not running
             note = "Da bat Auto Rejoin" if running else "Da tam dung Rejoin"
         elif key == "2":
-            draw_ui(cfg, rows, start_ts, running, "Dang quet clone & xoa nen den...", next_sweep_sec)
+            draw_ui(cfg, rows, start_ts, running, "Dang quet clone & xoa file cu...", next_sweep_sec, tab_ram_gb)
             pkgs = run_scan_and_sync(cfg)
             sweep_ram_and_cpu_120s(pkgs, get_running_pids(pkgs))
             last_sweep_ts = time.time()
@@ -851,9 +892,12 @@ def main():
             save_cfg(cfg)
             note = "Da cap nhat Game ID/VIP"
         elif key == "4":
+            before_ram = tab_ram_gb
             sweep_ram_and_cpu_120s(pkgs, pid_map)
             last_sweep_ts = time.time()
-            note = "Da ep quet RAM & CPU ngay"
+            after_ram = get_tabs_rss_gb(get_running_pids(pkgs))
+            saved_mb = max(0, int(round((before_ram - after_ram) * 1024)))
+            note = f"Da ep giam {saved_mb}MB RAM 4 tab"
         elif key == "5":
             running = False
             for pkg in pkgs:
@@ -863,7 +907,7 @@ def main():
             relaunch_all_tabs(cfg, pkgs, start_ts, running, launch_ts, next_sweep_sec)
             sweep_ram_and_cpu_120s(pkgs, get_running_pids(pkgs))
             last_sweep_ts = time.time()
-            note = "Da mo lai toan bo tab (hien nguyen game)"
+            note = "Da mo lai toan bo tab"
 
 if __name__ == "__main__":
     try:
