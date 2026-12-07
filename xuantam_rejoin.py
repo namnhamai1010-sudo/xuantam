@@ -851,9 +851,19 @@ BRIDGE_SEARCH_DIRS = [
 def deploy_lua_scripts():
     deployed = 0
     target_dirs = list(EXECUTOR_AUTOEXEC_DIRS)
-    for extra in glob.glob("/storage/emulated/0/*Delta*/Autoexecute"):
-        if extra not in target_dirs:
-            target_dirs.append(extra)
+    extra_globs = [
+        "/storage/emulated/0/*Delta*/Autoexecute",
+        "/storage/emulated/0/*delta*/Autoexecute",
+        "/storage/emulated/0/*Codex*/Autoexecute",
+        "/storage/emulated/0/*Fluxus*/Autoexecute",
+        "/storage/emulated/0/*Arceus*/Autoexecute",
+        "/data/data/*/files/*/Autoexecute",
+        "/data/user/*/*/files/*/Autoexecute",
+    ]
+    for pat in extra_globs:
+        for extra in glob.glob(pat):
+            if extra not in target_dirs:
+                target_dirs.append(extra)
 
     if not os.path.exists("/storage/emulated/0/Delta/Autoexecute"):
         try:
@@ -886,7 +896,7 @@ def read_all_heartbeats():
     for extra in glob.glob("/storage/emulated/0/*/Workspace/oc_bridge"):
         if extra not in search_roots:
             search_roots.append(extra)
-    for pkg_ws in glob.glob("/data/data/com.roblox.*/files/*/Workspace/oc_bridge"):
+    for pkg_ws in glob.glob("/data/data/*/files/*/Workspace/oc_bridge") + glob.glob("/data/user/*/*/files/*/Workspace/oc_bridge"):
         if pkg_ws not in search_roots:
             search_roots.append(pkg_ws)
 
@@ -915,31 +925,187 @@ def read_all_heartbeats():
 
 
 # ==============================================================================
-# ANDROID PACKAGE, PROCESS, COOKIE & ACCOUNT HELPERS
+# ANDROID PACKAGE, PROCESS, COOKIE & ACCOUNT HELPERS (ALL CLONES SUPPORTED)
 # ==============================================================================
-def get_installed_roblox_packages():
-    pkgs = set()
-    try:
-        if os.path.isdir("/data/data"):
-            for entry in os.listdir("/data/data"):
-                if entry.startswith("com.roblox"):
-                    pkgs.add(entry)
-    except Exception:
-        pass
+KNOWN_EXECUTOR_CLONE_HINTS = (
+    "roblox", "rblx", "robiox", "delta", "codex", "fluxus", "arceus",
+    "krnl", "hydrogen", "vegax", "trigon", "evon", "cryptic", "ronix",
+    "alysse", "appleware"
+)
 
-    if not pkgs:
-        rc, out, _ = run_cmd("pm list packages | grep -i roblox", timeout=8)
+SYSTEM_PKG_PREFIXES = (
+    "com.android.", "com.google.", "android", "com.redfinger.",
+    "com.termux", "com.qualcomm.", "com.sec.", "com.miui.",
+    "com.huawei.", "com.oppo.", "com.vivo.", "org.lineageos."
+)
+
+
+def ensure_system_path():
+    cur_path = os.environ.get("PATH", "")
+    extra_bins = ["/system/bin", "/system/xbin", "/vendor/bin", "/sbin", "/su/bin", "/magisk/.core/bin"]
+    parts = [p for p in cur_path.split(":") if p]
+    for b in extra_bins:
+        if b not in parts and os.path.isdir(b):
+            parts.append(b)
+    os.environ["PATH"] = ":".join(parts)
+
+
+def get_pkg_data_dir(pkg):
+    p0 = f"/data/data/{pkg}"
+    if os.path.isdir(p0):
+        return p0
+    for hit in sorted(glob.glob(f"/data/user/*/{pkg}")):
+        if os.path.isdir(hit):
+            return hit
+    return p0
+
+
+def get_pkg_user_id(pkg):
+    if os.path.isdir(f"/data/data/{pkg}"):
+        return "0"
+    for hit in sorted(glob.glob(f"/data/user/*/{pkg}")):
+        parts = hit.split("/")
+        if len(parts) >= 4 and parts[3].isdigit():
+            return parts[3]
+    return "0"
+
+
+def _apk_has_roblox_engine(apk_or_dir):
+    """Checks both extracted .so files and unextracted base/split APKs for libroblox.so."""
+    if not apk_or_dir:
+        return False
+    check_dirs = []
+    apk_files = []
+    if os.path.isfile(apk_or_dir):
+        apk_files.append(apk_or_dir)
+        check_dirs.append(os.path.dirname(apk_or_dir))
+    elif os.path.isdir(apk_or_dir):
+        check_dirs.append(apk_or_dir)
+
+    for d in check_dirs:
+        for lib_hit in glob.glob(os.path.join(d, "lib", "*", "libroblox.so")):
+            if os.path.exists(lib_hit):
+                return True
+        for zf in glob.glob(os.path.join(d, "*.apk")):
+            if zf not in apk_files:
+                apk_files.append(zf)
+
+    import zipfile
+    for zpath in apk_files[:4]:
+        try:
+            with zipfile.ZipFile(zpath, "r") as zf:
+                for entry in zf.namelist():
+                    if entry.endswith("libroblox.so") or "com/roblox/client" in entry:
+                        return True
+        except Exception:
+            continue
+    return False
+
+
+def _is_roblox_clone_pkg(pkg, apk_path=""):
+    low = pkg.lower()
+    if low.startswith(SYSTEM_PKG_PREFIXES):
+        return False
+    if any(k in low for k in KNOWN_EXECUTOR_CLONE_HINTS):
+        return True
+
+    data_dir = get_pkg_data_dir(pkg)
+    for lib_hit in glob.glob(f"{data_dir}/lib/*/libroblox.so"):
+        if os.path.exists(lib_hit):
+            return True
+
+    if apk_path and _apk_has_roblox_engine(apk_path):
+        return True
+
+    for app_hit in (
+        glob.glob(f"/data/app/*{pkg}*")
+        + glob.glob(f"/data/app/*/*{pkg}*")
+    ):
+        if _apk_has_roblox_engine(app_hit):
+            return True
+    return False
+
+
+def get_installed_roblox_packages():
+    """Detects official Roblox and ALL cloned Roblox APKs (custom names, multi-user, unextracted libs)."""
+    ensure_system_path()
+    pkgs = set()
+    pkg_apk_map = {}
+
+    # 1. Fast direct read of /data/system/packages.list (Root - lists every installed APK & path)
+    pkg_list_file = "/data/system/packages.list"
+    if os.path.isfile(pkg_list_file):
+        try:
+            with open(pkg_list_file, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) >= 4:
+                        p_name = parts[0].strip()
+                        d_path = parts[3].strip()
+                        apk_guess = ""
+                        for tok in parts[4:]:
+                            if tok.startswith("/data/app/") or tok.endswith(".apk"):
+                                apk_guess = tok
+                                break
+                        if p_name:
+                            pkg_apk_map[p_name] = apk_guess
+                        if d_path and os.path.isdir(d_path):
+                            if _is_roblox_clone_pkg(p_name, apk_guess):
+                                pkgs.add(p_name)
+        except Exception:
+            pass
+
+    # 2. Scan /data/data and /data/user/* directories directly
+    data_roots = ["/data/data"]
+    if os.path.isdir("/data/user"):
+        for u in os.listdir("/data/user"):
+            upath = os.path.join("/data/user", u)
+            if os.path.isdir(upath):
+                data_roots.append(upath)
+
+    for root in data_roots:
+        try:
+            if os.path.isdir(root):
+                for entry in os.listdir(root):
+                    if entry not in pkgs and _is_roblox_clone_pkg(entry, pkg_apk_map.get(entry, "")):
+                        pkgs.add(entry)
+        except Exception:
+            pass
+
+    # 3. Query Android Package Manager (pm & cmd package)
+    pm_cmds = [
+        ["/system/bin/pm", "list", "packages", "-f"],
+        ["pm", "list", "packages", "-f"],
+        ["/system/bin/cmd", "package", "list", "packages", "-f"],
+        ["/system/bin/pm", "list", "packages", "--user", "all", "-f"],
+    ]
+    for cmd in pm_cmds:
+        rc, out, _ = run_cmd(cmd, timeout=10)
         if rc == 0 and out:
+            found_any_line = False
             for line in out.splitlines():
-                p = line.replace("package:", "").strip()
-                if p:
-                    pkgs.add(p)
+                line = line.strip()
+                if not line.startswith("package:"):
+                    continue
+                found_any_line = True
+                body = line[len("package:"):]
+                apk_path = ""
+                pkg_name = body
+                if "=" in body:
+                    apk_path, pkg_name = body.rsplit("=", 1)
+                pkg_name = pkg_name.strip()
+                if pkg_name and pkg_name not in pkgs and _is_roblox_clone_pkg(pkg_name, apk_path):
+                    pkgs.add(pkg_name)
+            if found_any_line and pkgs:
+                break
+
     return sorted(pkgs)
 
 
-def get_running_pids():
+def get_running_pids(known_pkgs=None):
     """Direct /proc/[pid]/cmdline scan in pure Python (~0.1ms, zero subprocesses)."""
     running = {}
+    known_set = set(known_pkgs) if known_pkgs else set()
     try:
         for pid_str in os.listdir("/proc"):
             if not pid_str.isdigit():
@@ -947,11 +1113,15 @@ def get_running_pids():
             try:
                 with open(f"/proc/{pid_str}/cmdline", "rb") as f:
                     raw = f.read().replace(b"\x00", b"").decode("utf-8", errors="ignore").strip()
-                if raw.startswith("com.roblox"):
+                if not raw:
+                    continue
+                base_pkg = raw.split(":")[0]
+                low = base_pkg.lower()
+                if base_pkg in known_set or any(k in low for k in ("roblox", "rblx", "robiox")):
                     if ":" not in raw:
-                        running[raw] = int(pid_str)
-                    elif raw.split(":")[0] not in running:
-                        running[raw.split(":")[0]] = int(pid_str)
+                        running[base_pkg] = int(pid_str)
+                    elif base_pkg not in running:
+                        running[base_pkg] = int(pid_str)
             except Exception:
                 continue
     except Exception:
@@ -962,7 +1132,7 @@ def get_running_pids():
 def extract_account_info(pkg):
     username = "Unknown"
     user_id = ""
-    base = f"/data/data/{pkg}"
+    base = get_pkg_data_dir(pkg)
     if not os.path.isdir(base):
         return username, user_id
 
@@ -988,7 +1158,7 @@ def extract_account_info(pkg):
 
 def get_pkg_uid_gid(pkg):
     try:
-        st = os.stat(f"/data/data/{pkg}")
+        st = os.stat(get_pkg_data_dir(pkg))
         return st.st_uid, st.st_gid
     except Exception:
         return None, None
@@ -1030,40 +1200,84 @@ def parse_server_target(raw_input, default_place_id=PS99_PLACE_ID):
     return default_place_id, f"roblox://placeId={default_place_id}", f"Pet Sim 99 ({default_place_id})"
 
 
+def _resolve_launcher_component(pkg, user_id="0"):
+    cmd_bin = "/system/bin/cmd" if os.path.exists("/system/bin/cmd") else "cmd"
+    rc, out, _ = run_cmd([cmd_bin, "package", "resolve-activity", "--brief", "--user", user_id, pkg], timeout=6)
+    if rc == 0 and out:
+        for line in reversed(out.splitlines()):
+            line = line.strip()
+            if "/" in line and not line.startswith("priority"):
+                return line
+    return ""
+
+
 def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False):
+    ensure_system_path()
+    data_dir = get_pkg_data_dir(pkg)
+    user_id = get_pkg_user_id(pkg)
+
     if change_face_id:
         new_aid = "".join(random.choices("0123456789abcdef", k=16))
         run_cmd(["settings", "put", "secure", "android_id", new_aid], timeout=5)
 
     if bypass:
         for sub in ["cache", "code_cache", "app_webview/Default/GPUCache", "app_webview/Default/Code Cache"]:
-            cpath = f"/data/data/{pkg}/{sub}"
+            cpath = f"{data_dir}/{sub}"
             if os.path.isdir(cpath):
                 try:
                     shutil.rmtree(cpath, ignore_errors=True)
                 except Exception:
                     pass
 
+    am_bin = "/system/bin/am" if os.path.exists("/system/bin/am") else "am"
     cmd1 = [
-        "am", "start",
+        am_bin, "start",
+        "--user", user_id,
         "-p", pkg,
         "-a", "android.intent.action.VIEW",
         "-d", launch_uri,
         "--activity-clear-top"
     ]
-    rc, _, _ = run_cmd(cmd1, timeout=10)
-    if rc != 0:
+    rc, out, err = run_cmd(cmd1, timeout=10)
+    combined = (out + " " + err).lower()
+    if rc == 0 and "error:" not in combined and "unable to resolve" not in combined:
+        return
+
+    # Fallback 2: explicit Roblox startup/protocol activities inside clone package
+    for act in (
+        f"{pkg}/com.roblox.client.ActivityProtocolLaunch",
+        f"{pkg}/com.roblox.client.startup.ActivitySplash",
+        f"{pkg}/com.roblox.client.ActivityNativeMain",
+    ):
         cmd2 = [
-            "am", "start",
-            "-n", f"{pkg}/com.roblox.client.startup.ActivitySplash",
+            am_bin, "start",
+            "--user", user_id,
+            "-n", act,
             "-a", "android.intent.action.VIEW",
             "-d", launch_uri
         ]
-        run_cmd(cmd2, timeout=10)
+        rc2, out2, err2 = run_cmd(cmd2, timeout=8)
+        comb2 = (out2 + " " + err2).lower()
+        if rc2 == 0 and "error:" not in comb2 and "does not exist" not in comb2:
+            return
+
+    # Fallback 3: resolve main launcher activity of clone wrapper, open it, then send deep-link
+    comp = _resolve_launcher_component(pkg, user_id)
+    if comp:
+        run_cmd([am_bin, "start", "--user", user_id, "-n", comp], timeout=8)
+    else:
+        monkey_bin = "/system/bin/monkey" if os.path.exists("/system/bin/monkey") else "monkey"
+        run_cmd([monkey_bin, "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8)
+    time.sleep(2.0)
+    run_cmd(cmd1, timeout=8)
 
 
 def force_stop_package(pkg):
-    run_cmd(["am", "force-stop", pkg], timeout=8)
+    ensure_system_path()
+    am_bin = "/system/bin/am" if os.path.exists("/system/bin/am") else "am"
+    user_id = get_pkg_user_id(pkg)
+    run_cmd([am_bin, "force-stop", "--user", user_id, pkg], timeout=8)
+    run_cmd([am_bin, "force-stop", pkg], timeout=8)
 
 
 # ==============================================================================
@@ -1076,7 +1290,7 @@ def inject_cookie_to_package(pkg, cookie_val):
     force_stop_package(pkg)
     time.sleep(0.4)
 
-    db_dir = f"/data/data/{pkg}/app_webview/Default"
+    db_dir = f"{get_pkg_data_dir(pkg)}/app_webview/Default"
     db_path = os.path.join(db_dir, "Cookies")
     try:
         os.makedirs(db_dir, exist_ok=True)
@@ -1150,7 +1364,7 @@ def inject_cookie_to_package(pkg, cookie_val):
 
 
 def read_cookie_from_package(pkg):
-    db_path = f"/data/data/{pkg}/app_webview/Default/Cookies"
+    db_path = f"{get_pkg_data_dir(pkg)}/app_webview/Default/Cookies"
     if not os.path.exists(db_path):
         return ""
     tmp_db = os.path.join(BASE_DIR, f"tmp_{pkg}.db")
@@ -1342,7 +1556,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
         while running:
             now = time.time()
             cpu_pct, ram_pct = mon.get_cpu_ram()
-            pids = get_running_pids()
+            pids = get_running_pids(pkg_list)
             hb_by_uid, hb_by_user = read_all_heartbeats()
 
             # OOM Crash Prevention Guard
@@ -1690,7 +1904,7 @@ def option_logout_roblox(cfg):
     for p in targets:
         force_stop_package(p)
         for rel in ["app_webview/Default/Cookies", "app_webview/Default/Cookies-journal", "app_webview/Default/Local Storage"]:
-            fp = f"/data/data/{p}/{rel}"
+            fp = f"{get_pkg_data_dir(p)}/{rel}"
             try:
                 if os.path.isdir(fp):
                     shutil.rmtree(fp, ignore_errors=True)
@@ -1724,7 +1938,7 @@ def option_fix_login_cookie(cfg):
         pkgs[int(x)-1] for x in dst_s.split(",")
         if x.strip().isdigit() and 1 <= int(x.strip()) <= len(pkgs) and pkgs[int(x)-1] != src_pkg
     ]
-    src_db = f"/data/data/{src_pkg}/app_webview/Default/Cookies"
+    src_db = f"{get_pkg_data_dir(src_pkg)}/app_webview/Default/Cookies"
     if not os.path.exists(src_db):
         print(f"{C_RED}[✗] Source package has no Cookies file!{C_RESET}")
         input("Press Enter to return...")
@@ -1732,7 +1946,7 @@ def option_fix_login_cookie(cfg):
 
     for dst_pkg in targets:
         force_stop_package(dst_pkg)
-        dst_dir = f"/data/data/{dst_pkg}/app_webview/Default"
+        dst_dir = f"{get_pkg_data_dir(dst_pkg)}/app_webview/Default"
         os.makedirs(dst_dir, exist_ok=True)
         dst_db = os.path.join(dst_dir, "Cookies")
         shutil.copy2(src_db, dst_db)
@@ -1858,6 +2072,7 @@ def option_configuration(cfg):
 # MAIN LOOP
 # ==============================================================================
 def main():
+    ensure_system_path()
     ensure_dirs()
     if not is_root():
         print(f"{C_YELLOW}[!] Warning: Running without root (su). Please launch with 'su -c' for full access.{C_RESET}")
