@@ -1,8 +1,9 @@
+cat << 'EOF' > /data/data/com.termux/files/home/xuantam_rejoin.py
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 XUANTAM REJON - Multi-Clone Roblox Auto Rejoin & Manager (100% Local / No Remote Telemetry)
-Hỗ trợ tất cả bản Roblox Clone, tự động triển khai Bridge & Headless Anti-Lag nội bộ.
+Tích hợp Full Peak Headless v8.3 (110+ FFlags, Compatibility Lighting, RenderStepped/Remote Prune)
 """
 
 import os
@@ -16,7 +17,6 @@ import sqlite3
 import hashlib
 import subprocess
 import urllib.request
-import urllib.parse
 from datetime import datetime
 
 # ==================== CẤU HÌNH ĐƯỜNG DẪN ====================
@@ -55,9 +55,9 @@ BANNER_ART = f"""{BLUE}{BOLD}
           ╚═╝  ╚═╝╚══════╝ ╚════╝  ╚═════╝ ╚═╝  ╚═══╝{RESET}
 """
 
-# ==================== LUA SCRIPTS NỘI BỘ (100% LOCAL - KHÔNG GỬI DỮ LIỆU RA NGOÀI) ====================
+# ==================== 1. LUA BRIDGE CỤC BỘ (KHÔNG GỬI DỮ LIỆU RA NGOÀI) ====================
 LUA_BRIDGE_SCRIPT = r"""-- XUANTAM REJON: Local Heartbeat Bridge (100% Offline / No Remote Commands)
-local BRIDGE_VER = 12
+local BRIDGE_VER = 13
 if getgenv and getgenv().__XUANTAM_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then
     getgenv().__XUANTAM_BRIDGE_VER = BRIDGE_VER
@@ -180,12 +180,13 @@ task.spawn(function()
                 end
             end
         end)
-        task.wait(4.0)
+        task.wait(5.0)
     end
 end)
 """
 
-LUA_TABNAME_SCRIPT = r"""-- XUANTAM REJON: Account Overlay Label (Black BG + White/Green Text)
+# ==================== 2. LUA OVERLAY TÊN TÀI KHOẢN (NỀN ĐEN CHỮ TRẮNG) ====================
+LUA_TABNAME_SCRIPT = r"""-- XUANTAM REJON: Account Overlay Label (High Contrast Black/White)
 if getgenv and getgenv().__XUANTAM_TAB_OVERLAY then return end
 if getgenv then getgenv().__XUANTAM_TAB_OVERLAY = true end
 
@@ -211,10 +212,10 @@ task.spawn(function()
 
     local lbl = Instance.new("TextLabel")
     lbl.Name = "AccountName"
-    lbl.Size = UDim2.new(0, 210, 0, 22)
-    lbl.Position = UDim2.new(0.5, -105, 0, 2)
+    lbl.Size = UDim2.new(0, 220, 0, 22)
+    lbl.Position = UDim2.new(0.5, -110, 0, 2)
     lbl.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-    lbl.BackgroundTransparency = 0.15
+    lbl.BackgroundTransparency = 0.1
     lbl.BorderSizePixel = 1
     lbl.BorderColor3 = Color3.fromRGB(255, 255, 255)
     lbl.Font = Enum.Font.GothamBold
@@ -230,21 +231,353 @@ task.spawn(function()
 end)
 """
 
+# ==================== 3. LUA FULL PEAK HEADLESS v8.3 (ÉP RAM + CPU TỐI ĐA) ====================
 LUA_HEADLESS_SCRIPT = r"""--!optimize 2
--- XUANTAM REJON: Ultra RAM & CPU Optimizer (No3D + FPS Cap + Anti-AFK + Strip VFX)
-if getgenv and getgenv().__XUANTAM_HEADLESS_ACTIVE then return end
+-- XUANTAM REJON: Peak Headless v8.3 (Zero-Thrash RAM-First + 110+ FFlags + RenderStepped/Remote Prune)
+local HEADLESS_CFG_SIG = "xuantam_v83_true_12_8_192_opt118"
+if getgenv and getgenv().__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and getgenv().__XUANTAM_HEADLESS_ACTIVE then return end
+local HEADLESS_RUN_ID = 0
 if getgenv then
+    getgenv().__XUANTAM_DISABLED_RCONNS = {}
+    getgenv().__XUANTAM_HEADLESS_RAM = true
     getgenv().__XUANTAM_HEADLESS_ACTIVE = true
+    getgenv().__XUANTAM_HEADLESS_SIG = HEADLESS_CFG_SIG
+    getgenv().__XUANTAM_HEADLESS_RUN = (tonumber(getgenv().__XUANTAM_HEADLESS_RUN) or 0) + 1
+    HEADLESS_RUN_ID = getgenv().__XUANTAM_HEADLESS_RUN
+    getgenv().XuantamOptiStop = function(restoreFps)
+        local g = getgenv()
+        g.__XUANTAM_HEADLESS_ACTIVE = false
+        g.__XUANTAM_HEADLESS_DONE = false
+        g.__XUANTAM_HEADLESS_SIG = nil
+        g.__XUANTAM_HEADLESS_RUN = (tonumber(g.__XUANTAM_HEADLESS_RUN) or 0) + 1
+        for _, k in ipairs({ "__XUANTAM_HEADLESS_CONN", "__XUANTAM_HEADLESS_REP_CONN", "__XUANTAM_HEADLESS_FX_NET_CONN" }) do
+            local c = g[k]
+            if c then pcall(function() c:Disconnect() end) end
+            g[k] = nil
+        end
+        for _, k in ipairs({ "__XUANTAM_HEADLESS_EXTRA_CONNS", "__XUANTAM_HEADLESS_PLAYER_CONNS", "__XUANTAM_HEADLESS_ANIM_CONNS" }) do
+            local t = g[k]
+            if type(t) == "table" then
+                for _, c in pairs(t) do pcall(function() c:Disconnect() end) end
+            end
+            g[k] = nil
+        end
+        if type(g.__XUANTAM_DISABLED_SCRIPTS) == "table" then
+            for _, s in ipairs(g.__XUANTAM_DISABLED_SCRIPTS) do
+                pcall(function() if s and s.Parent then s.Disabled = false end end)
+            end
+            g.__XUANTAM_DISABLED_SCRIPTS = {}
+        end
+        if type(g.__XUANTAM_DISABLED_GUIS) == "table" then
+            for sg in pairs(g.__XUANTAM_DISABLED_GUIS) do
+                pcall(function() if sg and sg.Parent then sg.Enabled = true end end)
+            end
+            g.__XUANTAM_DISABLED_GUIS = {}
+        end
+        if type(g.__XUANTAM_DISABLED_CGUIS) == "table" then
+            for cg in pairs(g.__XUANTAM_DISABLED_CGUIS) do
+                pcall(function() if cg and cg.Parent then cg.Enabled = true end end)
+            end
+            g.__XUANTAM_DISABLED_CGUIS = {}
+        end
+        if type(g.__XUANTAM_HIDDEN_RGUI_FRAMES) == "table" then
+            for rf in pairs(g.__XUANTAM_HIDDEN_RGUI_FRAMES) do
+                pcall(function() if rf and rf.Parent then rf.Visible = true end end)
+            end
+            g.__XUANTAM_HIDDEN_RGUI_FRAMES = {}
+        end
+        if g.__XUANTAM_ORIG_CAM_TYPE ~= nil then
+            pcall(function()
+                local cam = game:GetService("Workspace").CurrentCamera
+                if cam then cam.CameraType = g.__XUANTAM_ORIG_CAM_TYPE end
+            end)
+            g.__XUANTAM_ORIG_CAM_TYPE = nil
+        end
+        g.__XUANTAM_MUTED_WORLDFX = {}
+        if type(g.__XUANTAM_HEADLESS_FX_STUBS) == "table" then
+            for _, sc in pairs(g.__XUANTAM_HEADLESS_FX_STUBS) do pcall(function() sc:Disconnect() end) end
+        end
+        g.__XUANTAM_HEADLESS_FX_STUBS = nil
+        pcall(function() game:GetService("RunService"):Set3dRenderingEnabled(true) end)
+        pcall(function()
+            local pl = game:GetService("Players").LocalPlayer
+            local pg = pl and pl:FindFirstChildOfClass("PlayerGui")
+            local bd = pg and pg:FindFirstChild("XuantamNo3dBackdrop")
+            if bd then bd:Destroy() end
+        end)
+        local raw = g.__XUANTAM_ORIG_SETFPSCAP
+        g.__XUANTAM_FPS_WRAPPER = nil
+        g.__XUANTAM_FPS_WRAPPED = false
+        if type(raw) == "function" then
+            pcall(function() g.setfpscap = raw end)
+            pcall(raw, tonumber(restoreFps) or 60)
+        end
+        return true
+    end
+end
+
+local function isCurrentRun()
+    if not getgenv then return true end
+    local g = getgenv()
+    return g.__XUANTAM_HEADLESS_ACTIVE == true and g.__XUANTAM_HEADLESS_RUN == HEADLESS_RUN_ID
 end
 
 local DISABLE_3D_RENDER = true
 local TARGET_FPS_CAP = 12
 local IDLE_FPS_CAP = 8
-local bootClock = os.clock()
+local GOVERNOR_BOOT_CLOCK = os.clock()
+local fpsBoostUntil = GOVERNOR_BOOT_CLOCK + 120
 
-local function applyCaps()
-    local cap = ((os.clock() - bootClock) < 90) and TARGET_FPS_CAP or IDLE_FPS_CAP
-    if setfpscap then pcall(setfpscap, cap) end
+local function currentFpsCap()
+    local nowC = os.clock()
+    if IDLE_FPS_CAP >= TARGET_FPS_CAP or nowC < fpsBoostUntil or (nowC - GOVERNOR_BOOT_CLOCK) < 75 then
+        return TARGET_FPS_CAP
+    end
+    local okWait, holdBoot = pcall(function()
+        local rs = game:GetService("ReplicatedStorage")
+        local lib = rs and rs:FindFirstChild("Library")
+        if lib and (lib:FindFirstChild("Variables") or (lib:FindFirstChild("Client") and lib.Client:FindFirstChild("Variables"))) then
+            local pl = game:GetService("Players").LocalPlayer
+            if pl and pl:GetAttribute("__LOADED") ~= true and (nowC - GOVERNOR_BOOT_CLOCK) < 150 then
+                return true
+            end
+        end
+        return false
+    end)
+    if okWait and holdBoot then
+        return TARGET_FPS_CAP
+    end
+    return IDLE_FPS_CAP
+end
+
+local FAST_FLAGS = {
+    {"DFFlagDebugPauseVoxelizer", "DebugPauseVoxelizer", "true"},
+    {"DFIntTextureCompositorActiveJobs", "TextureCompositorActiveJobs", "1"},
+    {"DFIntPerformanceControlTextureQualityBestUtility", "PerformanceControlTextureQualityBestUtility", "-1"},
+    {"DFIntCSGLevelOfDetailSwitchingDistance", "CSGLevelOfDetailSwitchingDistance", "0"},
+    {"DFIntCSGLevelOfDetailSwitchingDistanceL12", "CSGLevelOfDetailSwitchingDistanceL12", "0"},
+    {"DFIntCSGLevelOfDetailSwitchingDistanceL23", "CSGLevelOfDetailSwitchingDistanceL23", "0"},
+    {"DFIntCSGLevelOfDetailSwitchingDistanceL34", "CSGLevelOfDetailSwitchingDistanceL34", "0"},
+    {"FFlagDebugSkyGray", "DebugSkyGray", "true"},
+    {"DFIntDebugFRMQualityLevelOverride", "DebugFRMQualityLevelOverride", "1"},
+    {"FIntFRMMinGrassDistance", "FRMMinGrassDistance", "0"},
+    {"FIntFRMMaxGrassDistance", "FRMMaxGrassDistance", "0"},
+    {"FIntTaskSchedulerAutoThreadLimit", "TaskSchedulerAutoThreadLimit", "2"},
+    {"DFIntTaskSchedulerTargetFps", "TaskSchedulerTargetFps", tostring(math.max(8, tonumber(TARGET_FPS_CAP) or 12))},
+    {"FIntTaskSchedulerThreadMin", "TaskSchedulerThreadMin", "1"},
+    {"DFIntDebugDynamicRenderKiloPixels", "DebugDynamicRenderKiloPixels", "16"},
+    {"DFIntMaxFrameBufferSize", "MaxFrameBufferSize", "1"},
+    {"FIntRenderLocalLightUpdatesMax", "RenderLocalLightUpdatesMax", "0"},
+    {"FIntRenderLocalLightUpdatesMin", "RenderLocalLightUpdatesMin", "0"},
+    {"DFIntHttpCacheCleanMinFilesRequired", "HttpCacheCleanMinFilesRequired", "1"},
+    {"DFIntHttpCacheCleanMaxFilesToKeep", "HttpCacheCleanMaxFilesToKeep", "1"},
+    {"DFIntHttpCacheAsyncWriterMaxPendingSize", "HttpCacheAsyncWriterMaxPendingSize", "1048576"},
+    {"DFIntHttpCacheCleanScheduleAfterMs", "HttpCacheCleanScheduleAfterMs", "30000"},
+    {"DFIntHttpCurlMaxCachedHandlesPerHost", "HttpCurlMaxCachedHandlesPerHost", "2"},
+    {"DFIntHttpCurlConnectionCacheSize", "HttpCurlConnectionCacheSize", "4"},
+    {"FIntGrassMovementReducedMotionFactor", "GrassMovementReducedMotionFactor", "0"},
+    {"DFIntBatchThumbnailResultsSizeCap", "BatchThumbnailResultsSizeCap", "1"},
+    {"DFIntContentProviderPreloadHangTelemetryHundredthsPercentage", "ContentProviderPreloadHangTelemetryHundredthsPercentage", "0"},
+    {"FIntRenderMaxShadowAtlasUsageBeforeDownscale", "RenderMaxShadowAtlasUsageBeforeDownscale", "0"},
+    {"FIntDebugForceMSAASamples", "DebugForceMSAASamples", "0"},
+    {"FIntTerrainOTAMaxTextureSize", "TerrainOTAMaxTextureSize", "4"},
+    {"FIntRenderLocalLightFadeInMs", "RenderLocalLightFadeInMs", "0"},
+    {"DFIntTextureCompositorLowResFactor", "TextureCompositorLowResFactor", "4"},
+    {"FFlagTextureCompositorEagerRebake", "TextureCompositorEagerRebake", "false"},
+    {"FIntDebugTextureManagerSkipMips", "DebugTextureManagerSkipMips", "8"},
+    {"DFIntDebugLimitMinTextureResolutionWhenSkipMips", "DebugLimitMinTextureResolutionWhenSkipMips", "8"},
+    {"FIntTerrainArraySliceSize", "TerrainArraySliceSize", "0"},
+    {"DFIntAssetPreloading", "AssetPreloading", "0"},
+    {"DFIntNumAssetsMaxToPreload", "NumAssetsMaxToPreload", "0"},
+    {"DFIntMaxMissedWorldStepsRemembered", "MaxMissedWorldStepsRemembered", "1"},
+    {"DFFlagDisableDPIScale", "DisableDPIScale", "true"},
+    {"FIntRenderMeshOptimizeVertexBuffer", "RenderMeshOptimizeVertexBuffer", "1"},
+    {"FFlagVideoCaptureServiceEnabled", "VideoCaptureServiceEnabled", "false"},
+    {"FIntGraphicsOptimizationModeFRMFrameRateTarget", "GraphicsOptimizationModeFRMFrameRateTarget", "1"},
+    {"FIntGraphicsOptimizationModeMaxFrameTimeTargetMs", "GraphicsOptimizationModeMaxFrameTimeTargetMs", "1000"},
+    {"DFIntGraphicsOptimizationModePerformanceScalePercent", "GraphicsOptimizationModePerformanceScalePercent", "10"},
+    {"FFlagFastGPULightCulling3", "FastGPULightCulling3", "true"},
+    {"FFlagUserSoundsUseRelativeVelocity2", "UserSoundsUseRelativeVelocity2", "true"},
+    {"FFlagEnableInGameMenuChrome", "EnableInGameMenuChrome", "false"},
+    {"FFlagEnableInGameMenuModernization", "EnableInGameMenuModernization", "false"},
+    {"FFlagEnableBubbleChatFromChatService", "EnableBubbleChatFromChatService", "false"},
+    {"DFIntRenderClampRoughnessMax", "RenderClampRoughnessMax", "0"},
+    {"DFIntClusterCompressionLevel", "ClusterCompressionLevel", "0"},
+    {"DFIntClientLightingTechnologyChangedTelemetryHundredthsPercent", "ClientLightingTechnologyChangedTelemetryHundredthsPercent", "0"},
+    {"DFIntMemoryUtilityCurveTotalMemoryReserve", "MemoryUtilityCurveTotalMemoryReserve", "1800000000"},
+    {"DFIntInitialAudioAssetCacheSize", "InitialAudioAssetCacheSize", "4000000"},
+    {"DFIntPerformanceControlSoundCacheFixedHeadroomMB", "PerformanceControlSoundCacheFixedHeadroomMB", "1"},
+    {"DFIntFontSubsystemEvictionThresholdMs", "FontSubsystemEvictionThresholdMs", "10000"},
+    {"DFIntWrapContentProviderHotCacheSize", "WrapContentProviderHotCacheSize", "262144"},
+    {"FIntWrapContentProviderMaxBundleCount", "WrapContentProviderMaxBundleCount", "2"},
+    {"FIntVulkanAllocatorMaxPooledAllocationKB", "VulkanAllocatorMaxPooledAllocationKB", "32"},
+    {"FIntLuauGcGoal", "LuauGcGoal", "105"},
+    {"FIntLuauGcGoalStartup", "LuauGcGoalStartup", "140"},
+    {"FIntLuauGcStartupWorkingSetMb", "LuauGcStartupWorkingSetMb", "32"},
+    {"DFIntLuauGcStepMul", "LuauGcStepMul", "350"},
+    {"DFIntLuauGcStepSizeKb", "LuauGcStepSizeKb", "16"},
+    {"FIntMeshContentProviderForceCacheSize", "MeshContentProviderForceCacheSize", "4194304"},
+    {"FIntDefaultMeshCacheSizeMB", "DefaultMeshCacheSizeMB", "2"},
+    {"FIntSmoothClusterTaskQueueMaxParallelTasks", "SmoothClusterTaskQueueMaxParallelTasks", "1"},
+    {"DFIntNetworkStreamingGCMaxMicroSecondLimit", "NetworkStreamingGCMaxMicroSecondLimit", "8000"},
+    {"DFIntNetworkStreamingGCUrgentMaxMicroSecondLimit", "NetworkStreamingGCUrgentMaxMicroSecondLimit", "12000"},
+    {"DFIntStreamJobNOUVolumeCap", "StreamJobNOUVolumeCap", "1500"},
+    {"DFIntStreamJobNOUVolumeLengthCap", "StreamJobNOUVolumeLengthCap", "64"},
+    {"DFIntMaxClientSimulationRadius", "MaxClientSimulationRadius", "200"},
+    {"DFIntMaxProcessPacketsStepsPerCyclic", "MaxProcessPacketsStepsPerCyclic", "20"},
+    {"DFIntMaxProcessPacketsStepsAccumulated", "MaxProcessPacketsStepsAccumulated", "60"},
+    {"DFIntMaxProcessPacketsJobScaling", "MaxProcessPacketsJobScaling", "20"},
+    {"DFIntClientPacketMaxDelayMs", "ClientPacketMaxDelayMs", "30"},
+    {"DFIntRakNetResendRttMultiple", "RakNetResendRttMultiple", "2"},
+    {"DFIntMaxFramesToSend", "MaxFramesToSend", "4"},
+    {"DFIntWaitOnRecvFromLoopEndedMS", "WaitOnRecvFromLoopEndedMS", "1500"},
+    {"DFIntWaitOnUpdateNetworkLoopEndedMS", "WaitOnUpdateNetworkLoopEndedMS", "1500"},
+    {"DFIntWorldStepMax", "WorldStepMax", "4"},
+    {"DFIntInterpolationNumParallelTasks", "InterpolationNumParallelTasks", "2"},
+    {"FFlagAdServiceEnabled", "AdServiceEnabled", "false"},
+    {"FFlagEnableExperienceNotificationOptInPrompt", "EnableExperienceNotificationOptInPrompt", "false"},
+    {"FFlagEnableChromeAudioFocusManagement", "EnableChromeAudioFocusManagement", "false"},
+    {"DFIntTrackCountryRegionAPIHundredthsPercent", "TrackCountryRegionAPIHundredthsPercent", "0"},
+    {"DFIntHttpInfluxHundredthsPercentage", "HttpInfluxHundredthsPercentage", "0"},
+    {"FFlagAnimationClipMemCacheEnabled", "AnimationClipMemCacheEnabled", "false"},
+    {"FFlagRenderDebugCheckThreading2", "RenderDebugCheckThreading2", "false"},
+    {"FFlagDebugCheckRenderThreading", "DebugCheckRenderThreading", "false"},
+    {"FFlagEnableInGameMenuDurationLogger", "EnableInGameMenuDurationLogger", "false"},
+    {"FFlagEnablePreferredTextSizeGuiService", "EnablePreferredTextSizeGuiService", "false"},
+    {"FFlagEnableMaterialGenerator", "EnableMaterialGenerator", "false"},
+    {"FFlagEnablePerfAudioCollection", "EnablePerfAudioCollection", "false"},
+    {"FFlagRenderNoLowFrmBloom", "RenderNoLowFrmBloom", "true"},
+    {"FFlagRenderAllocateShadowMapResourcesOnDemand2", "RenderAllocateShadowMapResourcesOnDemand2", "true"},
+    {"FIntRenderShadowMapDepthCacheMemLimit", "RenderShadowMapDepthCacheMemLimit", "524288"},
+    {"FIntRenderShadowMapDepthCacheMinNodes", "RenderShadowMapDepthCacheMinNodes", "1"},
+    {"FIntGraphicsVulkanARMVaryingBufferMb", "GraphicsVulkanARMVaryingBufferMb", "32"},
+    {"FFlagRenderReleaseDeviceCacheOnGarbageCollect", "RenderReleaseDeviceCacheOnGarbageCollect", "true"},
+    {"FFlagGpuGeometryManagerSizeBucketing", "GpuGeometryManagerSizeBucketing", "true"},
+    {"FFlagVulkanCompressedTextureAliasing", "VulkanCompressedTextureAliasing", "true"},
+    {"DFIntUITextureHighMaxTotalTextureMemoryMB", "UITextureHighMaxTotalTextureMemoryMB", "12"},
+    {"DFIntUITextureMediumMaxTotalTextureMemoryMB", "UITextureMediumMaxTotalTextureMemoryMB", "8"},
+    {"DFIntUITextureLowMaxTotalTextureMemoryMB", "UITextureLowMaxTotalTextureMemoryMB", "4"},
+    {"DFIntUITextureHighMaxSingleTextureMemoryMB", "UITextureHighMaxSingleTextureMemoryMB", "2"},
+    {"DFIntUITextureHighMaxRenderTextureSize", "UITextureHighMaxRenderTextureSize", "512"},
+    {"DFIntUITextureLowMaxRenderTextureSize", "UITextureLowMaxRenderTextureSize", "256"},
+    {"DFIntUITextureGCFrameCount", "UITextureGCFrameCount", "10"},
+    {"DFIntUIGradientCacheResolution", "UIGradientCacheResolution", "64"},
+    {"FFlagCanvasGroupSkipCacheForDefaults", "CanvasGroupSkipCacheForDefaults", "true"},
+    {"FFlagCanvasGroupSkipCacheOrphansTexture2", "CanvasGroupSkipCacheOrphansTexture2", "true"},
+    {"DFFlagCanvasGroupIndividualDrawWhenOOM", "CanvasGroupIndividualDrawWhenOOM", "true"},
+    {"FIntLuauGcGoalCore", "LuauGcGoalCore", "105"},
+    {"FIntLuauGcGoalNormal", "LuauGcGoalNormal", "105"},
+    {"DFIntRenderTextureTargetPercentUsageOfRam", "RenderTextureTargetPercentUsageOfRam", "10"},
+    {"DFIntRenderTextureMipBias", "RenderTextureMipBias", "4"},
+    {"DFIntRenderMeshLodMinBudgetMB", "RenderMeshLodMinBudgetMB", "4"},
+    {"DFIntRenderPostFxBasePixelCount", "RenderPostFxBasePixelCount", "65536"},
+    {"DFFlagDebugContentProviderSkipPreloadFromTextureManager", "DebugContentProviderSkipPreloadFromTextureManager", "true"},
+    {"FFlagRenderParticlesCapNonVisibleEmission", "RenderParticlesCapNonVisibleEmission", "true"},
+    {"FFlagRenderParticlesNonVisibleSimBudget", "RenderParticlesNonVisibleSimBudget", "true"},
+    {"DFIntRenderParticlesNonVisibleSimBudgetMicros", "RenderParticlesNonVisibleSimBudgetMicros", "50"},
+    {"FIntFMODSoundChannels", "FMODSoundChannels", "32"},
+    {"DFIntMinAudibleSoundChannels", "MinAudibleSoundChannels", "1"},
+    {"DFIntMaxAudibleSoundChannels", "MaxAudibleSoundChannels", "4"},
+    {"FIntSoundCacheMinBudgetMB", "SoundCacheMinBudgetMB", "1"},
+    {"FIntSoundLowMemoryCacheFloorMB", "SoundLowMemoryCacheFloorMB", "1"},
+    {"FIntAudioMetadataCacheSizeKB", "AudioMetadataCacheSizeKB", "32"},
+    {"DFIntMinSoundStreamSizeBytes", "MinSoundStreamSizeBytes", "65536"},
+    {"FIntAnimationClipCacheBytes", "AnimationClipCacheBytes", "4194304"},
+    {"FIntAnimationClipPlaybackFrozenCacheBytes", "AnimationClipPlaybackFrozenCacheBytes", "1048576"},
+    {"FIntAnimationClipFullCacheEntries", "AnimationClipFullCacheEntries", "16"},
+    {"DFIntAnimationLodCleanupIntervalSeconds", "AnimationLodCleanupIntervalSeconds", "5"},
+    {"DFIntTerrainGpuMeshMemoryTargetMib", "TerrainGpuMeshMemoryTargetMib", "4"},
+    {"DFIntTerrain_UnpackOnDemand_MinCachedChunks", "Terrain_UnpackOnDemand_MinCachedChunks", "8"},
+    {"FIntSmoothTerrainPhysicsCacheSize", "SmoothTerrainPhysicsCacheSize", "1048576"},
+    {"DFFlagStreamingUnsubscribedTerrainGCEveryStep", "StreamingUnsubscribedTerrainGCEveryStep", "true"},
+    {"FFlagStreamingIntermediateTerrainLODGC", "StreamingIntermediateTerrainLODGC", "true"},
+    {"DFIntVoxelGridChunkCacheSoftCap", "VoxelGridChunkCacheSoftCap", "64"},
+    {"DFIntVoxelGridChunkCacherHardCap", "VoxelGridChunkCacherHardCap", "128"},
+    {"DFIntComposeDecalCacheMaxSize", "ComposeDecalCacheMaxSize", "16"},
+    {"DFIntMemCacheMaxCapacityMB", "MemCacheMaxCapacityMB", "2"},
+    {"FFlagHttpCacheForcedAssetEviction", "HttpCacheForcedAssetEviction", "true"},
+    {"FIntPhysicsSolverCollisionPoolBucketSize", "PhysicsSolverCollisionPoolBucketSize", "512"},
+    {"FFlagFixTextureCompositorFramebufferManagement2", "FixTextureCompositorFramebufferManagement2", "true"},
+    {"DFIntMaxCompressedStreamsMemory", "MaxCompressedStreamsMemory", "33554432"},
+    {"DFIntNetworkStreamingGCMaxMicroSecondLimitPartsModels", "NetworkStreamingGCMaxMicroSecondLimitPartsModels", "12000"},
+    {"DFIntNetworkStreamingGCUrgentMaxMicroSecondLimitPartsModels", "NetworkStreamingGCUrgentMaxMicroSecondLimitPartsModels", "20000"},
+    {"DFIntPhysicsStepLimitMaxFPS", "PhysicsStepLimitMaxFPS", "30"},
+    {"DFIntPhysicsStepLimitDutyPercent", "PhysicsStepLimitDutyPercent", "60"},
+    {"DFIntVoxelJobManagerRenderThreadJobTimeMicroSeconds", "VoxelJobManagerRenderThreadJobTimeMicroSeconds", "500"},
+    {"DFFlagRakNetCapSplitPacketAllocation", "RakNetCapSplitPacketAllocation", "true"},
+    {"DFFlagRakNetLimitReceiveQueue", "RakNetLimitReceiveQueue", "true"},
+    {"DFFlagRakNetEnsureAckSendLoopIsFinite", "RakNetEnsureAckSendLoopIsFinite", "true"},
+    {"DFFlagRakNetDetectRecvThreadOverload", "RakNetDetectRecvThreadOverload", "true"},
+    {"FIntCoreGlyphAtlasSize", "CoreGlyphAtlasSize", "512"},
+    {"DFIntFontSubsystemEvictionMaxFrameDeltaMs", "FontSubsystemEvictionMaxFrameDeltaMs", "1000"},
+    {"DFIntHttpCacheCleanCheckAfterKB", "HttpCacheCleanCheckAfterKB", "16384"},
+    {"DFIntHttpCacheEntryUseMmapSizeThresholdBytes", "HttpCacheEntryUseMmapSizeThresholdBytes", "262144"},
+    {"FIntTaskSchedulerMaxTempArenaSizeBytes", "TaskSchedulerMaxTempArenaSizeBytes", "131072"},
+    {"DFIntUITextureHighMaxFrameJobCount", "UITextureHighMaxFrameJobCount", "2"},
+    {"DFIntUITextureLowMaxFrameJobCount", "UITextureLowMaxFrameJobCount", "1"},
+    {"DFIntUITextureMediumMaxSingleTextureMemoryMB", "UITextureMediumMaxSingleTextureMemoryMB", "2"},
+    {"DFIntDynamicTextureManagerPrepareBudgetMicroSeconds", "DynamicTextureManagerPrepareBudgetMicroSeconds", "250"},
+    {"DFIntSseClientMaxFrameBufferKB", "SseClientMaxFrameBufferKB", "64"},
+    {"DFFlagPerformanceControlLowPowerTextureQualityEnabled", "PerformanceControlLowPowerTextureQualityEnabled", "true"},
+    {"DFIntPerformanceControlLowPowerTextureQualityPercent", "PerformanceControlLowPowerTextureQualityPercent", "25"},
+    {"DFIntAnimationLodThrottleMaxFramesToSkip", "AnimationLodThrottleMaxFramesToSkip", "60"},
+    {"DFIntAnimationParallelTimeBudgetUs", "AnimationParallelTimeBudgetUs", "250"},
+    {"DFIntMaxLoadableAudioChannelCount", "MaxLoadableAudioChannelCount", "2"},
+    {"FIntDefaultAudioDecodeBufferSizeMs", "DefaultAudioDecodeBufferSizeMs", "100"},
+    {"DFFlagDebugMuteVoiceOutputThroughFmod", "DebugMuteVoiceOutputThroughFmod", "true"},
+}
+
+local function applyFastFlags()
+    if not setfflag then return end
+    for _, item in ipairs(FAST_FLAGS) do
+        pcall(setfflag, item[2], item[3])
+        pcall(setfflag, item[1], item[3])
+    end
+end
+
+local function reapplyDynamicFastFlags()
+    if not setfflag then return end
+    for _, item in ipairs(FAST_FLAGS) do
+        if item[1]:sub(1, 1) == "D" then
+            pcall(setfflag, item[2], item[3])
+            pcall(setfflag, item[1], item[3])
+        end
+    end
+end
+
+local function enforceFpsGovernor()
+    local g = getgenv and getgenv() or nil
+    local capNow = currentFpsCap()
+    local rawCap = (g and g.__XUANTAM_ORIG_SETFPSCAP) or setfpscap
+    if g and type(rawCap) == "function" then
+        g.__XUANTAM_ORIG_SETFPSCAP = rawCap
+        g.__XUANTAM_FPS_CAP = capNow
+        if not g.__XUANTAM_FPS_WRAPPED or g.setfpscap ~= g.__XUANTAM_FPS_WRAPPER then
+            local wrapper = function(n)
+                local cap = tonumber(g.__XUANTAM_FPS_CAP) or 0
+                local v = tonumber(n) or cap
+                if g.__XUANTAM_HEADLESS_ACTIVE and cap > 0 and (v <= 0 or v > cap) then
+                    v = cap
+                end
+                return rawCap(v)
+            end
+            local fnWrap = wrapper
+            if newcclosure then
+                local okW, cw = pcall(newcclosure, wrapper)
+                if okW and type(cw) == "function" then fnWrap = cw end
+            end
+            g.__XUANTAM_FPS_WRAPPER = fnWrap
+            g.__XUANTAM_FPS_WRAPPED = true
+            pcall(function() g.setfpscap = fnWrap end)
+        end
+    end
+    if type(rawCap) == "function" then
+        pcall(rawCap, capNow)
+    end
+end
+
+local function applyEngineCaps()
+    enforceFpsGovernor()
     pcall(function()
         settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
         settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level01
@@ -253,39 +586,378 @@ local function applyCaps()
         local ugs = UserSettings():GetService("UserGameSettings")
         ugs.MasterVolume = 0
         ugs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+        pcall(function() ugs.ReducedMotion = true end)
+        pcall(function() ugs.VignetteEnabled = false end)
     end)
     pcall(function()
         game:GetService("RunService"):Set3dRenderingEnabled(not DISABLE_3D_RENDER)
     end)
     pcall(function()
+        local ws = game:GetService("Workspace")
         local lt = game:GetService("Lighting")
-        lt.GlobalShadows = false
-        lt.FogEnd = 9e9
-        lt.Brightness = 0
-        for _, c in ipairs(lt:GetChildren()) do
-            if c:IsA("PostEffect") then pcall(function() c.Enabled = false end)
-            elseif c:IsA("Atmosphere") then pcall(function() c.Density = 0; c.Haze = 0 end)
-            elseif c:IsA("Clouds") then pcall(function() c.Enabled = false end) end
+        if sethiddenproperty then
+            pcall(sethiddenproperty, lt, "Technology", Enum.Technology.Compatibility)
+            pcall(sethiddenproperty, lt, "PrioritizeLightingQuality", false)
+            pcall(sethiddenproperty, ws, "PhysicsSteppingMethod", Enum.PhysicsSteppingMethod.Adaptive)
+            pcall(sethiddenproperty, ws, "InterpolationThrottling", Enum.InterpolationThrottlingMode.Enabled)
+            pcall(sethiddenproperty, ws, "MeshPartHeadsAndAccessories", Enum.MeshPartHeadsAndAccessories.Disabled)
+            pcall(sethiddenproperty, ws, "ClientAnimatorThrottling", Enum.ClientAnimatorThrottlingMode.Enabled)
+            pcall(sethiddenproperty, ws, "Retargeting", Enum.AnimatorRetargetingMode.Disabled)
+            pcall(sethiddenproperty, ws, "RenderingCacheOptimizations", Enum.RenderingCacheOptimizationMode.Enabled)
+            pcall(sethiddenproperty, ws, "PlayerCharacterDestroyBehavior", Enum.PlayerCharacterDestroyBehavior.Enabled)
+        end
+        pcall(function()
+            lt.EnvironmentDiffuseScale = 0
+            lt.EnvironmentSpecularScale = 0
+            lt.ShadowSoftness = 0
+        end)
+        pcall(function() ws.GlobalWind = Vector3.zero end)
+        pcall(function() ws.AirDensity = 0 end)
+        if ws.StreamingEnabled then
+            local tgtR, minR = 192, 96
+            pcall(function() tgtR = math.min(tgtR, ws.StreamingTargetRadius) end)
+            pcall(function() minR = math.min(minR, ws.StreamingMinRadius, tgtR) end)
+            pcall(function() ws.StreamingMinRadius = minR end)
+            pcall(function() ws.StreamingTargetRadius = tgtR end)
+            if sethiddenproperty then
+                pcall(sethiddenproperty, ws, "StreamingMinRadius", minR)
+                pcall(sethiddenproperty, ws, "StreamingTargetRadius", tgtR)
+            end
+        end
+    end)
+    pcall(function()
+        local stg = game:GetService("StarterGui")
+        stg:SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
+        pcall(function() stg:SetCore("BadgesNotificationsActive", false) end)
+        pcall(function() stg:SetCore("PointsNotificationsActive", false) end)
+        pcall(function() stg:SetCore("ChatActive", false) end)
+    end)
+    pcall(function()
+        local tcs = game:GetService("TextChatService")
+        if tcs then
+            local cwc = tcs:FindFirstChildOfClass("ChatWindowConfiguration")
+            if cwc then cwc.Enabled = false end
+            local cic = tcs:FindFirstChildOfClass("ChatInputBarConfiguration")
+            if cic then cic.Enabled = false end
+            local bcc = tcs:FindFirstChildOfClass("BubbleChatConfiguration")
+            if bcc then bcc.Enabled = false end
+        end
+    end)
+    pcall(function()
+        local ss = game:GetService("SoundService")
+        if ss then
+            pcall(function() ss.AmbientReverb = Enum.ReverbType.NoReverb end)
+            pcall(function() ss.DopplerScale = 0 end)
+            pcall(function() ss.RolloffScale = 0 end)
         end
     end)
 end
 
-applyCaps()
+applyFastFlags()
+applyEngineCaps()
+
+local PS99_RUNTIME_MUTE_GUIS = {
+    ["GUIFX Holder"] = true, ["WelcomeBackFlyLayer"] = true, ["EggOpenAnimation"] = true,
+    ["ArrowHolder"] = true, ["RandomDrops"] = true, ["GoalsSide"] = true, ["MainLeft"] = true,
+    ["ProgressBars"] = true, ["Notifications"] = true, ["Tutorial"] = true, ["DummyGui"] = true,
+    ["IslandChanged"] = true, ["RankUp"] = true, ["MasteryPerk"] = true, ["Rebirth"] = true,
+    ["_PETMODELS"] = true, ["ExclusiveShop"] = true, ["Inventory"] = true, ["_MACHINES"] = true,
+    ["Guilds"] = true, ["Rank"] = true, ["Leagues"] = true, ["_INSTANCES"] = true, ["_MISC"] = true,
+    ["EventPass"] = true, ["InventorySelect"] = true, ["PaidPowerup"] = true, ["TradeWindow"] = true,
+    ["ExclusiveRaffle"] = true, ["FeastPass"] = true, ["WagerWindow"] = true, ["Enchants"] = true,
+    ["Mastery"] = true, ["Ultimates"] = true, ["TeleportMap"] = true, ["BoothHistory"] = true,
+    ["SecurityPin"] = true, ["Message"] = true, ["BoothPrompt"] = true, ["FarmInventory"] = true,
+    ["Box"] = true, ["FreePet"] = true, ["PlayerProfile"] = true, ["LoginStreak"] = true,
+    ["InviteFriends"] = true, ["TradeHistory"] = true, ["Settings"] = true, ["LuckyBlockDeal"] = true,
+    ["FantasypackDeal"] = true, ["StarterpackDeal"] = true, ["Changelog"] = true, ["RaidSummary"] = true,
+    ["GrinchRaidSummary"] = true, ["Keybinds"] = true, ["FarmingGoalsSide"] = true, ["Goal"] = true,
+    ["FarmMessage"] = true, ["WelcomeBack"] = true, ["WelcomeBackIntro"] = true, ["HatchSettings"] = true,
+    ["RebirthDetails"] = true, ["MainMobile"] = true, ["WelcomeBackReveal"] = true,
+}
 
 task.spawn(function()
     if not game:IsLoaded() then game.Loaded:Wait() end
-    applyCaps()
+    applyEngineCaps()
 
     local Players = game:GetService("Players")
-    local Workspace = game:GetService("Workspace")
     local RunService = game:GetService("RunService")
+    local Lighting = game:GetService("Lighting")
+    local Workspace = game:GetService("Workspace")
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local SoundService = game:GetService("SoundService")
+    local CoreGuiSvc = game:GetService("CoreGui")
+
     local lp = Players.LocalPlayer
     while not lp do
         Players.PlayerAdded:Wait()
         lp = Players.LocalPlayer
     end
 
-    -- Anti-AFK 20 phút không văng Error 278
+    local VISUAL_PATTERNS = {
+        "eggopeningfrontend", "egg opening", "guifx", "worldfx", "machine animations",
+        "vfx", "turkeyfx", "particle", "sound", "music", "ambient", "footstep",
+        "minimap", "balloon", "rainbow trail", "guifx.rainbow", "arrow3d", "arrowpointer",
+        "camerashake", "screenshake", "firework", "confetti", "wings hud", "ultimates hud",
+        "leveling xp bar", "bottom buttons", "hide important ui", "achievements", "weather",
+        "popup", "toast", "banner", "lighting manager", "card flashing", "player statues",
+        "mini leaderboards", "spawn leaderboards", "league leaderboards", "adminshows",
+        "misc.water", "tilevisibility", "pumpkintycooncmds.shore", "clientboat",
+        "cameramodule", "dynamicthumbstick", "touchjump", "statue", "emotes",
+        "notificationinstance", "coinsounds", "breakprofiler",
+    }
+    local CORE_WHITELIST = {
+        "breakablefrontend", "leaderboardcmds", "tabcontroller", "instancingcmds",
+        "clientplot", "plotcmds", "playerpet", "custompet", "petcmds", "petnetworking",
+        "eggcmds", "customeggscmds", "eventupgradecmds", "machinecmds", "machines.",
+        "boostcmds", "fruitcmds", "potioncmds", "enchantcmds", "lootboxcmds", "sprinklercmds",
+        "presentcmds", "settingscmds", "currencycmds", "daycarecmds", "inventorycmds",
+        "rapcmds", "globalexistcmds", "autofarmcmds", "orbcmds", "variables",
+        "signal", "fflags", "auto tapper", "auto farm", "auto hatch", "autobreak",
+        "network", "save", "smartcache", "clientlootable", "breakables", "orbs",
+        "lootbags", "zone", "rebirth", "mastery", "quest", "merchant", "vending",
+        "ultimate", "upgrade", "pad", "teleport", "pickup", "collect", "clan",
+        "rank", "mining", "digsite", "fishing", "trade notification", "tycoon",
+        "event", "boss", "hunt", "sighting", "mail", "cannon", "arena",
+        "island", "turkey", "pedestal", "pass", "craft", "fusion",
+        "contest", "gift", "wild", "cocoa", "mysterystorecmds", "buffcmds",
+    }
+    local HARD_PROTECT = {
+        "handshake", "anticheat", "anti-cheat", "antiafk", "anti afk", "antiidle", "idled", "kick", "ping",
+        "replicat", "loader", "remote", "network", "teleport", "heartbeatcheck",
+        "library.functions.adddebris", "adddebris", "mysterystorecmds.swap", "mysterystorecmds.pad",
+    }
+
+    local function matchesAny(str, list)
+        local low = string.lower(tostring(str or ""))
+        for _, pat in ipairs(list) do
+            if low:find(pat, 1, true) then return true end
+        end
+        return false
+    end
+
+    local function relPath(str)
+        local sp = tostring(str or "")
+        for _, pre in ipairs({ "Players." .. lp.Name .. ".", "Workspace." .. lp.Name .. ".", "ReplicatedStorage.", "ReplicatedFirst.", "StarterPlayer." }) do
+            if sp:sub(1, #pre) == pre then return sp:sub(#pre + 1) end
+        end
+        return sp
+    end
+
+    local function isProtectedCore(str)
+        local low = string.lower(relPath(str))
+        for _, hp in ipairs(HARD_PROTECT) do
+            if low:find(hp, 1, true) then return true end
+        end
+        if low:find("eggopening", 1, true) or low:find("worldfx", 1, true) or low:find("guifx", 1, true) then
+            return false
+        end
+        return matchesAny(low, CORE_WHITELIST)
+    end
+
+    local function isPs99Game()
+        local lib = ReplicatedStorage:FindFirstChild("Library")
+        return lib ~= nil and (lib:FindFirstChild("Variables") ~= nil or (lib:FindFirstChild("Client") and lib.Client:FindFirstChild("Variables") ~= nil))
+    end
+
+    local PROTECTED_GUI_KEYWORDS = {
+        "kaitun", "xuantam", "dashboard", "hub", "delta",
+        "fluent", "rayfield", "orion", "windui", "linoria", "maclib",
+        "luarmor", "redz", "hoho", "banana", "speedhub",
+    }
+
+    local function isProtectedGui(sg)
+        if not sg then return true end
+        local n = sg.Name
+        if n == "XuantamTabLabel" or n == "XuantamNo3dBackdrop" or n == "Kaitun_Dashboard_UI" then
+            return true
+        end
+        local low = string.lower(n)
+        for _, kw in ipairs(PROTECTED_GUI_KEYWORDS) do
+            if low:find(kw, 1, true) ~= nil then return true end
+        end
+        if isPs99Game() and PS99_RUNTIME_MUTE_GUIS[n] then
+            return false
+        end
+        return false
+    end
+
+    local function pruneVisualRenderLoops()
+        if not getconnections then return end
+        local isPs99 = isPs99Game()
+        local function scanSignal(sig, isRender)
+            if not sig then return end
+            local okC, conns = pcall(getconnections, sig)
+            if not okC or not conns then return end
+            for _, c in ipairs(conns) do
+                pcall(function()
+                    if not c or not c.Enabled or not c.Function then return end
+                    if iscclosure and iscclosure(c.Function) then return end
+                    local okS, src = pcall(function() return debug and debug.info and debug.info(c.Function, "s") end)
+                    if not okS or type(src) ~= "string" or src == "" or src == "[C]" then return end
+                    local rel = relPath(src)
+                    if isProtectedCore(rel) then return end
+                    if isPs99 and matchesAny(rel, VISUAL_PATTERNS) then
+                        c:Disable()
+                    elseif isRender and DISABLE_3D_RENDER and matchesAny(rel, { "frontend", "gui", "hud", "cameramodule", "vfx", "guifx", "worldfx" }) then
+                        c:Disable()
+                    end
+                end)
+            end
+        end
+        scanSignal(RunService.RenderStepped, true)
+        pcall(function() if RunService.PreRender then scanSignal(RunService.PreRender, true) end end)
+        scanSignal(RunService.Heartbeat, false)
+        scanSignal(RunService.Stepped, false)
+    end
+
+    local PS99_EXACT_FX_REMOTES = {
+        ["TNT_Animate"] = true, ["Pets_ReplicateChanges"] = true, ["Breakables_UpdatePets"] = true,
+        ["Breakables_Bonus"] = true, ["Breakables_DestroyEffect"] = true, ["Enchant_Equip_Animation"] = true,
+        ["Fruits: Activated"] = true, ["Potions: Activated"] = true, ["Potions: Particles"] = true,
+        ["New Machine VFX"] = true, ["Magic Orbs: Fire"] = true, ["Lootbags_Effect"] = true,
+        ["Gold Machine: Activate"] = true, ["Rainbow Machine: Activate"] = true, ["Eggs_PlayOpenAnimation"] = true,
+    }
+    local function SHARED_FX_NOOP() end
+    local function muteVisualRemoteListeners()
+        if not getconnections or not isPs99Game() then return end
+        pcall(function()
+            local net = ReplicatedStorage:FindFirstChild("Network")
+            if not net then return end
+            for _, inst in ipairs(net:GetDescendants()) do
+                if (inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent")) and PS99_EXACT_FX_REMOTES[inst.Name] then
+                    local okC, conns = pcall(getconnections, inst.OnClientEvent)
+                    if okC and conns then
+                        for _, c in ipairs(conns) do
+                            pcall(function()
+                                if c and c.Enabled and c.Function ~= SHARED_FX_NOOP then
+                                    c:Disable()
+                                end
+                            end)
+                        end
+                    end
+                end
+            end
+        end)
+    end
+
+    local function stripLightingAndTerrain()
+        pcall(function()
+            local lib = ReplicatedStorage:FindFirstChild("Library")
+            local varsInst = lib and (lib:FindFirstChild("Variables") or (lib:FindFirstChild("Client") and lib.Client:FindFirstChild("Variables")))
+            if varsInst and varsInst:IsA("ModuleScript") then
+                local okV, vars = pcall(require, varsInst)
+                if okV and type(vars) == "table" then vars.PotatoMode = true end
+            end
+        end)
+        pcall(function()
+            Lighting.GlobalShadows = false
+            Lighting.FogEnd = 9e9
+            Lighting.Brightness = 0
+            for _, c in ipairs(Lighting:GetChildren()) do
+                if c:IsA("PostEffect") then pcall(function() c.Enabled = false end)
+                elseif c:IsA("Atmosphere") then pcall(function() c.Density = 0; c.Haze = 0 end)
+                elseif c:IsA("Clouds") then pcall(function() c.Enabled = false; c.Cover = 0 end)
+                elseif c:IsA("Sky") then
+                    pcall(function()
+                        c.SkyboxBk = ""; c.SkyboxDn = ""; c.SkyboxFt = ""
+                        c.SkyboxLf = ""; c.SkyboxRt = ""; c.SkyboxUp = ""
+                        c.SunTextureId = ""; c.MoonTextureId = ""; c.StarCount = 0
+                    end)
+                end
+            end
+        end)
+        pcall(function()
+            local ter = Workspace:FindFirstChildOfClass("Terrain")
+            if ter then
+                ter.WaterWaveSize = 0; ter.WaterWaveSpeed = 0
+                ter.WaterReflectance = 0; ter.WaterTransparency = 1
+                pcall(function() ter.Decoration = false end)
+            end
+        end)
+    end
+
+    local function stripInstance(inst)
+        if not inst then return end
+        local cls = inst.ClassName
+        if cls == "ParticleEmitter" or cls == "Trail" or cls == "Beam" or cls == "Fire" or cls == "Smoke" or cls == "Sparkles" then
+            pcall(function() inst.Enabled = false end)
+        elseif cls == "PointLight" or cls == "SpotLight" or cls == "SurfaceLight" or cls == "Highlight" then
+            pcall(function() inst.Enabled = false end)
+        elseif cls == "Decal" or cls == "Texture" then
+            pcall(function() inst.Transparency = 1; inst.Texture = "" end)
+        elseif cls == "Sound" then
+            pcall(function()
+                inst.Volume = 0
+                if inst.Looped then inst.Looped = false; inst:Stop(); inst.SoundId = "" end
+            end)
+        elseif cls == "BillboardGui" or cls == "SurfaceGui" then
+            pcall(function() inst.Enabled = false end)
+        elseif cls == "MeshPart" then
+            pcall(function()
+                inst.Material = Enum.Material.SmoothPlastic
+                inst.CastShadow = false
+                inst.Reflectance = 0
+                inst.TextureID = ""
+            end)
+        elseif inst:IsA("BasePart") then
+            pcall(function()
+                inst.Material = Enum.Material.SmoothPlastic
+                inst.CastShadow = false
+                inst.Reflectance = 0
+            end)
+        end
+    end
+
+    local function mutePlayerGuiViewports()
+        pcall(function()
+            local pg = lp:FindFirstChildOfClass("PlayerGui")
+            if not pg then return end
+            for _, sg in ipairs(pg:GetChildren()) do
+                if sg:IsA("ScreenGui") and not isProtectedGui(sg) then
+                    if DISABLE_3D_RENDER and sg.Enabled then
+                        pcall(function() sg.Enabled = false end)
+                    end
+                    for _, d in ipairs(sg:GetDescendants()) do
+                        local c = d.ClassName
+                        if c == "ViewportFrame" or c == "VideoFrame" then
+                            pcall(function() d.Visible = false end)
+                        elseif c == "ImageLabel" or c == "ImageButton" then
+                            pcall(function() d.Image = "" end)
+                        elseif c == "UIGradient" or c == "UIStroke" then
+                            pcall(function() d.Enabled = false end)
+                        end
+                    end
+                end
+            end
+        end)
+    end
+
+    local function syncNo3dBackdrop()
+        pcall(function()
+            local pg = lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 5)
+            if not pg then return end
+            local existing = pg:FindFirstChild("XuantamNo3dBackdrop")
+            if existing then
+                existing.Enabled = true
+                return
+            end
+            local sg = Instance.new("ScreenGui")
+            sg.Name = "XuantamNo3dBackdrop"
+            sg.DisplayOrder = -2147483648
+            sg.IgnoreGuiInset = true
+            sg.ResetOnSpawn = false
+            sg.Enabled = true
+            local fr = Instance.new("Frame")
+            fr.Name = "Backdrop"
+            fr.Size = UDim2.fromScale(1, 1)
+            fr.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+            fr.BorderSizePixel = 0
+            fr.Parent = sg
+            sg.Parent = pg
+        end)
+    end
+
+    -- Anti-AFK 20 phút chống văng Error 278
     pcall(function()
         local vu = game:GetService("VirtualUser")
         if vu then
@@ -298,57 +970,38 @@ task.spawn(function()
         end
     end)
 
-    -- Nền đen nhẹ tiết kiệm GPU khi tắt Render3D
-    pcall(function()
-        local pg = lp:WaitForChild("PlayerGui", 10)
-        if pg and not pg:FindFirstChild("XuantamBlackScreen") then
-            local sg = Instance.new("ScreenGui")
-            sg.Name = "XuantamBlackScreen"
-            sg.DisplayOrder = -2147483648
-            sg.IgnoreGuiInset = true
-            sg.ResetOnSpawn = false
-            local fr = Instance.new("Frame")
-            fr.Size = UDim2.fromScale(1, 1)
-            fr.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-            fr.BorderSizePixel = 0
-            fr.Parent = sg
-            sg.Parent = pg
-        end
-    end)
-
-    local function stripInst(inst)
-        if not inst then return end
-        local cls = inst.ClassName
-        if cls == "ParticleEmitter" or cls == "Trail" or cls == "Beam" or cls == "Fire" or cls == "Smoke" or cls == "Sparkles" then
-            pcall(function() inst.Enabled = false end)
-        elseif cls == "PointLight" or cls == "SpotLight" or cls == "SurfaceLight" or cls == "Highlight" then
-            pcall(function() inst.Enabled = false end)
-        elseif cls == "Decal" or cls == "Texture" then
-            pcall(function() inst.Transparency = 1 end)
-        elseif cls == "Sound" then
-            pcall(function() inst.Volume = 0 end)
-        elseif inst:IsA("BasePart") then
-            pcall(function()
-                inst.Material = Enum.Material.SmoothPlastic
-                inst.CastShadow = false
-                inst.Reflectance = 0
-            end)
-        end
-    end
+    syncNo3dBackdrop()
+    stripLightingAndTerrain()
+    mutePlayerGuiViewports()
+    pruneVisualRenderLoops()
+    muteVisualRemoteListeners()
 
     for i, d in ipairs(Workspace:GetDescendants()) do
-        stripInst(d)
-        if i % 300 == 0 then task.wait() end
+        stripInstance(d)
+        if i % 250 == 0 then task.wait() end
     end
 
     Workspace.DescendantAdded:Connect(function(inst)
-        stripInst(inst)
+        if isCurrentRun() then stripInstance(inst) end
     end)
 
-    while true do
+    pcall(function()
+        local pg = lp:FindFirstChildOfClass("PlayerGui")
+        if pg then
+            pg.ChildAdded:Connect(function(sg)
+                if isCurrentRun() and sg:IsA("ScreenGui") and not isProtectedGui(sg) then
+                    pcall(function() sg.Enabled = false end)
+                end
+            end)
+        end
+    end)
+
+    while isCurrentRun() do
         task.wait(15)
-        applyCaps()
-        pcall(function() RunService:Set3dRenderingEnabled(not DISABLE_3D_RENDER) end)
+        applyEngineCaps()
+        mutePlayerGuiViewports()
+        pruneVisualRenderLoops()
+        reapplyDynamicFastFlags()
     end
 end)
 """
@@ -376,7 +1029,7 @@ def ensure_storage():
         save_json(PACKAGES_FILE, {})
     if not os.path.exists(ACCOUNTS_POOL_FILE):
         with open(ACCOUNTS_POOL_FILE, "w", encoding="utf-8") as f:
-            f.write("# Dán mỗi dòng 1 cookie .ROBLOSECURITY vào đây để tự động đổi acc khi bị khóa/ban\n")
+            f.write("# Dán mỗi dòng 1 cookie .ROBLOSECURITY vào đây\n")
     if not os.path.exists(CUSTOM_ACCOUNTS_FILE):
         save_json(CUSTOM_ACCOUNTS_FILE, {})
 
@@ -400,7 +1053,6 @@ def save_json(path, data):
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 
-# ==================== TIỆN ÍCH SHELL / ROOT ====================
 def run_cmd(cmd, timeout=15):
     try:
         res = subprocess.run(
@@ -424,6 +1076,45 @@ def format_status_bool(val):
     return f"{GREEN}Enable{RESET}" if val else f"{YELLOW}Disable{RESET}"
 
 
+# ==================== ĐO CPU & RAM THỰC TẾ CỦA VM (KHÔNG BỊ LỖI 100% HOST LOADAVG) ====================
+_PREV_CPU_STAT = None
+
+
+def get_cpu_ram_usage():
+    global _PREV_CPU_STAT
+    cpu_pct = 0.0
+    ram_pct = 0.0
+    try:
+        with open("/proc/stat", "r") as f:
+            parts = f.readline().split()
+        if len(parts) >= 5 and parts[0] == "cpu":
+            vals = [int(x) for x in parts[1:8]]
+            total = sum(vals)
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            if _PREV_CPU_STAT is not None:
+                dt_total = max(1, total - _PREV_CPU_STAT[0])
+                dt_idle = max(0, idle - _PREV_CPU_STAT[1])
+                cpu_pct = max(0.0, min(100.0, ((dt_total - dt_idle) / dt_total) * 100.0))
+            _PREV_CPU_STAT = (total, idle)
+    except Exception:
+        pass
+
+    try:
+        with open("/proc/meminfo", "r") as f:
+            mem_total = 0
+            mem_avail = 0
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_avail = int(line.split()[1])
+            if mem_total > 0:
+                ram_pct = ((mem_total - mem_avail) / mem_total) * 100.0
+    except Exception:
+        pass
+    return cpu_pct, ram_pct
+
+
 def print_status_header(cfg, show_sys_stats=False):
     print(f"{GREEN}Check executor method{RESET}")
     print(f"{GREEN}Change accounts: {format_status_bool(cfg.get('change_accounts'))}")
@@ -438,40 +1129,8 @@ def print_status_header(cfg, show_sys_stats=False):
         print(f"          {WHITE}CPU: {CYAN}{cpu_pct:.2f}%{WHITE} / RAM: {CYAN}{ram_pct:.1f}%{RESET}")
 
 
-def get_cpu_ram_usage():
-    cpu_pct = 0.0
-    ram_pct = 0.0
-    try:
-        with open("/proc/meminfo", "r") as f:
-            mem_total = 0
-            mem_avail = 0
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    mem_total = int(line.split()[1])
-                elif line.startswith("MemAvailable:"):
-                    mem_avail = int(line.split()[1])
-            if mem_total > 0:
-                ram_pct = ((mem_total - mem_avail) / mem_total) * 100.0
-    except Exception:
-        pass
-    try:
-        with open("/proc/loadavg", "r") as f:
-            load1 = float(f.read().split()[0])
-            cores = os.cpu_count() or 4
-            cpu_pct = min(100.0, (load1 / cores) * 100.0)
-    except Exception:
-        pass
-    return cpu_pct, ram_pct
-
-
 # ==================== NHẬN DIỆN TẤT CẢ ROBLOX CLONE ====================
 def find_all_roblox_packages():
-    """
-    Quét toàn bộ hệ thống Android để tìm:
-    1. Bản gốc: com.roblox.client
-    2. Tất cả bản clone phổ biến: com.roblox.clien1..99, com.roblox.client1..99, com.roblox.vng, com.delta.roblox...
-    3. Mọi bản clone đổi tên gói tùy ý (App Cloner / Dual Space / Island) có chứa libroblox.so hoặc app_webview Roblox.
-    """
     found = set()
     rc, out, _ = run_cmd("pm list packages")
     if rc == 0 and out:
@@ -483,7 +1142,6 @@ def find_all_roblox_packages():
             if "roblox" in low or "rblx" in low:
                 found.add(pkg)
 
-    # Quét thêm trong /data/data/ để bắt cả các bản clone đổi tên gói không có chữ 'roblox'
     if os.path.isdir("/data/data"):
         try:
             for pkg in os.listdir("/data/data"):
@@ -513,9 +1171,8 @@ def find_all_roblox_packages():
 
 
 def get_package_uid_gid(pkg):
-    p_dir = f"/data/data/{pkg}"
     try:
-        st = os.stat(p_dir)
+        st = os.stat(f"/data/data/{pkg}")
         return st.st_uid, st.st_gid
     except Exception:
         return None, None
@@ -553,14 +1210,12 @@ def extract_cookie_from_package(pkg):
             conn = sqlite3.connect(tmp_db)
             cur = conn.cursor()
             cur.execute(
-                "SELECT value, encrypted_value FROM cookies WHERE host_key LIKE '%roblox.com%' AND name = '.ROBLOSECURITY' LIMIT 1"
+                "SELECT value FROM cookies WHERE host_key LIKE '%roblox.com%' AND name = '.ROBLOSECURITY' LIMIT 1"
             )
             row = cur.fetchone()
             conn.close()
-            if row:
-                val, enc = row[0], row[1]
-                if val and isinstance(val, str) and len(val) > 30:
-                    return val.strip()
+            if row and row[0] and len(str(row[0])) > 30:
+                return str(row[0]).strip()
         except Exception:
             pass
         finally:
@@ -573,12 +1228,10 @@ def extract_cookie_from_package(pkg):
 
 
 def get_username_from_package(pkg):
-    # Đọc tên tài khoản từ file local appStorage.json của Roblox (không cần mạng)
-    storage_candidates = [
+    for path in [
         f"/data/data/{pkg}/files/appData/LocalStorage/appStorage.json",
         f"/storage/emulated/0/Android/data/{pkg}/files/appData/LocalStorage/appStorage.json",
-    ]
-    for path in storage_candidates:
+    ]:
         if os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8", errors="ignore") as f:
@@ -614,7 +1267,6 @@ def inject_cookie_to_package(pkg, cookie_val):
             db_path = candidate
             break
 
-    # Nếu clone mới cài chưa từng mở (chưa có file Cookies), mở sơ 6s để Android tạo DB WebView
     if not db_path:
         run_cmd(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
         time.sleep(6.0)
@@ -628,7 +1280,6 @@ def inject_cookie_to_package(pkg, cookie_val):
     if not db_path:
         return False, f"Không tìm thấy WebView Cookies DB cho {pkg}"
 
-    # Xóa file WAL/SHM cũ tránh xung đột SQLite
     for suffix in ["-wal", "-shm", "-journal"]:
         if os.path.exists(db_path + suffix):
             try:
@@ -646,7 +1297,6 @@ def inject_cookie_to_package(pkg, cookie_val):
             return False, "Bảng cookies chưa được khởi tạo"
 
         cur.execute("DELETE FROM cookies WHERE host_key LIKE '%roblox.com%' AND name = '.ROBLOSECURITY'")
-
         now_webkit = int((time.time() + 11644473600) * 1_000_000)
         exp_webkit = now_webkit + (10 * 365 * 24 * 3600 * 1_000_000)
 
@@ -687,13 +1337,9 @@ def inject_cookie_to_package(pkg, cookie_val):
 
 
 # ==================== EXECUTOR & BRIDGE AUTO-DEPLOY (ALL CLONES) ====================
-def find_all_executor_autoexec_dirs(packages, delta_mode="auto"):
-    """
-    Tìm tất cả thư mục autoexec của Delta, Codex, Arceus X, Fluxus, Hydrogen, VegaX, Krnl...
-    trên cả bộ nhớ chung (/storage/emulated/0) lẫn từng thư mục dữ liệu riêng của từng clone.
-    """
+def find_all_executor_autoexec_dirs(packages):
     dirs = set()
-    global_roots = [
+    for g in [
         "/storage/emulated/0/Delta/Autoexecute",
         "/storage/emulated/0/Codex/Autoexec",
         "/storage/emulated/0/Arceus X/Autoexec",
@@ -702,10 +1348,8 @@ def find_all_executor_autoexec_dirs(packages, delta_mode="auto"):
         "/storage/emulated/0/VegaX/Autoexec",
         "/storage/emulated/0/Cryptic/Autoexec",
         "/storage/emulated/0/Krnl/autoexec",
-    ]
-    for g in global_roots:
-        parent = os.path.dirname(g)
-        if os.path.isdir(parent):
+    ]:
+        if os.path.isdir(os.path.dirname(g)):
             os.makedirs(g, exist_ok=True)
             dirs.add(g)
 
@@ -734,7 +1378,7 @@ def find_all_executor_autoexec_dirs(packages, delta_mode="auto"):
 
 
 def deploy_local_lua_scripts(packages, cfg):
-    autoexec_dirs = find_all_executor_autoexec_dirs(packages, cfg.get("auto_delta_mode", "auto"))
+    autoexec_dirs = find_all_executor_autoexec_dirs(packages)
     deployed = 0
     for d in autoexec_dirs:
         try:
@@ -756,7 +1400,6 @@ def deploy_local_lua_scripts(packages, cfg):
 
 
 def read_local_heartbeats(packages):
-    """Đọc file heartbeat.json cục bộ từ workspace của tất cả executor/clone."""
     hb_by_uid = {}
     hb_by_uname = {}
     search_roots = [
@@ -803,38 +1446,30 @@ def read_local_heartbeats(packages):
     return hb_by_uid, hb_by_uname
 
 
-# ==================== PHÂN TÍCH LINK SERVER & MỞ TAB ROBLOX ====================
 def parse_server_link_to_uri(raw_link):
     raw_link = (raw_link or "").strip()
     if not raw_link:
         return "roblox://"
-
     if raw_link.startswith("roblox://"):
         return raw_link
-
     if raw_link.isdigit():
         return f"roblox://placeId={raw_link}"
-
-    # Link share mới: https://www.roblox.com/share?code=xxx&type=Server
     m_share = re.search(r"roblox\.com/share\?code=([a-zA-Z0-9_-]+)", raw_link)
     if m_share:
-        code = m_share.group(1)
-        return f"roblox://navigation/share_links?code={code}&type=Server"
-
-    # Link chuẩn: https://www.roblox.com/games/8737899170/...?privateServerLinkCode=12345
+        return f"roblox://navigation/share_links?code={m_share.group(1)}&type=Server"
     m_place = re.search(r"roblox\.com/games/(\d+)", raw_link)
     m_code = re.search(r"privateServerLinkCode=([a-zA-Z0-9_-]+)", raw_link)
     if m_place and m_code:
         return f"roblox://placeId={m_place.group(1)}&linkCode={m_code.group(1)}"
     if m_place:
         return f"roblox://placeId={m_place.group(1)}"
-
     return raw_link
 
 
 def launch_roblox_package(pkg, server_link, use_bypass=False):
+    # Xóa sạch logcat cũ trước khi mở tab mới để tránh đọc nhầm log cũ
+    run_cmd("logcat -c", timeout=3)
     if use_bypass:
-        # Dọn cache rác & reset crash flag trước khi vào game (Bypass 268/279/773)
         for cache_sub in [
             f"/data/data/{pkg}/cache",
             f"/data/data/{pkg}/code_cache",
@@ -846,7 +1481,6 @@ def launch_roblox_package(pkg, server_link, use_bypass=False):
         fix_permissions(pkg, f"/data/data/{pkg}")
 
     uri = parse_server_link_to_uri(server_link)
-    # Gắn thẳng -p <pkg> để Android mở đúng bản clone đó, không hiện bảng chọn app
     cmd = (
         f'am start -n {pkg}/com.roblox.client.ActivityProtocolLaunch '
         f'-a android.intent.action.VIEW -d "{uri}" '
@@ -854,7 +1488,6 @@ def launch_roblox_package(pkg, server_link, use_bypass=False):
     )
     rc, _, _ = run_cmd(cmd)
     if rc != 0:
-        # Fallback cho các bản clone đổi tên Activity chính
         cmd_fb = f'am start -a android.intent.action.VIEW -d "{uri}" -p {pkg}'
         rc2, _, _ = run_cmd(cmd_fb)
         if rc2 != 0:
@@ -862,16 +1495,16 @@ def launch_roblox_package(pkg, server_link, use_bypass=False):
 
 
 def check_logcat_security_locks(pid):
-    """Kiểm tra cục bộ logcat của tiến trình xem có dính Captcha hoặc Face ID không (không gửi ra ngoài)."""
+    """Chỉ kiểm tra URL xác minh thực sự (không bắt nhầm tên thư viện SDK khi khởi động)."""
     if not pid:
         return None
-    rc, out, _ = run_cmd(f"logcat -d -t 150 --pid={pid}", timeout=5)
+    rc, out, _ = run_cmd(f"logcat -d -t 80 --pid={pid}", timeout=4)
     if rc != 0 or not out:
         return None
     low = out.lower()
-    if any(k in low for k in ["withpersona", "persona", "age verification", "face_id", "faceid"]):
+    if any(k in low for k in ["withpersona.com/verify", "persona.com/verify", "age-verification/start"]):
         return "FACE_ID"
-    if any(k in low for k in ["arkoselabs", "funcaptcha", "enforcement.roblox.com", "captcha"]):
+    if any(k in low for k in ["arkoselabs.com/fc/", "funcaptcha.com/fc/"]):
         return "CAPTCHA"
     return None
 
@@ -892,7 +1525,8 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
 
     print(f"{GREEN}Opening all packages to refresh login files...{RESET}")
     deployed_cnt = deploy_local_lua_scripts(list(selected.keys()), cfg)
-    print(f"{CYAN}[XUANTAM REJON] Deployed local bridge & anti-lag scripts to {deployed_cnt} executor folder(s).{RESET}")
+    print(f"{CYAN}[XUANTAM REJON] Deployed Peak Headless v8.3 & Bridge to {deployed_cnt} executor folder(s).{RESET}")
+    get_cpu_ram_usage()  # Khởi tạo mốc đo CPU đầu tiên
     time.sleep(1.0)
 
     pkg_list = list(selected.keys())
@@ -910,6 +1544,7 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
             "launch_at": now + (idx * stagger_sec),
             "launched_ts": 0.0,
             "last_force_ts": now,
+            "last_sec_check": 0.0,
             "exec_warned": False,
         }
 
@@ -918,7 +1553,7 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
     def push_event(msg):
         ts_str = datetime.now().strftime("%H:%M:%S")
         event_logs.append(f"[{ts_str}] {msg}")
-        if len(event_logs) > 14:
+        if len(event_logs) > 12:
             event_logs.pop(0)
 
     if cfg.get("change_acc_captcha_lock"):
@@ -934,13 +1569,11 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
                 link = selected.get(pkg, "")
                 pid = get_package_pid(pkg)
 
-                # Refresh username/uid nếu trước đó chưa đọc được
                 if st["username"] == "Unknown":
                     u, i = get_username_from_package(pkg)
                     if u != "Unknown":
                         st["username"], st["uid"] = u, i
 
-                # Kiểm tra Force Rejoin định kỳ (nếu > 0 phút)
                 if force_interval_min > 0 and st["launched_ts"] > 0:
                     if (now - st["last_force_ts"]) >= (force_interval_min * 60):
                         st["last_force_ts"] = now
@@ -952,7 +1585,6 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
                         st["launched_ts"] = 0
                         continue
 
-                # Đang chờ tới lượt mở tab (tránh nghẽn RAM Redfinger)
                 if st["launched_ts"] == 0:
                     rem = int(st["launch_at"] - now)
                     if rem > 0:
@@ -965,7 +1597,6 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
                         st["exec_warned"] = False
                         continue
 
-                # Kiểm tra tiến trình còn sống không
                 if not pid:
                     if (now - st["launched_ts"]) > 8:
                         st["status"] = f"{RED}Closed/Crashed -> Rejoining{RESET}"
@@ -974,8 +1605,9 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
                         st["launched_ts"] = 0
                     continue
 
-                # Kiểm tra Face ID / Captcha Lock cục bộ
-                if cfg.get("change_acc_face_id") or cfg.get("change_acc_captcha_lock"):
+                # Chỉ quét logcat 30 giây/lần để tiết kiệm CPU
+                if (cfg.get("change_acc_face_id") or cfg.get("change_acc_captcha_lock")) and (now - st["last_sec_check"]) >= 30:
+                    st["last_sec_check"] = now
                     lock_type = check_logcat_security_locks(pid)
                     if lock_type == "FACE_ID" and cfg.get("change_acc_face_id"):
                         st["status"] = f"{RED}Face ID Lock Detected!{RESET}"
@@ -994,7 +1626,6 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
                             st["launched_ts"] = 0
                         continue
 
-                # Đối chiếu Heartbeat từ Bridge Lua nội bộ
                 hb = hb_uid.get(st["uid"]) or hb_uname.get(st["username"].lower())
                 if hb:
                     hb_age = now - float(hb.get("ts", 0))
@@ -1030,7 +1661,6 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
                             f"{YELLOW}Executor did not load within {check_ui_timeout} seconds for {target_id}{RESET}"
                         )
 
-            # Vẽ giao diện Dashboard giống hệt Ảnh 3
             clear_screen()
             print(BANNER_ART)
             print_status_header(cfg, show_sys_stats=True)
@@ -1043,7 +1673,6 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
                 p_disp = (pkg[:20] + "..") if len(pkg) > 22 else pkg
                 u_disp = mask_username(st["username"])
                 s_disp = st["status"]
-                # Bù độ dài mã màu ANSI để căn thẳng cột
                 ansi_len = len(re.sub(r"\033\[[0-9;]*m", "", s_disp))
                 pad = max(0, 32 - ansi_len)
                 print(f"{PURPLE}| {CYAN}{p_disp:<22}{PURPLE} | {GREEN}{u_disp:<13}{PURPLE} | {s_disp}{' ' * pad}{PURPLE} |{RESET}")
@@ -1053,14 +1682,13 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
             for ev in event_logs[-10:]:
                 print(f"  {ev}")
 
-            time.sleep(3.0)
+            time.sleep(4.0)
     except KeyboardInterrupt:
         print(f"\n{YELLOW}[!] Đã dừng Auto Rejoin, quay về Menu chính...{RESET}")
         time.sleep(1.0)
 
 
 def rotate_account_cookie(pkg, cfg, log_fn):
-    """Đổi cookie tự động từ pool cục bộ nếu bật Change accounts."""
     cookies = []
     if cfg.get("change_accounts_custom"):
         custom_map = load_json(CUSTOM_ACCOUNTS_FILE, {})
@@ -1145,7 +1773,7 @@ def menu_4_list_selected():
         print(f"  {YELLOW}(Trống - Hãy dùng mục 3 hoặc 5 để thêm){RESET}")
     else:
         for i, (pkg, link) in enumerate(selected.items(), 1):
-            uname, uid = get_username_from_package(pkg)
+            uname, _ = get_username_from_package(pkg)
             short_link = (link[:42] + "...") if len(link) > 45 else (link or "(Trang chủ)")
             print(f"  {GREEN}{i:2d}.{RESET} {WHITE}{pkg:<25}{RESET} | {CYAN}{uname:<15}{RESET} | {GRAY}{short_link}{RESET}")
     input(f"\n{WHITE}Nhấn Enter để quay lại Menu...{RESET}")
@@ -1201,7 +1829,7 @@ def menu_7_login_via_cookie():
     for i, p in enumerate(pkgs, 1):
         uname, _ = get_username_from_package(p)
         print(f"  {GREEN}{i:2d}.{RESET} {WHITE}{p:<28}{RESET} {GRAY}({uname}){RESET}")
-    print(f"  {YELLOW} 0.{RESET} Nạp hàng loạt từ file {CYAN}{ACCOUNTS_POOL_FILE}{RESET} (mỗi dòng 1 cookie -> 1 clone)")
+    print(f"  {YELLOW} 0.{RESET} Nạp hàng loạt từ file {CYAN}{ACCOUNTS_POOL_FILE}{RESET}")
 
     choice = input(f"\n{WHITE}Chọn số thứ tự package (hoặc 0 để nạp hàng loạt): {RESET}").strip()
     if choice == "0":
@@ -1217,8 +1845,7 @@ def menu_7_login_via_cookie():
             return
         for pkg, ck in zip(pkgs, cookies):
             ok, msg = inject_cookie_to_package(pkg, ck)
-            color = GREEN if ok else RED
-            print(f"  {color}[{pkg}] {msg}{RESET}")
+            print(f"  {GREEN if ok else RED}[{pkg}] {msg}{RESET}")
         input("\nNhấn Enter để quay lại...")
         return
 
@@ -1226,8 +1853,7 @@ def menu_7_login_via_cookie():
         target_pkg = pkgs[int(choice) - 1]
         ck = input(f"{WHITE}Dán cookie .ROBLOSECURITY cho {CYAN}{target_pkg}{WHITE}: {RESET}").strip()
         ok, msg = inject_cookie_to_package(target_pkg, ck)
-        color = GREEN if ok else RED
-        print(f"{color}[{target_pkg}] {msg}{RESET}")
+        print(f"{GREEN if ok else RED}[{target_pkg}] {msg}{RESET}")
         time.sleep(1.5)
 
 
@@ -1263,7 +1889,7 @@ def menu_8_logout_roblox():
 def menu_9_fix_login_cookie():
     pkgs = find_all_roblox_packages()
     if len(pkgs) < 2:
-        print(f"{RED}[!] Cần ít nhất 2 bản Roblox/Clone trên máy để sao chép phiên đăng nhập!{RESET}")
+        print(f"{RED}[!] Cần ít nhất 2 bản Roblox/Clone trên máy!{RESET}")
         time.sleep(1.5)
         return
 
@@ -1460,10 +2086,8 @@ def menu_13_configuration(cfg):
         save_json(CONFIG_FILE, cfg)
 
 
-# ==================== MENU CHÍNH GIỐNG HỆT ẢNH 2 ====================
 def main_menu():
     if os.geteuid() != 0:
-        print(f"{YELLOW}[!] Cảnh báo: Bạn chưa chạy bằng quyền Root (su). Đang tự động nâng quyền...{RESET}")
         os.execvp("su", ["su", "-c", f"python3 {os.path.abspath(__file__)}"])
 
     ensure_storage()
@@ -1536,3 +2160,5 @@ def main_menu():
 
 if __name__ == "__main__":
     main_menu()
+EOF
+su -c "export PATH=\$PATH:/data/data/com.termux/files/usr/bin && export TERM=xterm-256color && export TMPDIR=/data/data/com.termux/files/usr/tmp && export LD_LIBRARY_PATH=/data/data/com.termux/files/usr/lib && cd /storage/emulated/0/Download && python3 /data/data/com.termux/files/home/xuantam_rejoin.py"
