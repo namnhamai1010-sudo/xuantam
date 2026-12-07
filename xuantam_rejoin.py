@@ -1,8 +1,8 @@
-cat << 'EOF' > /data/data/com.termux/files/home/xuantam_rejoin.py
+cat << 'XUANTAM_EOF' > /data/data/com.termux/files/home/xuantam_rejoin.py
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-XUANTAM REJON - Multi-Clone Roblox Auto Rejoin & Manager (Crash-Free + Auto PS99 ID 8737899170)
+XUANTAM REJON - Multi-Clone Roblox Auto Rejoin (Zero-Crash + Auto PS99 8737899170)
 """
 
 import os
@@ -18,7 +18,6 @@ import subprocess
 import urllib.request
 from datetime import datetime
 
-# ==================== CẤU HÌNH ĐƯỜNG DẪN & MẶC ĐỊNH PS99 ====================
 PS99_PLACE_ID = "8737899170"
 BASE_DIR = "/storage/emulated/0/Download/XUANTAM_REJON"
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -27,7 +26,6 @@ ACCOUNTS_POOL_FILE = os.path.join(BASE_DIR, "accounts_pool.txt")
 CUSTOM_ACCOUNTS_FILE = os.path.join(BASE_DIR, "custom_accounts.json")
 EXPORT_COOKIES_FILE = "/storage/emulated/0/Download/xuantam_exported_cookies.txt"
 
-# ==================== MÀU SẮC ANSI ====================
 RESET = "\033[0m"
 BOLD = "\033[1m"
 CYAN = "\033[96m"
@@ -54,9 +52,8 @@ BANNER_ART = f"""{BLUE}{BOLD}
           ╚═╝  ╚═╝╚══════╝ ╚════╝  ╚═════╝ ╚═╝  ╚═══╝{RESET}
 """
 
-# ==================== 1. LUA BRIDGE CỤC BỘ (100% OFFLINE) ====================
-LUA_BRIDGE_SCRIPT = r"""-- XUANTAM REJON: Local Heartbeat Bridge (Crash-Free)
-local BRIDGE_VER = 14
+LUA_BRIDGE_SCRIPT = r"""-- XUANTAM REJON: Local Heartbeat Bridge
+local BRIDGE_VER = 15
 if getgenv and getgenv().__XUANTAM_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then getgenv().__XUANTAM_BRIDGE_VER = BRIDGE_VER end
 
@@ -103,9 +100,7 @@ task.spawn(function()
                 errCode = ec.Value
             end
         end)
-        if errCode > 0 then
-            return tostring(errCode), true
-        end
+        if errCode > 0 then return tostring(errCode), true end
         local promptErr = ""
         local hasPrompt = false
         pcall(function()
@@ -118,10 +113,7 @@ task.spawn(function()
                 for _, d in ipairs(ep:GetDescendants()) do
                     if d:IsA("TextLabel") and type(d.Text) == "string" and d.Text ~= "" then
                         local hit = string.match(d.Text, "Error Code:%s*(%d+)") or string.match(d.Text, "%((%d%d%d)%)")
-                        if hit then
-                            promptErr = hit
-                            break
-                        end
+                        if hit then promptErr = hit; break end
                     end
                 end
                 if promptErr == "" then promptErr = "PROMPT" end
@@ -163,7 +155,6 @@ task.spawn(function()
 end)
 """
 
-# ==================== 2. LUA OVERLAY TÊN TÀI KHOẢN ====================
 LUA_TABNAME_SCRIPT = r"""-- XUANTAM REJON: Account Overlay Label
 if getgenv and getgenv().__XUANTAM_TAB_OVERLAY then return end
 if getgenv then getgenv().__XUANTAM_TAB_OVERLAY = true end
@@ -209,21 +200,16 @@ task.spawn(function()
 end)
 """
 
-# ==================== 3. LUA ANTI-LAG AN TOÀN (KHÔNG SETFFLAG GÂY CRASH) ====================
-LUA_HEADLESS_SCRIPT = r"""-- XUANTAM REJON: Safe Headless Anti-Lag (Zero Crash on Delta Android)
-local SAFE_HL_VER = "xuantam_safe_hl_v2"
-if getgenv and getgenv().__XUANTAM_SAFE_HL == SAFE_HL_VER then return end
-if getgenv then getgenv().__XUANTAM_SAFE_HL = SAFE_HL_VER end
+LUA_HEADLESS_SCRIPT = r"""-- XUANTAM REJON: Ultra-Safe Anti-Lag (No FFlags / No Native GPU Crash)
+local SAFE_VER = "xuantam_zerocrash_v3"
+if getgenv and getgenv().__XUANTAM_SAFE_HL == SAFE_VER then return end
+if getgenv then getgenv().__XUANTAM_SAFE_HL = SAFE_VER end
 
 task.spawn(function()
-    if not game:IsLoaded() then
-        game.Loaded:Wait()
-    end
-    -- Đợi 5s cho Delta & PS99 khởi tạo xong hoàn toàn trước khi tắt 3D tránh văng app
-    task.wait(5)
+    if not game:IsLoaded() then game.Loaded:Wait() end
+    task.wait(8)
 
     local Players = game:GetService("Players")
-    local RunService = game:GetService("RunService")
     local Lighting = game:GetService("Lighting")
     local Workspace = game:GetService("Workspace")
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -234,53 +220,23 @@ task.spawn(function()
         lp = Players.LocalPlayer
     end
 
-    -- 1. Khóa FPS & Giảm chất lượng đồ họa an toàn
-    if setfpscap then
-        pcall(setfpscap, 10)
-    end
-    pcall(function()
-        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
-    end)
+    if setfpscap then pcall(setfpscap, 10) end
+    pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
     pcall(function()
         local ugs = UserSettings():GetService("UserGameSettings")
         ugs.MasterVolume = 0
         ugs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
     end)
 
-    -- 2. Bật PotatoMode nội bộ của PS99 nếu có
     pcall(function()
         local lib = ReplicatedStorage:FindFirstChild("Library")
         local varsInst = lib and (lib:FindFirstChild("Variables") or (lib:FindFirstChild("Client") and lib.Client:FindFirstChild("Variables")))
         if varsInst and varsInst:IsA("ModuleScript") then
             local okV, vars = pcall(require, varsInst)
-            if okV and type(vars) == "table" then
-                vars.PotatoMode = true
-            end
+            if okV and type(vars) == "table" then vars.PotatoMode = true end
         end
     end)
 
-    -- 3. Tắt Render 3D & Tạo nền đen tiết kiệm GPU/RAM
-    pcall(function()
-        RunService:Set3dRenderingEnabled(false)
-    end)
-    pcall(function()
-        local pg = lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 10)
-        if pg and not pg:FindFirstChild("XuantamNo3dBackdrop") then
-            local sg = Instance.new("ScreenGui")
-            sg.Name = "XuantamNo3dBackdrop"
-            sg.DisplayOrder = -1000
-            sg.IgnoreGuiInset = true
-            sg.ResetOnSpawn = false
-            local fr = Instance.new("Frame")
-            fr.Size = UDim2.fromScale(1, 1)
-            fr.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-            fr.BorderSizePixel = 0
-            fr.Parent = sg
-            sg.Parent = pg
-        end
-    end)
-
-    -- 4. Tắt ánh sáng, bóng đổ, hiệu ứng môi trường
     pcall(function()
         Lighting.GlobalShadows = false
         Lighting.FogEnd = 9e9
@@ -292,7 +248,6 @@ task.spawn(function()
         end
     end)
 
-    -- 5. Anti-AFK 20 phút chống văng Error 278
     pcall(function()
         local vu = game:GetService("VirtualUser")
         if vu then
@@ -305,7 +260,6 @@ task.spawn(function()
         end
     end)
 
-    -- 6. Xóa hiệu ứng hạt, ánh sáng, decal, âm thanh thừa trong Workspace (chia nhỏ batch tránh đứng máy)
     local function stripInst(inst)
         if not inst then return end
         local cls = inst.ClassName
@@ -328,47 +282,20 @@ task.spawn(function()
 
     for i, d in ipairs(Workspace:GetDescendants()) do
         stripInst(d)
-        if i % 200 == 0 then task.wait() end
+        if i % 250 == 0 then task.wait() end
     end
 
     Workspace.DescendantAdded:Connect(function(inst)
         stripInst(inst)
     end)
 
-    -- 7. Ẩn các ScreenGui nặng của game (giữ lại Xuantam / Hub / Kaitun / Delta)
-    local function hideHeavyGuis()
-        pcall(function()
-            local pg = lp:FindFirstChildOfClass("PlayerGui")
-            if not pg then return end
-            for _, sg in ipairs(pg:GetChildren()) do
-                if sg:IsA("ScreenGui") then
-                    local low = string.lower(sg.Name)
-                    local keep = low:find("xuantam", 1, true)
-                        or low:find("kaitun", 1, true)
-                        or low:find("hub", 1, true)
-                        or low:find("delta", 1, true)
-                        or low:find("dashboard", 1, true)
-                    if not keep and sg.Enabled then
-                        pcall(function() sg.Enabled = false end)
-                    end
-                end
-            end
-        end)
-    end
-
-    task.wait(3)
-    hideHeavyGuis()
-
     while true do
-        task.wait(20)
+        task.wait(25)
         if setfpscap then pcall(setfpscap, 10) end
-        pcall(function() RunService:Set3dRenderingEnabled(false) end)
-        hideHeavyGuis()
     end
 end)
 """
 
-# ==================== QUẢN LÝ CẤU HÌNH ====================
 DEFAULT_CONFIG = {
     "check_executor_method": "bridge+ui",
     "change_accounts": False,
@@ -460,7 +387,6 @@ def get_cpu_ram_usage():
             _PREV_CPU_STAT = (total, idle)
     except Exception:
         pass
-
     try:
         with open("/proc/meminfo", "r") as f:
             mem_total = 0
@@ -491,7 +417,6 @@ def print_status_header(cfg, show_sys_stats=False):
         print(f"          {WHITE}CPU: {CYAN}{cpu_pct:.2f}%{WHITE} / RAM: {CYAN}{ram_pct:.1f}%{RESET}")
 
 
-# ==================== NHẬN DIỆN TẤT CẢ ROBLOX CLONE ====================
 def find_all_roblox_packages():
     found = set()
     rc, out, _ = run_cmd("pm list packages")
@@ -503,7 +428,6 @@ def find_all_roblox_packages():
             low = pkg.lower()
             if "roblox" in low or "rblx" in low:
                 found.add(pkg)
-
     if os.path.isdir("/data/data"):
         try:
             for pkg in os.listdir("/data/data"):
@@ -554,7 +478,6 @@ def get_package_pid(pkg):
     return None
 
 
-# ==================== QUẢN LÝ COOKIE & TÀI KHOẢN ====================
 def get_cookie_db_paths(pkg):
     return [
         f"/data/data/{pkg}/app_webview/Default/Cookies",
@@ -619,16 +542,13 @@ def inject_cookie_to_package(pkg, cookie_val):
     cookie_val = cookie_val.strip()
     if not cookie_val:
         return False, "Cookie trống"
-
     run_cmd(f"am force-stop {pkg}")
     time.sleep(0.5)
-
     db_path = None
     for candidate in get_cookie_db_paths(pkg):
         if os.path.exists(candidate):
             db_path = candidate
             break
-
     if not db_path:
         run_cmd(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
         time.sleep(6.0)
@@ -638,7 +558,6 @@ def inject_cookie_to_package(pkg, cookie_val):
             if os.path.exists(candidate):
                 db_path = candidate
                 break
-
     if not db_path:
         return False, f"Không tìm thấy WebView Cookies DB cho {pkg}"
 
@@ -648,7 +567,6 @@ def inject_cookie_to_package(pkg, cookie_val):
                 os.remove(db_path + suffix)
             except Exception:
                 pass
-
     try:
         conn = sqlite3.connect(db_path)
         cur = conn.cursor()
@@ -657,11 +575,9 @@ def inject_cookie_to_package(pkg, cookie_val):
         if not cols:
             conn.close()
             return False, "Bảng cookies chưa được khởi tạo"
-
         cur.execute("DELETE FROM cookies WHERE host_key LIKE '%roblox.com%' AND name = '.ROBLOSECURITY'")
         now_webkit = int((time.time() + 11644473600) * 1_000_000)
         exp_webkit = now_webkit + (10 * 365 * 24 * 3600 * 1_000_000)
-
         row_data = {
             "creation_utc": now_webkit,
             "host_key": ".roblox.com",
@@ -682,23 +598,19 @@ def inject_cookie_to_package(pkg, cookie_val):
             "source_port": 443,
             "last_update_utc": now_webkit,
         }
-
         insert_cols = [c for c in cols if c in row_data]
         placeholders = ", ".join(["?"] * len(insert_cols))
         col_names = ", ".join(insert_cols)
         values = [row_data[c] for c in insert_cols]
-
         cur.execute(f"INSERT INTO cookies ({col_names}) VALUES ({placeholders})", values)
         conn.commit()
         conn.close()
-
         fix_permissions(pkg, f"/data/data/{pkg}/app_webview")
         return True, "Đã nạp cookie thành công"
     except Exception as e:
         return False, f"Lỗi SQLite: {e}"
 
 
-# ==================== EXECUTOR & BRIDGE AUTO-DEPLOY ====================
 def find_all_executor_autoexec_dirs(packages):
     dirs = set()
     for g in [
@@ -708,13 +620,10 @@ def find_all_executor_autoexec_dirs(packages):
         "/storage/emulated/0/Fluxus/Autoexec",
         "/storage/emulated/0/Hydrogen/autoexec",
         "/storage/emulated/0/VegaX/Autoexec",
-        "/storage/emulated/0/Cryptic/Autoexec",
-        "/storage/emulated/0/Krnl/autoexec",
     ]:
         if os.path.isdir(os.path.dirname(g)):
             os.makedirs(g, exist_ok=True)
             dirs.add(g)
-
     for pkg in packages:
         for base in [f"/storage/emulated/0/Android/data/{pkg}/files", f"/data/data/{pkg}/files"]:
             if not os.path.isdir(base):
@@ -786,7 +695,6 @@ def read_local_heartbeats(packages):
                 p = os.path.join(base, sub)
                 if os.path.isdir(p):
                     search_roots.append(p)
-
     for root in search_roots:
         if not os.path.isdir(root):
             continue
@@ -841,29 +749,24 @@ def launch_roblox_package(pkg, server_link, use_bypass=False):
         fix_permissions(pkg, f"/data/data/{pkg}")
 
     uri = parse_server_link_to_uri(server_link)
-    # Gọi trực tiếp ACTION_VIEW gắn gói -p <pkg> (tương thích mọi bản clone đổi tên package)
     cmd_view = f'am start -a android.intent.action.VIEW -d "{uri}" -p {pkg}'
     rc, _, _ = run_cmd(cmd_view)
     if rc != 0:
         run_cmd(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
 
 
-# ==================== CÁC CHỨC NĂNG MENU ====================
 def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
     selected = load_json(PACKAGES_FILE, {})
+    default_id = cfg.get("default_place_id", PS99_PLACE_ID)
     if not selected:
         pkgs = find_all_roblox_packages()
         if not pkgs:
             print(f"\n{RED}[!] Không tìm thấy bản Roblox nào trên máy!{RESET}")
             input("Nhấn Enter để quay lại...")
             return
-        default_id = cfg.get("default_place_id", PS99_PLACE_ID)
         selected = {p: default_id for p in pkgs}
         save_json(PACKAGES_FILE, selected)
-        print(f"{GREEN}[✓] Tự động chọn {len(pkgs)} clone với ID Pet Simulator 99 ({default_id})!{RESET}")
 
-    # Đảm bảo không có package nào bị trống link
-    default_id = cfg.get("default_place_id", PS99_PLACE_ID)
     changed = False
     for p, l in list(selected.items()):
         if not (l or "").strip():
@@ -879,7 +782,7 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
         force_interval_min = 0.0
 
     deployed_cnt = deploy_local_lua_scripts(list(selected.keys()), cfg)
-    print(f"{CYAN}[XUANTAM REJON] Đã nạp bản Anti-Lag an toàn vào {deployed_cnt} thư mục Executor.{RESET}")
+    print(f"{CYAN}[XUANTAM REJON] Đã nạp bản Zero-Crash PS99 ({default_id}) vào {deployed_cnt} thư mục Executor.{RESET}")
     get_cpu_ram_usage()
     time.sleep(1.0)
 
@@ -1021,133 +924,73 @@ def menu_3_select_packages():
         print(f"\n{RED}[!] Không tìm thấy bản Roblox nào trên máy!{RESET}")
         input("Nhấn Enter để quay lại...")
         return
-
-    print(f"\n{CYAN}{BOLD}=== DANH SÁCH TẤT CẢ ROBLOX & CLONE ({len(pkgs)}) ==={RESET}")
+    print(f"\n{CYAN}{BOLD}=== DANH SÁCH ROBLOX & CLONE ({len(pkgs)}) ==={RESET}")
     for i, p in enumerate(pkgs, 1):
         uname, _ = get_username_from_package(p)
         print(f"  {GREEN}{i:2d}.{RESET} {WHITE}{p:<28}{RESET} {GRAY}({uname}){RESET}")
-
     raw = input(f"\n{YELLOW}Nhập số thứ tự muốn chọn (VD: 1,2 hoặc all): {RESET}").strip().lower()
-    chosen = pkgs if raw == "all" else []
-    if raw != "all":
-        for part in raw.split(","):
-            part = part.strip()
-            if "-" in part:
-                a, b = part.split("-", 1)
-                if a.isdigit() and b.isdigit():
-                    for idx in range(int(a), int(b) + 1):
-                        if 1 <= idx <= len(pkgs) and pkgs[idx - 1] not in chosen:
-                            chosen.append(pkgs[idx - 1])
-            elif part.isdigit():
-                idx = int(part)
-                if 1 <= idx <= len(pkgs) and pkgs[idx - 1] not in chosen:
-                    chosen.append(pkgs[idx - 1])
-
+    chosen = pkgs if raw == "all" else [pkgs[int(x.strip()) - 1] for x in raw.split(",") if x.strip().isdigit() and 1 <= int(x.strip()) <= len(pkgs)]
     if not chosen:
-        print(f"{RED}[!] Lựa chọn không hợp lệ.{RESET}")
-        time.sleep(1.2)
         return
-
-    link = input(f"{WHITE}Nhập Link Server VIP (bấm Enter để tự dùng ID Pet Sim 99: {PS99_PLACE_ID}): {RESET}").strip()
-    if not link:
-        link = PS99_PLACE_ID
-
+    link = input(f"{WHITE}Nhập Link Server VIP (Enter = mặc định PS99 {PS99_PLACE_ID}): {RESET}").strip() or PS99_PLACE_ID
     selected = load_json(PACKAGES_FILE, {})
     for p in chosen:
         selected[p] = link
     save_json(PACKAGES_FILE, selected)
-    print(f"{GREEN}[✓] Đã lưu {len(chosen)} package với link/ID: {link}!{RESET}")
-    time.sleep(1.2)
+    print(f"{GREEN}[✓] Đã lưu {len(chosen)} package -> {link}!{RESET}")
+    time.sleep(1.0)
 
 
 def menu_4_list_selected():
     selected = load_json(PACKAGES_FILE, {})
     print(f"\n{CYAN}{BOLD}=== DANH SÁCH PACKAGE ĐÃ CHỌN ({len(selected)}) ==={RESET}")
-    if not selected:
-        print(f"  {YELLOW}(Trống - Bấm 1 hoặc 5 sẽ tự nhận toàn bộ clone vào PS99 {PS99_PLACE_ID}){RESET}")
-    else:
-        for i, (pkg, link) in enumerate(selected.items(), 1):
-            uname, _ = get_username_from_package(pkg)
-            short_link = (link[:42] + "...") if len(link) > 45 else (link or PS99_PLACE_ID)
-            print(f"  {GREEN}{i:2d}.{RESET} {WHITE}{pkg:<25}{RESET} | {CYAN}{uname:<15}{RESET} | {GRAY}{short_link}{RESET}")
+    for i, (pkg, link) in enumerate(selected.items(), 1):
+        uname, _ = get_username_from_package(pkg)
+        print(f"  {GREEN}{i:2d}.{RESET} {WHITE}{pkg:<25}{RESET} | {CYAN}{uname:<15}{RESET} | {GRAY}{link or PS99_PLACE_ID}{RESET}")
     input(f"\n{WHITE}Nhấn Enter để quay lại Menu...{RESET}")
 
 
 def menu_5_auto_select_all():
     pkgs = find_all_roblox_packages()
     if not pkgs:
-        print(f"\n{RED}[!] Không tìm thấy bản Roblox nào trên máy!{RESET}")
-        input("Nhấn Enter để quay lại...")
+        print(f"\n{RED}[!] Không tìm thấy bản Roblox nào!{RESET}")
+        time.sleep(1.2)
         return
-
-    print(f"\n{GREEN}[✓] Tìm thấy {len(pkgs)} bản Roblox/Clone:{RESET}")
-    for p in pkgs:
-        print(f"   - {CYAN}{p}{RESET}")
-    link = input(f"\n{WHITE}Nhập Link Server VIP (hoặc bấm Enter để tự dùng ID Pet Sim 99: {PS99_PLACE_ID}): {RESET}").strip()
-    if not link:
-        link = PS99_PLACE_ID
-    selected = {p: link for p in pkgs}
-    save_json(PACKAGES_FILE, selected)
+    link = input(f"\n{WHITE}Nhập Link Server VIP (Enter = mặc định PS99 {PS99_PLACE_ID}): {RESET}").strip() or PS99_PLACE_ID
+    save_json(PACKAGES_FILE, {p: link for p in pkgs})
     print(f"{GREEN}[✓] Đã gán {link} cho toàn bộ {len(pkgs)} package!{RESET}")
-    time.sleep(1.2)
+    time.sleep(1.0)
 
 
 def menu_6_open_all_tabs(cfg):
-    selected = load_json(PACKAGES_FILE, {})
-    if not selected:
-        pkgs = find_all_roblox_packages()
-        selected = {p: cfg.get("default_place_id", PS99_PLACE_ID) for p in pkgs}
-    if not selected:
-        print(f"{RED}[!] Không có package nào để mở!{RESET}")
-        time.sleep(1.2)
-        return
-
+    selected = load_json(PACKAGES_FILE, {}) or {p: PS99_PLACE_ID for p in find_all_roblox_packages()}
     deploy_local_lua_scripts(list(selected.keys()), cfg)
     stagger = max(2, int(cfg.get("launch_stagger_sec", 10)))
-    print(f"\n{CYAN}[XUANTAM REJON] Đang mở lần lượt {len(selected)} tab PS99 (cách nhau {stagger}s)...{RESET}")
     for idx, (pkg, link) in enumerate(selected.items(), 1):
         print(f"  {GREEN}[{idx}/{len(selected)}]{RESET} Opening {WHITE}{pkg}{RESET}...")
         launch_roblox_package(pkg, link or PS99_PLACE_ID, use_bypass=False)
         if idx < len(selected):
             time.sleep(stagger)
-    print(f"{GREEN}[✓] Đã mở xong tất cả các tab!{RESET}")
-    time.sleep(1.2)
 
 
 def menu_7_login_via_cookie():
     pkgs = find_all_roblox_packages()
-    if not pkgs:
-        print(f"{RED}[!] Không tìm thấy bản Roblox nào!{RESET}")
-        time.sleep(1.2)
-        return
-
-    print(f"\n{CYAN}{BOLD}=== NẠP COOKIE (.ROBLOSECURITY) VÀO CLONE ==={RESET}")
+    print(f"\n{CYAN}{BOLD}=== NẠP COOKIE (.ROBLOSECURITY) ==={RESET}")
     for i, p in enumerate(pkgs, 1):
         uname, _ = get_username_from_package(p)
         print(f"  {GREEN}{i:2d}.{RESET} {WHITE}{p:<28}{RESET} {GRAY}({uname}){RESET}")
-    print(f"  {YELLOW} 0.{RESET} Nạp hàng loạt từ file {CYAN}{ACCOUNTS_POOL_FILE}{RESET}")
-
-    choice = input(f"\n{WHITE}Chọn số thứ tự package (hoặc 0 để nạp hàng loạt): {RESET}").strip()
-    if choice == "0":
-        if not os.path.exists(ACCOUNTS_POOL_FILE):
-            print(f"{RED}[!] Không tìm thấy file {ACCOUNTS_POOL_FILE}{RESET}")
-            time.sleep(1.5)
-            return
+    print(f"  {YELLOW} 0.{RESET} Nạp hàng loạt từ {CYAN}{ACCOUNTS_POOL_FILE}{RESET}")
+    choice = input(f"\n{WHITE}Chọn số package (hoặc 0): {RESET}").strip()
+    if choice == "0" and os.path.exists(ACCOUNTS_POOL_FILE):
         with open(ACCOUNTS_POOL_FILE, "r", encoding="utf-8") as f:
             cookies = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
-        if not cookies:
-            print(f"{RED}[!] File trống, chưa có cookie nào!{RESET}")
-            time.sleep(1.5)
-            return
         for pkg, ck in zip(pkgs, cookies):
             ok, msg = inject_cookie_to_package(pkg, ck)
             print(f"  {GREEN if ok else RED}[{pkg}] {msg}{RESET}")
         input("\nNhấn Enter để quay lại...")
-        return
-
-    if choice.isdigit() and 1 <= int(choice) <= len(pkgs):
+    elif choice.isdigit() and 1 <= int(choice) <= len(pkgs):
         target_pkg = pkgs[int(choice) - 1]
-        ck = input(f"{WHITE}Dán cookie .ROBLOSECURITY cho {CYAN}{target_pkg}{WHITE}: {RESET}").strip()
+        ck = input(f"{WHITE}Dán cookie cho {CYAN}{target_pkg}{WHITE}: {RESET}").strip()
         ok, msg = inject_cookie_to_package(target_pkg, ck)
         print(f"{GREEN if ok else RED}[{target_pkg}] {msg}{RESET}")
         time.sleep(1.5)
@@ -1155,16 +998,9 @@ def menu_7_login_via_cookie():
 
 def menu_8_logout_roblox():
     pkgs = find_all_roblox_packages()
-    if not pkgs:
-        print(f"{RED}[!] Không tìm thấy bản Roblox nào!{RESET}")
-        time.sleep(1.2)
-        return
-
-    print(f"\n{CYAN}{BOLD}=== ĐĂNG XUẤT ROBLOX (LOGOUT) ==={RESET}")
     for i, p in enumerate(pkgs, 1):
-        uname, _ = get_username_from_package(p)
-        print(f"  {GREEN}{i:2d}.{RESET} {WHITE}{p:<28}{RESET} {GRAY}({uname}){RESET}")
-    raw = input(f"\n{YELLOW}Nhập số package muốn Logout (hoặc 'all' cho tất cả): {RESET}").strip().lower()
+        print(f"  {GREEN}{i:2d}.{RESET} {WHITE}{p}{RESET}")
+    raw = input(f"\n{YELLOW}Nhập số package muốn Logout (hoặc 'all'): {RESET}").strip().lower()
     targets = pkgs if raw == "all" else [pkgs[int(raw) - 1]] if (raw.isdigit() and 1 <= int(raw) <= len(pkgs)) else []
     for pkg in targets:
         run_cmd(f"am force-stop {pkg}")
@@ -1178,155 +1014,82 @@ def menu_8_logout_roblox():
                 except Exception:
                     pass
         run_cmd(f"rm -rf '/data/data/{pkg}/files/appData/LocalStorage/appStorage.json'")
-        print(f"  {GREEN}[✓] Đã đăng xuất sạch {pkg}{RESET}")
+        print(f"  {GREEN}[✓] Đã đăng xuất {pkg}{RESET}")
     time.sleep(1.2)
 
 
 def menu_9_fix_login_cookie():
     pkgs = find_all_roblox_packages()
     if len(pkgs) < 2:
-        print(f"{RED}[!] Cần ít nhất 2 bản Roblox/Clone trên máy!{RESET}")
-        time.sleep(1.5)
         return
-
-    print(f"\n{CYAN}{BOLD}=== FIX LOGIN COOKIE (COPY TỪ PACKAGE ĐÃ ĐĂNG NHẬP) ==={RESET}")
     for i, p in enumerate(pkgs, 1):
         uname, _ = get_username_from_package(p)
         print(f"  {GREEN}{i:2d}.{RESET} {WHITE}{p:<28}{RESET} {GRAY}({uname}){RESET}")
-
-    src_in = input(f"\n{WHITE}Chọn số package NGUỒN (đã login sẵn): {RESET}").strip()
+    src_in = input(f"\n{WHITE}Chọn package NGUỒN: {RESET}").strip()
     if not (src_in.isdigit() and 1 <= int(src_in) <= len(pkgs)):
         return
     src_pkg = pkgs[int(src_in) - 1]
-
-    dst_in = input(f"{WHITE}Chọn số package ĐÍCH (hoặc 'all' để copy sang tất cả clone còn lại): {RESET}").strip().lower()
-    targets = [p for p in pkgs if p != src_pkg] if dst_in == "all" else (
-        [pkgs[int(dst_in) - 1]] if (dst_in.isdigit() and 1 <= int(dst_in) <= len(pkgs)) else []
-    )
-
+    dst_in = input(f"{WHITE}Chọn package ĐÍCH (hoặc 'all'): {RESET}").strip().lower()
+    targets = [p for p in pkgs if p != src_pkg] if dst_in == "all" else ([pkgs[int(dst_in) - 1]] if (dst_in.isdigit() and 1 <= int(dst_in) <= len(pkgs)) else [])
     run_cmd(f"am force-stop {src_pkg}")
     src_wv = f"/data/data/{src_pkg}/app_webview"
-    if not os.path.isdir(src_wv):
-        print(f"{RED}[!] Package nguồn {src_pkg} chưa có dữ liệu app_webview!{RESET}")
-        time.sleep(1.5)
-        return
-
     for dst_pkg in targets:
         run_cmd(f"am force-stop {dst_pkg}")
         dst_wv = f"/data/data/{dst_pkg}/app_webview"
         run_cmd(f"rm -rf '{dst_wv}'")
         run_cmd(f"cp -af '{src_wv}' '{dst_wv}'")
         fix_permissions(dst_pkg, dst_wv)
-        print(f"  {GREEN}[✓] Đã đồng bộ login cookie từ {src_pkg} -> {dst_pkg}{RESET}")
-    time.sleep(1.5)
+        print(f"  {GREEN}[✓] Copy cookie {src_pkg} -> {dst_pkg}{RESET}")
+    time.sleep(1.2)
 
 
 def menu_10_export_cookies():
     pkgs = find_all_roblox_packages()
-    print(f"\n{CYAN}{BOLD}=== XUẤT COOKIE CỤC BỘ (KHÔNG GỬI ĐI ĐÂU) ==={RESET}")
     exported = []
     for pkg in pkgs:
         ck = extract_cookie_from_package(pkg)
         uname, _ = get_username_from_package(pkg)
         if ck:
             exported.append((pkg, uname, ck))
-            print(f"  {GREEN}[✓] {pkg} ({uname}):{RESET} {GRAY}{ck[:38]}...{RESET}")
-        else:
-            print(f"  {YELLOW}[-] {pkg}: Chưa đăng nhập hoặc cookie trống{RESET}")
-
     if exported:
         with open(EXPORT_COOKIES_FILE, "w", encoding="utf-8") as f:
-            f.write(f"# XUANTAM REJON Local Cookie Export - {datetime.now()}\n")
             for pkg, uname, ck in exported:
                 f.write(f"{pkg} | {uname} | {ck}\n")
-        print(f"\n{GREEN}[✓] Đã lưu {len(exported)} cookie vào file nội bộ:\n    {WHITE}{EXPORT_COOKIES_FILE}{RESET}")
-    else:
-        print(f"\n{RED}[!] Không xuất được cookie nào.{RESET}")
+        print(f"{GREEN}[✓] Đã xuất {len(exported)} cookie ra {EXPORT_COOKIES_FILE}{RESET}")
     input("\nNhấn Enter để quay lại...")
 
 
 def menu_11_set_android_id():
     _, cur_id, _ = run_cmd("settings get secure android_id")
-    print(f"\n{CYAN}{BOLD}=== QUẢN LÝ ANDROID ID (BYPASS DEVICE BAN) ==={RESET}")
-    print(f"  Android ID hiện tại: {GREEN}{cur_id}{RESET}")
-    print(f"  {WHITE}1.{RESET} Tạo ngẫu nhiên Android ID mới (16 ký tự hex)")
-    print(f"  {WHITE}2.{RESET} Nhập thủ công Android ID")
-    print(f"  {WHITE}0.{RESET} Quay lại")
-    c = input(f"\n{WHITE}Chọn: {RESET}").strip()
-    new_id = ""
-    if c == "1":
+    print(f"Android ID hiện tại: {GREEN}{cur_id}{RESET}")
+    if input("Đổi ngẫu nhiên Android ID mới? [y/N]: ").strip().lower() == "y":
         new_id = hashlib.md5(f"{time.time()}_{random.random()}".encode()).hexdigest()[:16]
-    elif c == "2":
-        new_id = input("Nhập 16 ký tự hex (0-9, a-f): ").strip().lower()
-    if new_id and re.fullmatch(r"[0-9a-f]{16}", new_id):
         run_cmd(f"settings put secure android_id {new_id}")
-        print(f"{GREEN}[✓] Đã đổi Android ID thành: {WHITE}{new_id}{RESET}")
-        time.sleep(1.5)
+        print(f"{GREEN}[✓] Android ID mới: {new_id}{RESET}")
+        time.sleep(1.2)
 
 
 def menu_12_download_apk_gofile():
-    print(f"\n{CYAN}{BOLD}=== TẢI APK TỪ GOFILE VỀ MÁY ==={RESET}")
-    url = input(f"{WHITE}Dán link GoFile (VD: https://gofile.io/d/xxxxxx): {RESET}").strip()
+    url = input(f"{WHITE}Dán link GoFile: {RESET}").strip()
     m = re.search(r"gofile\.io/d/([a-zA-Z0-9]+)", url)
     if not m:
-        print(f"{RED}[!] Link GoFile không hợp lệ!{RESET}")
-        time.sleep(1.5)
         return
-
-    content_id = m.group(1)
     try:
-        print(f"{YELLOW}[*] Đang lấy token khách từ GoFile...{RESET}")
-        req_acc = urllib.request.Request(
-            "https://api.gofile.io/accounts",
-            data=b"",
-            headers={"User-Agent": "Mozilla/5.0"},
-            method="POST",
-        )
+        req_acc = urllib.request.Request("https://api.gofile.io/accounts", data=b"", headers={"User-Agent": "Mozilla/5.0"}, method="POST")
         with urllib.request.urlopen(req_acc, timeout=15) as resp:
-            acc_data = json.loads(resp.read().decode("utf-8"))
-        token = acc_data["data"]["token"]
-
-        req_cnt = urllib.request.Request(
-            f"https://api.gofile.io/contents/{content_id}?wt=4fd6sg89d7s6",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": "Mozilla/5.0"},
-        )
+            token = json.loads(resp.read().decode("utf-8"))["data"]["token"]
+        req_cnt = urllib.request.Request(f"https://api.gofile.io/contents/{m.group(1)}?wt=4fd6sg89d7s6", headers={"Authorization": f"Bearer {token}", "User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req_cnt, timeout=15) as resp:
-            cnt_data = json.loads(resp.read().decode("utf-8"))
-
-        children = cnt_data.get("data", {}).get("children", {})
-        apk_item = None
-        for _, item in children.items():
-            if str(item.get("name", "")).lower().endswith(".apk"):
-                apk_item = item
-                break
-        if not apk_item and children:
-            apk_item = next(iter(children.values()))
-
-        if not apk_item:
-            print(f"{RED}[!] Không tìm thấy file APK trong link GoFile này.{RESET}")
-            time.sleep(1.5)
-            return
-
-        dl_link = apk_item["link"]
-        fname = apk_item["name"]
-        out_path = os.path.join("/storage/emulated/0/Download", fname)
-        print(f"{CYAN}[*] Đang tải {fname} -> {out_path} ...{RESET}")
-
-        req_dl = urllib.request.Request(
-            dl_link,
-            headers={"Cookie": f"accountToken={token}", "User-Agent": "Mozilla/5.0"},
-        )
-        with urllib.request.urlopen(req_dl, timeout=120) as r, open(out_path, "wb") as out_f:
-            shutil.copyfileobj(r, out_f)
-
-        print(f"{GREEN}[✓] Tải hoàn tất: {out_path}{RESET}")
-        inst = input(f"{YELLOW}Bạn có muốn cài đặt ngay APK này không? [y/N]: {RESET}").strip().lower()
-        if inst == "y":
-            print(f"{CYAN}[*] Đang cài đặt APK...{RESET}")
-            rc, out, err = run_cmd(f"pm install -r '{out_path}'", timeout=120)
-            print(f"{GREEN if rc == 0 else RED}{out or err}{RESET}")
+            children = json.loads(resp.read().decode("utf-8")).get("data", {}).get("children", {})
+        apk_item = next((v for v in children.values() if str(v.get("name", "")).lower().endswith(".apk")), next(iter(children.values()), None))
+        if apk_item:
+            out_path = os.path.join("/storage/emulated/0/Download", apk_item["name"])
+            req_dl = urllib.request.Request(apk_item["link"], headers={"Cookie": f"accountToken={token}", "User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req_dl, timeout=120) as r, open(out_path, "wb") as out_f:
+                shutil.copyfileobj(r, out_f)
+            print(f"{GREEN}[✓] Đã tải: {out_path}{RESET}")
     except Exception as e:
-        print(f"{RED}[!] Lỗi tải GoFile: {e}{RESET}")
+        print(f"{RED}Lỗi: {e}{RESET}")
     input("\nNhấn Enter để quay lại...")
 
 
@@ -1346,13 +1109,12 @@ def menu_13_configuration(cfg):
         print(f"  {GREEN}9.{RESET} Delay mở từng tab (giây)   : {WHITE}{cfg['launch_stagger_sec']}{RESET}")
         print(f" {GREEN}10.{RESET} Auto-deploy Safe Anti-Lag  : {format_status_bool(cfg['deploy_headless_lua'])}")
         print(f"  {RED}0.{RESET} Lưu & Quay lại Menu chính\n")
-
         c = input(f"{RED}Chọn mục cần chỉnh: {RESET}").strip()
         if c == "0":
             save_json(CONFIG_FILE, cfg)
             break
         elif c == "1":
-            val = input(f"Nhập Place ID mặc định (mặc định PS99 = {PS99_PLACE_ID}): ").strip()
+            val = input(f"Nhập Place ID (mặc định PS99 = {PS99_PLACE_ID}): ").strip()
             if val.isdigit():
                 cfg["default_place_id"] = val
         elif c == "2":
@@ -1364,7 +1126,7 @@ def menu_13_configuration(cfg):
         elif c == "5":
             cfg["change_acc_captcha_lock"] = not cfg["change_acc_captcha_lock"]
         elif c == "6":
-            val = input("Nhập thời gian Check UI time (giây, mặc định 180): ").strip()
+            val = input("Nhập Check UI time (giây): ").strip()
             if val.isdigit() and int(val) >= 15:
                 cfg["check_ui_time"] = int(val)
         elif c == "7":
@@ -1374,7 +1136,7 @@ def menu_13_configuration(cfg):
             cur = cfg.get("auto_delta_mode", "auto")
             cfg["auto_delta_mode"] = dmodes[(dmodes.index(cur) + 1) % len(dmodes)] if cur in dmodes else "auto"
         elif c == "9":
-            val = input("Nhập độ trễ mở giữa các tab (giây, khuyên dùng 10-15): ").strip()
+            val = input("Nhập độ trễ mở giữa các tab (giây): ").strip()
             if val.isdigit() and int(val) >= 1:
                 cfg["launch_stagger_sec"] = int(val)
         elif c == "10":
@@ -1385,10 +1147,8 @@ def menu_13_configuration(cfg):
 def main_menu():
     if os.geteuid() != 0:
         os.execvp("su", ["su", "-c", f"python3 {os.path.abspath(__file__)}"])
-
     ensure_storage()
     cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
-    # Triển khai ngay file Lua an toàn lúc vừa mở menu để xóa đè file cũ gây crash
     deploy_local_lua_scripts(find_all_roblox_packages(), cfg)
 
     while True:
@@ -1424,7 +1184,6 @@ def main_menu():
         print(f"{GRAY}+----+------------------------------------------------------+{RESET}")
 
         choice = input(f"\n{RED}Enter choice: {RESET}").strip()
-
         if choice == "1":
             menu_1_or_2_auto_rejoin(cfg, use_bypass=False)
         elif choice == "2":
@@ -1452,11 +1211,11 @@ def main_menu():
         elif choice == "13":
             menu_13_configuration(cfg)
         elif choice == "14":
-            print(f"{GREEN}Đã thoát XUANTAM REJON.{RESET}")
             break
 
 
 if __name__ == "__main__":
     main_menu()
-EOF
+XUANTAM_EOF
+cp /data/data/com.termux/files/home/xuantam_rejoin.py /storage/emulated/0/Download/xuantam_rejoin.py
 su -c "export PATH=\$PATH:/data/data/com.termux/files/usr/bin && export TERM=xterm-256color && export TMPDIR=/data/data/com.termux/files/usr/tmp && export LD_LIBRARY_PATH=/data/data/com.termux/files/usr/lib && cd /storage/emulated/0/Download && python3 /data/data/com.termux/files/home/xuantam_rejoin.py"
