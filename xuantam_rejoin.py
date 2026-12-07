@@ -1,865 +1,660 @@
 #!/usr/bin/env python3
-# DAWN REJOIN v2.0 - Redfinger CPU/RAM Turbo + Responsive Split-Screen TUI
-import json
 import os
-import re
-import select
-import shlex
-import shutil
-import sqlite3
-import subprocess
 import sys
-import tempfile
 import time
-import urllib.parse
-import urllib.request
+import json
+import re
+import glob
+import random
+import subprocess
+from urllib.parse import urlparse, parse_qs
 
-try:
-    import termios
-    import tty
-    HAS_TTY = sys.stdin.isatty()
-except Exception:
-    HAS_TTY = False
+# ==========================================
+# XUANTAM REJON - TERMUX ROOT AUTO REJOIN
+# No Key | No Cookie | Offline Local Bridge
+# ==========================================
 
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xuantam_config.json")
+CLIENT_LUA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xuantam_client.lua")
+
+# Colors
+C_RESET  = "\033[0m"
+C_BOLD   = "\033[1m"
+C_BLUE   = "\033[94m"
 C_CYAN   = "\033[96m"
 C_GREEN  = "\033[92m"
 C_YELLOW = "\033[93m"
 C_RED    = "\033[91m"
+C_PURPLE = "\033[95m"
+C_GRAY   = "\033[90m"
 C_WHITE  = "\033[97m"
-C_BOLD   = "\033[1m"
-C_DIM    = "\033[2m"
-C_RESET  = "\033[0m"
 
-CHROME_EPOCH_OFFSET     = 11644473600
-ROBLOX_DISCONNECT_CODES = ("260", "261", "262", "264", "266", "267", "268", "272", "273", "274", "275", "277", "278", "279", "529")
-CLIENT_KEYWORDS         = ("roblox", "codex", "delta", "noka", "arceus", "fluxus", "hydrogen", "vega", "trigon", "evon")
-EXCLUDED_KEYWORDS       = ("vmos", "redfinger", "ugphone", "cloudphone", "termux", "repair", "parallel", "dualspace", "virtual")
-
-def build_optimize_lua(fps_cap=12, disable_3d=True):
-    d3d_flag = "true" if disable_3d else "false"
-    return f"""-- Redfinger CPU/RAM Boost + Clean Anti-AFK
-if getgenv and getgenv().__RF_BOOST_VER == 2 then return end
-if getgenv then getgenv().__RF_BOOST_VER = 2 end
-
-task.spawn(function()
-    local FPS_TARGET = {int(fps_cap)}
-    local DISABLE_3D = {d3d_flag}
-
-    if setfpscap then pcall(setfpscap, FPS_TARGET) end
-
-    local Players = game:GetService("Players")
-    local RunService = game:GetService("RunService")
-    local Lighting = game:GetService("Lighting")
-    local CoreGui = game:GetService("CoreGui")
-    local VirtualUser = game:GetService("VirtualUser")
-
-    local lp = Players.LocalPlayer
-    while not lp do
-        Players.PlayerAdded:Wait()
-        lp = Players.LocalPlayer
-    end
-
-    -- 1. Anti-AFK sach (khong click nham menu)
-    local function unhookIdled()
-        if getconnections then
-            pcall(function()
-                for _, c in pairs(getconnections(lp.Idled)) do
-                    pcall(function()
-                        if c.Disable then c:Disable() elseif c.Disconnect then c:Disconnect() end
-                    end)
-                end
-            end)
-        end
-    end
-    unhookIdled()
-    lp.Idled:Connect(function()
-        pcall(function()
-            VirtualUser:CaptureController()
-            VirtualUser:ClickButton2(Vector2.new(400, 400))
-        end)
-    end)
-
-    -- 2. Tat am thanh & ha do hoa muc thap nhat
-    pcall(function()
-        UserSettings():GetService("UserGameSettings").MasterVolume = 0
-        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
-    end)
-    pcall(function()
-        Lighting.GlobalShadows = false
-        Lighting.FogEnd = 9e9
-        for _, v in ipairs(Lighting:GetChildren()) do
-            if v:IsA("PostEffect") or v:IsA("Atmosphere") or v:IsA("Sky") then
-                pcall(function() v.Enabled = false end)
-            end
-        end
-    end)
-
-    -- 3. Tat hat hieu ung trung/pet trong Workspace de giam tai CPU
-    local function stripObj(obj)
-        if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") or obj:IsA("Fire") or obj:IsA("Smoke") or obj:IsA("Sparkles") then
-            obj.Enabled = false
-        elseif obj:IsA("Sound") then
-            obj.Volume = 0
-        end
-    end
-    for _, d in ipairs(workspace:GetDescendants()) do
-        pcall(stripObj, d)
-    end
-    workspace.DescendantAdded:Connect(function(d)
-        pcall(stripObj, d)
-    end)
-
-    -- 4. Giu FPS cap + Tat 3D render an toan (co lop nen den phia sau GUI Eblans)
-    if not game:IsLoaded() then game.Loaded:Wait() end
-    task.wait(8)
-
-    if DISABLE_3D then
-        pcall(function()
-            local parentGui = (gethui and gethui()) or CoreGui
-            if not parentGui:FindFirstChild("RF_BlackBackdrop") then
-                local sg = Instance.new("ScreenGui")
-                sg.Name = "RF_BlackBackdrop"
-                sg.ResetOnSpawn = false
-                sg.IgnoreGuiInset = true
-                sg.DisplayOrder = -1
-                sg.Parent = parentGui
-
-                local bg = Instance.new("Frame")
-                bg.Size = UDim2.new(1, 0, 1, 0)
-                bg.BackgroundColor3 = Color3.new(0, 0, 0)
-                bg.BorderSizePixel = 0
-                bg.Parent = sg
-            end
-            RunService:Set3dRenderingEnabled(false)
-        end)
-    else
-        pcall(function() RunService:Set3dRenderingEnabled(true) end)
-    end
-
-    while task.wait(60) do
-        if setfpscap then pcall(setfpscap, FPS_TARGET) end
-        unhookIdled()
-        pcall(function()
-            VirtualUser:CaptureController()
-            VirtualUser:ClickButton2(Vector2.new(400, 400))
-        end)
-    end
-end)
-"""
-
-def get_work_dir():
-    sd = "/sdcard/Download/rf_rejoin"
-    try:
-        os.makedirs(sd, exist_ok=True)
-        test = os.path.join(sd, ".ok")
-        with open(test, "w") as f:
-            f.write("1")
-        os.remove(test)
-        return sd
-    except Exception:
-        hm = os.path.expanduser("~/rf_rejoin")
-        os.makedirs(hm, exist_ok=True)
-        return hm
-
-WORK_DIR     = get_work_dir()
-CFG_PATH     = os.path.join(WORK_DIR, "config.json")
-COOKIES_PATH = os.path.join(WORK_DIR, "cookies.txt")
-SCRIPT_PATH  = os.path.join(WORK_DIR, "script.lua")
-
-DEFAULT_CFG = {
-    "game_id": "8737899170",
-    "private_server": "",
-    "check_interval": 15,
-    "rejoin_delay": 6,
-    "join_grace": 110,
-    "auto_trim_sec": 300,
-    "fps_cap": 12,
-    "disable_3d": True,
-    "packages": [],
-    "accounts": {},
+DEFAULT_CONFIG = {
+    "packages": {},          # { "com.roblox.client": { "link": "...", "place_id": "..." } }
+    "check_ui_time": 180,    # Timeout (giây) chờ executor load heartbeat
+    "launch_delay": 15,      # Delay (giây) giữa mỗi lần mở tab
+    "loop_interval": 8,      # Chu kỳ quét trạng thái (giây)
+    "auto_clear_cache": True,
+    "mask_username": True,
 }
 
-# ============================================================
-# SHELL & ROOT
-# ============================================================
-def _is_root():
-    return hasattr(os, "geteuid") and os.geteuid() == 0
-
-def _check_root():
-    if _is_root():
-        return True
-    try:
-        r = subprocess.run(["su", "-c", "id -u"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=4)
-        return r.returncode == 0 and r.stdout.strip() == "0"
-    except Exception:
-        return False
-
-HAS_ROOT = _check_root()
-AM_BIN = "/system/bin/am" if os.path.isfile("/system/bin/am") else "am"
-
-def _clean_env():
-    env = os.environ.copy()
-    env["PATH"] = "/system/bin:/system/xbin:/sbin:/vendor/bin:" + env.get("PATH", "")
-    env.pop("LD_LIBRARY_PATH", None)
-    return env
-
-def run_sh(cmd, timeout=12):
-    try:
-        argv = ["su", "-c", cmd] if (HAS_ROOT and not _is_root()) else ["sh", "-c", cmd]
-        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=timeout, env=_clean_env())
-        return r.stdout or ""
-    except Exception:
-        return ""
-
-def exec_sh(cmd, timeout=12):
-    try:
-        argv = ["su", "-c", cmd] if (HAS_ROOT and not _is_root()) else ["sh", "-c", cmd]
-        r = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout, env=_clean_env())
-        return r.returncode
-    except Exception:
-        return 1
-
-# ============================================================
-# CONFIG & COOKIE
-# ============================================================
-def load_cfg():
-    os.makedirs(WORK_DIR, exist_ok=True)
-    if not os.path.isfile(COOKIES_PATH):
-        with open(COOKIES_PATH, "w", encoding="utf-8") as f:
-            f.write("# Dan 1 cookie Roblox moi dong\n")
-    if not os.path.isfile(SCRIPT_PATH):
-        with open(SCRIPT_PATH, "w", encoding="utf-8") as f:
-            f.write("-- Dan script Lua cua ban vao day\n")
-    raw = {}
-    if os.path.isfile(CFG_PATH):
+def load_config():
+    if os.path.exists(CONFIG_FILE):
         try:
-            with open(CFG_PATH, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-        except Exception:
-            raw = {}
-    cfg = dict(DEFAULT_CFG)
-    if isinstance(raw, dict):
-        cfg.update(raw)
-    return cfg
-
-def save_cfg(cfg):
-    tmp = CFG_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
-    os.replace(tmp, CFG_PATH)
-
-def normalize_cookie(raw):
-    ck = (raw or "").strip().strip('"').strip("'")
-    if ".ROBLOSECURITY=" in ck:
-        ck = ck.split(".ROBLOSECURITY=", 1)[1].split(";", 1)[0].strip()
-    idx = ck.find("_|WARNING:")
-    if idx != -1:
-        ck = ck[idx:]
-    return ck.split(";", 1)[0].strip()
-
-def verify_cookie(ck):
-    try:
-        req = urllib.request.Request(
-            "https://users.roblox.com/v1/users/authenticated",
-            headers={
-                "Cookie": f".ROBLOSECURITY={ck}",
-                "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8"))
-                return {"uid": str(data["id"]), "name": data["name"], "cookie": ck}
-    except Exception:
-        pass
-    return None
-
-def inject_cookie(pkg, ck):
-    if not HAS_ROOT:
-        return False
-    exec_sh(f"{AM_BIN} force-stop {shlex.quote(pkg)}")
-    time.sleep(0.3)
-    data_dir = f"/data/data/{pkg}"
-    owner = run_sh(f"stat -L -c '%u:%g' {shlex.quote(data_dir)}").strip()
-    if ":" not in owner:
-        return False
-    wv_dir = f"{data_dir}/app_webview"
-    ck_dst = f"{wv_dir}/Default/Cookies"
-    tmp_dir = tempfile.mkdtemp(prefix="rf_ck_")
-    try:
-        tmp_db = os.path.join(tmp_dir, "Cookies")
-        con = sqlite3.connect(tmp_db)
-        cur = con.cursor()
-        cur.execute("PRAGMA journal_mode=DELETE")
-        cur.execute("CREATE TABLE meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR)")
-        cur.execute(
-            "CREATE TABLE cookies(creation_utc INTEGER NOT NULL, host_key TEXT NOT NULL, top_frame_site_key TEXT NOT NULL, "
-            "name TEXT NOT NULL, value TEXT NOT NULL, encrypted_value BLOB NOT NULL, path TEXT NOT NULL, expires_utc INTEGER NOT NULL, "
-            "is_secure INTEGER NOT NULL, is_httponly INTEGER NOT NULL, last_access_utc INTEGER NOT NULL, has_expires INTEGER NOT NULL, "
-            "is_persistent INTEGER NOT NULL, priority INTEGER NOT NULL, samesite INTEGER NOT NULL, source_scheme INTEGER NOT NULL, "
-            "source_port INTEGER NOT NULL, is_same_party INTEGER NOT NULL, last_update_utc INTEGER NOT NULL)"
-        )
-        cur.execute("CREATE UNIQUE INDEX cookies_unique_index ON cookies(host_key, top_frame_site_key, name, path)")
-        cur.executemany("INSERT INTO meta VALUES (?,?)", [("mmap_status", "-1"), ("version", "18"), ("last_compatible_version", "18")])
-        now_us = int((time.time() + CHROME_EPOCH_OFFSET) * 1_000_000)
-        exp_us = now_us + 365 * 86400 * 1_000_000
-        cur.execute(
-            "INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (now_us, ".roblox.com", "", ".ROBLOSECURITY", ck, b"", "/", exp_us, 1, 1, now_us, 1, 1, 1, -1, 2, 443, 0, now_us),
-        )
-        con.commit()
-        con.close()
-
-        exec_sh(
-            f"rm -f {shlex.quote(ck_dst)}-wal {shlex.quote(ck_dst)}-shm {shlex.quote(ck_dst)}-journal "
-            f"{shlex.quote(data_dir + '/files/appData/LocalStorage/appStorage.json')}; "
-            f"mkdir -p {shlex.quote(wv_dir + '/Default')} && cat {shlex.quote(tmp_db)} > {shlex.quote(ck_dst)} && "
-            f"chown -R {shlex.quote(owner)} {shlex.quote(wv_dir)} && chmod 770 {shlex.quote(wv_dir)} {shlex.quote(wv_dir + '/Default')} && chmod 660 {shlex.quote(ck_dst)}"
-        )
-        return True
-    except Exception:
-        return False
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-# ============================================================
-# TỐI ƯU SÂU CPU + RAM REDFINGER (ZRAM + THREADS + DEDUP .SO)
-# ============================================================
-def optimize_redfinger_once(packages):
-    if not HAS_ROOT:
-        return
-    self_pid = os.getpid()
-    exec_sh(
-        f"echo -500 > /proc/{self_pid}/oom_score_adj 2>/dev/null || true; "
-        "echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true; "
-        "echo 90 > /proc/sys/vm/swappiness 2>/dev/null || true; "
-        "echo 200 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true; "
-        "echo 10 > /proc/sys/vm/dirty_ratio 2>/dev/null || true; "
-        "echo 5 > /proc/sys/vm/dirty_background_ratio 2>/dev/null || true; "
-        "if [ -b /dev/block/zram0 ]; then "
-        "  cur_z=$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0); "
-        "  if [ \"$cur_z\" -lt 3221225472 ] 2>/dev/null; then "
-        "    swapoff /dev/block/zram0 2>/dev/null || true; "
-        "    echo 1 > /sys/block/zram0/reset 2>/dev/null || true; "
-        "    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true; "
-        "    echo 4294967296 > /sys/block/zram0/disksize 2>/dev/null || true; "
-        "    mkswap /dev/block/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/block/zram0 >/dev/null 2>&1 || true; "
-        "  fi; "
-        "fi; "
-        "for d in logd statsd traced; do p=$(pidof $d 2>/dev/null); [ -n \"$p\" ] && renice -n 19 -p $p >/dev/null 2>&1; done; "
-        "settings put global window_animation_scale 0 2>/dev/null || true; "
-        "settings put global transition_animation_scale 0 2>/dev/null || true; "
-        "settings put global animator_duration_scale 0 2>/dev/null || true; "
-        "pm trim-caches 4G 2>/dev/null || true; "
-        "am kill-all 2>/dev/null || true",
-        timeout=12,
-    )
-    if len(packages) >= 2:
-        py_code = (
-            "import glob,os,stat,subprocess\n"
-            f"PKGS={packages!r}\n"
-            "g={}\n"
-            "for p in PKGS:\n"
-            "  for pat in [f'/data/app/{p}-*/lib/arm64/*.so', f'/data/app/~~*/{p}-*/lib/arm64/*.so']:\n"
-            "    for f in glob.glob(pat):\n"
-            "      if os.path.isfile(f) and not os.path.islink(f):\n"
-            "        st=os.stat(f)\n"
-            "        if st.st_size>=1048576:\n"
-            "          g.setdefault((os.path.basename(f),st.st_size,st.st_dev,st.st_uid,st.st_gid,stat.S_IMODE(st.st_mode)),[]).append((f,st.st_ino))\n"
-            "for k,it in g.items():\n"
-            "  if len(it)<2: continue\n"
-            "  c_f,c_i=it[0]\n"
-            "  for d_f,d_i in it[1:]:\n"
-            "    if d_i!=c_i:\n"
-            "      t=d_f+'.tmp'\n"
-            "      try:\n"
-            "        subprocess.check_call(['ln',c_f,t])\n"
-            "        os.replace(t,d_f)\n"
-            "      except Exception:\n"
-            "        if os.path.exists(t): os.remove(t)\n"
-        )
-        t_lib = "/data/data/com.termux/files/usr/lib"
-        py_bin = f"env LD_LIBRARY_PATH={t_lib} {shlex.quote(sys.executable)}" if os.path.isdir(t_lib) else shlex.quote(sys.executable)
-        exec_sh(f"{py_bin} -c {shlex.quote(py_code)} 2>/dev/null", timeout=25)
-
-def trim_ram_and_cpu_safe(packages, pid_map):
-    if not HAS_ROOT:
-        return
-    all_pids = [p for plist in pid_map.values() for p in plist if str(p).isdigit()]
-    pids_str = " ".join(all_pids)
-    cache_rm = " ".join(
-        f"/data/data/{pkg}/cache/* /data/data/{pkg}/app_webview/Default/Cache/*" for pkg in packages
-    )
-    cmd = (
-        "sync; echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true; "
-        f"rm -rf {cache_rm} 2>/dev/null || true; "
-        f"for p in {pids_str}; do "
-        "  [ -d \"/proc/$p\" ] || continue; "
-        "  echo 100 > \"/proc/$p/oom_score_adj\" 2>/dev/null || true; "
-        "  ionice -c 3 -p \"$p\" >/dev/null 2>&1 || true; "
-        "  [ -f \"/proc/$p/reclaim\" ] && echo file > \"/proc/$p/reclaim\" 2>/dev/null || true; "
-        "  for td in /proc/$p/task/*; do "
-        "    [ -f \"$td/comm\" ] || continue; "
-        "    tid=\"${td##*/}\"; "
-        "    IFS= read -r cn < \"$td/comm\" 2>/dev/null || continue; "
-        "    case \"$cn\" in "
-        "      *FMOD*|*Audio*|*AAudio*|*OpenSL*|*Sound*|*Crashpad*|*Perfetto*|*Telemetry*|*Chrome_Child*) "
-        "        chrt -i -p 0 \"$tid\" >/dev/null 2>&1 || true; "
-        "        renice -n 19 -p \"$tid\" >/dev/null 2>&1 || true ;; "
-        "    esac; "
-        "  done; "
-        "done"
-    )
-    exec_sh(cmd, timeout=10)
-
-def sync_autoexec(packages, fps_cap=12, disable_3d=True):
-    if HAS_ROOT:
-        exec_sh(
-            "find /sdcard /data/media/0 /data/data -maxdepth 6 "
-            "\\( -name 'xuantam_headless_ram.lua' -o -name 'ClientAppSettings.json' -o -name 'rf_antiafk.lua' \\) -exec rm -f {} + 2>/dev/null || true",
-            timeout=8,
-        )
-    user_lua = ""
-    if os.path.isfile(SCRIPT_PATH):
-        with open(SCRIPT_PATH, "r", encoding="utf-8", errors="ignore") as f:
-            txt = f.read().strip()
-            if txt and not txt.startswith("-- Dan script Lua"):
-                user_lua = txt + "\n"
-
-    dirs = ["/sdcard/Delta/Autoexecute", "/sdcard/Codex/Autoexecute", "/sdcard/Noka/Autoexecute", "/sdcard/Arceus X/Autoexecute"]
-    for pkg in packages:
-        for base in (f"/sdcard/Android/data/{pkg}/files", f"/data/data/{pkg}/files"):
-            for sub in ("Autoexecute", "Delta/Autoexecute", "Codex/Autoexecute", "Noka/Autoexecute", "gloop/external/Autoexecute"):
-                dirs.append(f"{base}/{sub}")
-
-    tmp_dir = tempfile.mkdtemp(prefix="rf_ae_")
-    try:
-        opt_tmp = os.path.join(tmp_dir, "rf_optimize.lua")
-        usr_tmp = os.path.join(tmp_dir, "rf_user.lua")
-        with open(opt_tmp, "w", encoding="utf-8") as f:
-            f.write(build_optimize_lua(fps_cap=fps_cap, disable_3d=disable_3d))
-        if user_lua:
-            with open(usr_tmp, "w", encoding="utf-8") as f:
-                f.write(user_lua)
-
-        for d in dirs:
-            if os.path.isdir(d) or d in ("/sdcard/Delta/Autoexecute", "/sdcard/Noka/Autoexecute"):
-                cp_usr = f"&& cat {shlex.quote(usr_tmp)} > {shlex.quote(d + '/rf_user.lua')}" if user_lua else f"&& rm -f {shlex.quote(d + '/rf_user.lua')}"
-                exec_sh(f"mkdir -p {shlex.quote(d)} && cat {shlex.quote(opt_tmp)} > {shlex.quote(d + '/rf_optimize.lua')} {cp_usr} 2>/dev/null || true")
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-# ============================================================
-# QUÉT GÓI, PID, UDP & ĐO CPU/RAM
-# ============================================================
-def scan_roblox_packages():
-    found = set()
-    for line in run_sh('cmd package query-activities -a android.intent.action.VIEW -d "roblox://"').splitlines():
-        line = line.strip()
-        if line.startswith("packageName="):
-            pkg = line.split("=", 1)[1].strip()
-            if pkg and not any(k in pkg.lower() for k in EXCLUDED_KEYWORDS):
-                found.add(pkg)
-    for line in run_sh("pm list packages -3").splitlines():
-        pkg = line.replace("package:", "").strip()
-        low = pkg.lower()
-        if pkg and not any(k in low for k in EXCLUDED_KEYWORDS) and any(k in low for k in CLIENT_KEYWORDS):
-            found.add(pkg)
-    return sorted(found, key=lambda s: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s)])
-
-def read_pkg_user(pkg):
-    if not HAS_ROOT:
-        return "", ""
-    base = f"/data/data/{pkg}"
-    raw = run_sh(f"cat {shlex.quote(base + '/files/appData/LocalStorage/appStorage.json')} 2>/dev/null", timeout=2)
-    if raw:
-        try:
-            d = json.loads(raw)
-            uid = str(d.get("UserId") or "")
-            uname = str(d.get("Username") or "")
-            if uid.isdigit() and int(uid) > 0:
-                return uid, uname
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for k, v in DEFAULT_CONFIG.items():
+                if k not in data:
+                    data[k] = v
+            return data
         except Exception:
             pass
-    xml = run_sh(f"grep -E 'name=\"(userid_long|username)\"' {shlex.quote(base + '/shared_prefs/prefs.xml')} 2>/dev/null", timeout=2)
-    um = re.search(r'name="userid_long"[^>]*?(?:value="(\d+)"|>(\d+)<)', xml)
-    nm = re.search(r'name="username"[^>]*>([^<]+)<', xml)
-    return (um.group(1) or um.group(2) if um else ""), (nm.group(1).strip() if nm else "")
+    return json.loads(json.dumps(DEFAULT_CONFIG))
 
-def get_running_pids(packages):
-    pkg_set = set(packages)
-    pid_map = {p: [] for p in packages}
+def save_config(cfg):
     try:
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
-                continue
-            try:
-                with open(f"/proc/{entry}/cmdline", "rb") as f:
-                    cmd = f.read().split(b"\x00", 1)[0].decode("utf-8", "ignore")
-                if cmd in pkg_set:
-                    pid_map[cmd].append(entry)
-            except Exception:
-                continue
-    except Exception:
-        pass
-    if any(pid_map.values()):
-        return pid_map
-    out = run_sh("ps -A -o PID,ARGS", timeout=3)
-    for ln in out.splitlines()[1:]:
-        parts = ln.split(None, 1)
-        if len(parts) == 2 and parts[0].isdigit():
-            name = parts[1].split()[0]
-            if name in pkg_set:
-                pid_map[name].append(parts[0])
-    return pid_map
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        print(f"{C_RED}[!] Lỗi lưu config: {e}{C_RESET}")
 
-def has_game_udp(pids):
-    for pid in pids:
-        for netf in (f"/proc/{pid}/net/udp", f"/proc/{pid}/net/udp6"):
-            try:
-                with open(netf, "r") as f:
-                    for ln in f.readlines()[1:]:
-                        cols = ln.split()
-                        if len(cols) >= 3 and not cols[2].endswith(":0000") and not cols[2].startswith("00000000:"):
-                            return True
-            except Exception:
-                continue
-    return False
-
-def get_disconnect_errors(pid_map):
-    all_pids = [p for plist in pid_map.values() for p in plist]
-    if not all_pids:
-        return {}
-    pid_to_pkg = {p: pkg for pkg, plist in pid_map.items() for p in plist}
-    pat_pid = "|".join(all_pids)
-    pat_code = "|".join(ROBLOX_DISCONNECT_CODES)
-    logs = run_sh(f"logcat -d -v threadtime -t 100 2>/dev/null | grep -E ' +({pat_pid}) ' || true", timeout=3)
-    errs = {}
-    for ln in reversed(logs.splitlines()):
-        m = re.match(r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+(\d+)\s", ln)
-        if not m:
-            continue
-        pkg = pid_to_pkg.get(m.group(1))
-        if not pkg or pkg in errs:
-            continue
-        low = ln.lower()
-        if "idled for 20 minutes" in low:
-            errs[pkg] = "278"
-        elif "same account launched" in low:
-            errs[pkg] = "273"
-        else:
-            mc = re.search(rf"(?:error\s*code|disconnect|kicked)[^\n]{{0,40}}\b({pat_code})\b", low)
-            if mc:
-                errs[pkg] = mc.group(1)
-    return errs
-
-_PREV_CPU = None
-def get_cpu_ram():
-    global _PREV_CPU
-    cpu = 0.0
+def run_cmd(cmd):
     try:
-        with open("/proc/stat", "r") as f:
-            p = f.readline().split()
-        vals = [int(x) for x in p[1:8]]
-        idle = vals[3] + vals[4]
-        tot = sum(vals)
-        if _PREV_CPU and tot > _PREV_CPU[0]:
-            cpu = round(max(0.0, min(100.0, (1.0 - (idle - _PREV_CPU[1]) / (tot - _PREV_CPU[0])) * 100.0)), 1)
-        _PREV_CPU = (tot, idle)
+        res = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=15)
+        return res.stdout.strip()
     except Exception:
-        pass
-
-    used_gb, tot_gb = 0.0, 0.0
-    try:
-        mi = {}
-        with open("/proc/meminfo", "r") as f:
-            for ln in f:
-                ps = ln.split()
-                if len(ps) >= 2 and ps[1].isdigit():
-                    mi[ps[0].rstrip(":")] = int(ps[1])
-        tot_kb = mi.get("MemTotal", 0)
-        avail_kb = mi.get("MemAvailable", mi.get("MemFree", 0) + mi.get("Cached", 0))
-        tot_gb = round(tot_kb / 1048576.0, 2)
-        used_gb = round(max(0, tot_kb - avail_kb) / 1048576.0, 2)
-    except Exception:
-        pass
-    return cpu, used_gb, tot_gb
-
-def mask_username(name):
-    if not name:
-        return "******..."
-    if len(name) <= 3:
-        return "*" * len(name)
-    return "******" + name[-3:]
-
-def fmt_uptime(sec):
-    s = int(max(0, sec))
-    h, rem = divmod(s, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h}h {m}m {s}s"
-
-def build_uri(game_id, vip):
-    vip = (vip or "").strip()
-    gid = str(game_id or "").strip()
-    if vip:
-        if vip.startswith(("roblox://", "https://", "http://")):
-            if "http" in vip and "/games/" in vip:
-                parsed = urllib.parse.urlparse(vip)
-                qs = urllib.parse.parse_qs(parsed.query)
-                code = (qs.get("privateServerLinkCode") or qs.get("linkCode") or [""])[0]
-                mg = re.search(r"/games/(\d+)", parsed.path)
-                rg = mg.group(1) if mg else gid
-                if rg and code:
-                    return f"roblox://placeId={rg}&linkCode={urllib.parse.quote(code)}"
-            return vip
-        if gid:
-            return f"roblox://placeId={gid}&linkCode={urllib.parse.quote(vip)}"
-    return f"roblox://placeId={gid}"
-
-# ============================================================
-# GIAO DIỆN TỰ CO GIÃN THEO Ô CHIA ĐÔI MÀN HÌNH
-# ============================================================
-def read_key(timeout):
-    if not HAS_TTY:
-        time.sleep(timeout)
         return ""
-    fd = sys.stdin.fileno()
-    old = termios.tcgetattr(fd)
+
+def check_root():
+    uid = run_cmd("id -u")
+    return uid == "0"
+
+def clear_screen():
+    os.system("clear")
+
+def print_banner():
+    banner = f"""{C_BLUE}{C_BOLD}
+█ █ █ █ ▄▀▄ █▄ █ ▀█▀ ▄▀▄ █▄ ▄█   █▀▄ █▀▀   █ ▄▀▄ █▄ █
+▄▀▄ █▄█ █▀█ █ ▀█  █  █▀█ █ ▀ █   █▀▄ █▀▀ ▄ █ █ █ █ ▀█
+▀ ▀  ▀  ▀ ▀ ▀  ▀  ▀  ▀ ▀ ▀   ▀   ▀ ▀ ▀▀▀ ▀▄▀  ▀  ▀  ▀{C_RESET}"""
+    print(banner)
+
+def print_status_header(cfg):
+    pkg_count = len(cfg.get("packages", {}))
+    ui_time = cfg.get("check_ui_time", 180)
+    delay = cfg.get("launch_delay", 15)
+    cache_st = f"{C_GREEN}Enable{C_RESET}" if cfg.get("auto_clear_cache") else f"{C_RED}Disable{C_RESET}"
+    print(f"{C_GREEN}Check executor method: {C_CYAN}Local Bridge (No Server){C_RESET}")
+    print(f"{C_GREEN}Key / Cookie system: {C_YELLOW}Disabled (Free Offline){C_RESET}")
+    print(f"{C_GREEN}Selected packages: {C_WHITE}{pkg_count}{C_RESET}")
+    print(f"{C_GREEN}Check UI time: {C_YELLOW}{ui_time}s{C_RESET}")
+    print(f"{C_GREEN}Launch delay: {C_YELLOW}{delay}s{C_RESET}")
+    print(f"{C_GREEN}Auto clear cache: {cache_st}")
+
+def get_cpu_ram():
+    # Đọc RAM từ /proc/meminfo
+    ram_pct = 0.0
     try:
-        tty.setcbreak(fd)
-        r, _, _ = select.select([sys.stdin], [], [], timeout)
-        return sys.stdin.read(1) if r else ""
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        mem_total = 0
+        mem_avail = 0
+        with open("/proc/meminfo", "r") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_avail = int(line.split()[1])
+        if mem_total > 0:
+            ram_pct = round(((mem_total - mem_avail) / mem_total) * 100.0, 1)
+    except Exception:
+        pass
 
-def draw_ui(cfg, rows, start_ts, running, note):
-    cols = shutil.get_terminal_size((50, 24)).columns
-    cpu, used_gb, tot_gb = get_cpu_ram()
-    up_str = fmt_uptime(time.time() - start_ts)
-    inst_cnt = len(rows)
-    state_tag = f"{C_GREEN}RUN{C_RESET}" if running else f"{C_YELLOW}PAUSE{C_RESET}"
-    fps_tag = f"{cfg.get('fps_cap', 12)}fps"
-    d3d_tag = "3D:OFF" if cfg.get("disable_3d", True) else "3D:ON"
+    # Đọc CPU từ /proc/stat
+    cpu_pct = 0.0
+    try:
+        def read_cpu():
+            with open("/proc/stat", "r") as f:
+                parts = [float(x) for x in f.readline().split()[1:8]]
+            idle = parts[3] + parts[4]
+            total = sum(parts)
+            return idle, total
+        i1, t1 = read_cpu()
+        time.sleep(0.15)
+        i2, t2 = read_cpu()
+        dt = t2 - t1
+        if dt > 0:
+            cpu_pct = round((1.0 - (i2 - i1) / dt) * 100.0, 2)
+    except Exception:
+        pass
+    return cpu_pct, ram_pct
 
-    out = ["\033[H"]
-    if cols < 74:
-        # Chế độ gọn cho màn hình chia đôi (Split-Screen)
-        w = max(38, cols - 2)
-        bar = "─" * w
-        out.append(f"{C_WHITE}{C_BOLD}┌{bar}┐{C_RESET}")
-        out.append(f"{C_WHITE}{C_BOLD}│ ⚡ DAWN REJOIN TURBO ({fps_tag} • {d3d_tag})".ljust(w + 1) + f"│{C_RESET}")
-        out.append(f"{C_WHITE}{C_BOLD}└{bar}┘{C_RESET}")
-        out.append(f" CPU:{C_CYAN}{cpu:.1f}%{C_RESET} │ RAM:{C_YELLOW}{used_gb:.2f}/{tot_gb:.1f}G{C_RESET}")
-        out.append(f" Tab:{C_GREEN}{inst_cnt}{C_RESET} │ Up:{up_str} [{state_tag}]")
-        sep = "+---------------+---------+--------+-----------+"
-        out.append(sep)
-        out.append("| Package       | User    | Status | Info      |")
-        out.append(sep)
-        if not rows:
-            out.append("| Nhan [2] de quet Clone & nap toi uu CPU/RAM    |")
-        else:
-            for r in rows:
-                short_p = r["pkg"].replace("com.roblox.", "rblx.")[:13].ljust(13)
-                usr = r["user"][:7].ljust(7)
-                st = f"{C_GREEN}On ✅ {C_RESET}" if r["online"] else (f"{C_YELLOW}Join⏳{C_RESET}" if r["joining"] else f"{C_RED}Off ❌{C_RESET}")
-                inf = r["short_info"][:9].ljust(9)
-                out.append(f"| {short_p} | {usr} | {st} | {inf} |")
-        out.append(sep)
-        out.append(f" {C_DIM}{note[:w]}{C_RESET}")
-        out.append(f" {C_GREEN}[1]{C_RESET}Run {C_GREEN}[2]{C_RESET}Quet {C_GREEN}[3]{C_RESET}Game {C_GREEN}[4]{C_RESET}DonRAM {C_GREEN}[6]{C_RESET}3D {C_RED}[0]{C_RESET}Exit\033[J")
+def get_installed_roblox_packages():
+    out = run_cmd("pm list packages | grep -i roblox")
+    pkgs = []
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("package:"):
+            pkg = line.split(":", 1)[1].strip()
+            if pkg:
+                pkgs.append(pkg)
+    return sorted(pkgs)
+
+def parse_server_link(raw_input):
+    raw = raw_input.strip()
+    if not raw:
+        return None, None
+    # Nếu chỉ nhập Place ID (số)
+    if raw.isdigit():
+        return raw, f"roblox://placeId={raw}"
+    # Nếu đã là roblox://
+    if raw.startswith("roblox://"):
+        m = re.search(r"placeId=(\d+)", raw)
+        pid = m.group(1) if m else "0"
+        return pid, raw
+    # Link https://www.roblox.com/games/<placeId>/...?privateServerLinkCode=<code>
+    m_place = re.search(r"roblox\.com/games/(\d+)", raw)
+    parsed = urlparse(raw)
+    qs = parse_qs(parsed.query)
+    link_code = qs.get("privateServerLinkCode", [None])[0] or qs.get("linkCode", [None])[0]
+    if m_place:
+        pid = m_place.group(1)
+        if link_code:
+            return pid, f"roblox://placeId={pid}&linkCode={link_code}"
+        return pid, f"roblox://placeId={pid}"
+    # Link dạng /share?code=...&type=Server
+    if "roblox.com/share" in raw:
+        return "share", raw
+    return "custom", raw
+
+def get_package_user_info(pkg):
+    """Đọc UserId & Username của package từ appStorage.json (cần Root)"""
+    storage_paths = [
+        f"/data/data/{pkg}/files/appData/LocalStorage/appStorage.json",
+        f"/data/user/0/{pkg}/files/appData/LocalStorage/appStorage.json",
+    ]
+    for sp in storage_paths:
+        if os.path.exists(sp):
+            try:
+                with open(sp, "r", encoding="utf-8", errors="ignore") as f:
+                    data = json.load(f)
+                uid = str(data.get("UserId", "")).strip()
+                uname = str(data.get("Username", "")).strip()
+                if uid and uid != "-1" and uid != "0":
+                    return uid, uname
+            except Exception:
+                pass
+    return "", ""
+
+def mask_name(name, do_mask=True):
+    if not name:
+        return "Unknown"
+    if not do_mask or len(name) <= 4:
+        return name
+    return "***" + name[-4:]
+
+def find_heartbeat(uid):
+    """Tìm file heartbeat.json của UserId trong thư mục Workspace của các Executor"""
+    if not uid:
+        return None
+    search_roots = [
+        "/sdcard",
+        "/storage/emulated/0",
+        "/data/media/0",
+    ]
+    for root in search_roots:
+        pattern = os.path.join(root, "*", "Workspace", "oc_bridge", str(uid), "heartbeat.json")
+        matches = glob.glob(pattern)
+        if not matches:
+            pattern2 = os.path.join(root, "*", "workspace", "oc_bridge", str(uid), "heartbeat.json")
+            matches = glob.glob(pattern2)
+        if matches:
+            # Lấy file mới nhất
+            matches.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+            try:
+                with open(matches[0], "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+    return None
+
+def is_pkg_running(pkg):
+    out = run_cmd(f"pidof {pkg}")
+    return bool(out.strip())
+
+def launch_package(pkg, deep_link, clear_cache=False):
+    run_cmd(f"am force-stop {pkg}")
+    time.sleep(0.6)
+    if clear_cache:
+        run_cmd(f"rm -rf /data/data/{pkg}/cache/* /data/user/0/{pkg}/cache/*")
+    # Mở app trước để khởi tạo tiến trình sạch
+    run_cmd(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
+    time.sleep(2.0)
+    if deep_link:
+        safe_uri = deep_link.replace('"', '\\"')
+        run_cmd(f'am start -a android.intent.action.VIEW -d "{safe_uri}" -p {pkg}')
+
+def randomize_android_id():
+    new_id = "".join(random.choices("0123456789abcdef", k=16))
+    run_cmd(f"settings put secure android_id {new_id}")
+    return new_id
+
+def deploy_lua_to_executors():
+    if not os.path.exists(CLIENT_LUA_FILE):
+        print(f"{C_RED}[!] Không tìm thấy file {CLIENT_LUA_FILE} cạnh script Python!{C_RESET}")
+        return 0
+    bases = ["/sdcard", "/storage/emulated/0"]
+    exec_names = ["Delta", "Codex", "Arceus X", "Fluxus", "Hydrogen", "Vegax", "Cryptic", "Evon"]
+    copied = 0
+    seen_dirs = set()
+    for b in bases:
+        for en in exec_names:
+            for sub in ["Autoexec", "autoexec", "AutoExec"]:
+                target_dir = os.path.join(b, en, sub)
+                if os.path.isdir(target_dir):
+                    real_d = os.path.realpath(target_dir)
+                    if real_d not in seen_dirs:
+                        seen_dirs.add(real_d)
+                        dst = os.path.join(target_dir, "xuantam_client.lua")
+                        run_cmd(f'cp -f "{CLIENT_LUA_FILE}" "{dst}"')
+                        print(f"{C_GREEN}[+] Đã chép xuantam_client.lua -> {dst}{C_RESET}")
+                        copied += 1
+    return copied
+
+# ==========================================
+# MENU ACTIONS
+# ==========================================
+
+def menu_select_packages(cfg):
+    pkgs = get_installed_roblox_packages()
+    if not pkgs:
+        print(f"\n{C_RED}[!] Không tìm thấy package Roblox nào trên máy!{C_RESET}")
+        input("Nhấn Enter để quay lại...")
+        return
+    print(f"\n{C_CYAN}Danh sách package Roblox tìm thấy:{C_RESET}")
+    for idx, p in enumerate(pkgs, 1):
+        uid, uname = get_package_user_info(p)
+        u_str = f" ({uname})" if uname else ""
+        mark = f"{C_GREEN}[Đã chọn]{C_RESET}" if p in cfg["packages"] else ""
+        print(f"  {C_YELLOW}{idx}.{C_RESET} {p}{C_GRAY}{u_str}{C_RESET} {mark}")
+
+    sel = input(f"\n{C_WHITE}Nhập số thứ tự package muốn chọn (vd: 1,2,3 hoặc all): {C_RESET}").strip()
+    if not sel:
+        return
+    chosen = []
+    if sel.lower() == "all":
+        chosen = pkgs
     else:
-        # Chế độ toàn màn hình (Full Width)
-        out.append(f"{C_WHITE}{C_BOLD}┌────────────────────────────────────────────────────────────────────────────┐{C_RESET}")
-        out.append(f"{C_WHITE}{C_BOLD}│  ____                        ____       _       _                          │{C_RESET}")
-        out.append(f"{C_WHITE}{C_BOLD}│ |  _ \\  __ ___      ___ __  |  _ \\ ___ (_) ___ (_)_ __                     │{C_RESET}")
-        out.append(f"{C_WHITE}{C_BOLD}│ | | | |/ _` \\ \\ /\\ / / '_ \\ | |_) / _ \\| |/ _ \\| | '_ \\                    │{C_RESET}")
-        out.append(f"{C_WHITE}{C_BOLD}│ | |_| | (_| |\\ V  V /| | | ||  _ <  __/| | (_) | | | | |                   │{C_RESET}")
-        out.append(f"{C_WHITE}{C_BOLD}│ |____/ \\__,_| \\_/\\_/ |_| |_||_| \\_\\___|/ |\\___/|_|_| |_|                   │{C_RESET}")
-        out.append(f"{C_WHITE}{C_BOLD}│                                      |__/   {C_DIM}Redfinger Turbo ({fps_tag}/{d3d_tag}){C_RESET}{C_WHITE}{C_BOLD}   │{C_RESET}")
-        out.append(f"{C_WHITE}{C_BOLD}└────────────────────────────────────────────────────────────────────────────┘{C_RESET}")
-        out.append(
-            f" 🖥  CPU: {C_CYAN}{cpu:.1f}%{C_RESET} | "
-            f"🧠 RAM: {C_YELLOW}{used_gb:.2f}GB/{tot_gb:.2f}GB{C_RESET} | "
-            f"🔥 Instances: {C_GREEN}{inst_cnt}{C_RESET} | "
-            f"⏱ Uptime: {C_WHITE}{up_str}{C_RESET} [{state_tag}]"
-        )
-        sep = "+-----------------------+-------------+------------+----------------------+-------------+-------+"
-        out.append(sep)
-        out.append("| Package               | User        | Status     | Info                 | Time        | Delay |")
-        out.append(sep)
-        if not rows:
-            out.append("| Chua tim thay package Roblox nao. Nhan [2] de quet Clone & nap Cookie!                        |")
-        else:
-            for r in rows:
-                pkg_col = r["pkg"][:21].ljust(21)
-                usr_col = r["user"][:11].ljust(11)
-                if r["online"]:
-                    st_col = f"{C_GREEN}Online ✅ {C_RESET}"
-                elif r["joining"]:
-                    st_col = f"{C_YELLOW}Joining ⏳{C_RESET}"
-                else:
-                    st_col = f"{C_RED}Offline ❌{C_RESET}"
-                inf_col = r["info"][:20].ljust(20)
-                tim_col = r["time"][:11].ljust(11)
-                dly_col = f"{r['delay']}s".ljust(5)
-                out.append(f"| {pkg_col} | {usr_col} | {st_col} | {inf_col} | {tim_col} | {dly_col} |")
-        out.append(sep)
-        out.append(f" {C_DIM}PlaceID: {cfg.get('game_id')} | VIP: {'Co' if cfg.get('private_server') else 'Khong'} | {note}{C_RESET}")
-        out.append(f" {C_GREEN}[1]{C_RESET} Chay/Dung  {C_GREEN}[2]{C_RESET} Quet & Cookie  {C_GREEN}[3]{C_RESET} Doi Game  {C_GREEN}[4]{C_RESET} Ep Don RAM/CPU  {C_GREEN}[6]{C_RESET} Bat/Tat 3D  {C_RED}[5]{C_RESET} Tat All  {C_RED}[0]{C_RESET} Thoat\033[J")
+        for part in sel.split(","):
+            part = part.strip()
+            if part.isdigit():
+                i = int(part) - 1
+                if 0 <= i < len(pkgs):
+                    chosen.append(pkgs[i])
+    if not chosen:
+        print(f"{C_RED}[!] Lựa chọn không hợp lệ.{C_RESET}")
+        time.sleep(1.2)
+        return
 
-    sys.stdout.write("\n".join(out) + "\n")
-    sys.stdout.flush()
+    mode = input(f"{C_WHITE}Dùng chung 1 link cho tất cả (1) hay nhập riêng từng acc (2)? [1/2]: {C_RESET}").strip()
+    if mode == "2":
+        for p in chosen:
+            raw_link = input(f"  Link/PlaceID cho {C_CYAN}{p}{C_RESET}: ").strip()
+            pid, dlink = parse_server_link(raw_link)
+            if dlink:
+                cfg["packages"][p] = {"place_id": pid, "link": dlink, "raw": raw_link}
+    else:
+        raw_link = input(f"{C_WHITE}Nhập Link Private Server hoặc Place ID: {C_RESET}").strip()
+        pid, dlink = parse_server_link(raw_link)
+        if dlink:
+            for p in chosen:
+                cfg["packages"][p] = {"place_id": pid, "link": dlink, "raw": raw_link}
+    save_config(cfg)
+    print(f"{C_GREEN}[✓] Đã lưu cấu hình cho {len(chosen)} package!{C_RESET}")
+    time.sleep(1.2)
+
+def menu_auto_select_all(cfg):
+    pkgs = get_installed_roblox_packages()
+    if not pkgs:
+        print(f"\n{C_RED}[!] Không tìm thấy package Roblox nào!{C_RESET}")
+        time.sleep(1.5)
+        return
+    raw_link = input(f"\n{C_WHITE}Nhập 1 Link Server / Place ID áp dụng cho toàn bộ {len(pkgs)} package: {C_RESET}").strip()
+    pid, dlink = parse_server_link(raw_link)
+    if not dlink:
+        print(f"{C_RED}[!] Link không hợp lệ!{C_RESET}")
+        time.sleep(1.2)
+        return
+    cfg["packages"] = {}
+    for p in pkgs:
+        cfg["packages"][p] = {"place_id": pid, "link": dlink, "raw": raw_link}
+    save_config(cfg)
+    print(f"{C_GREEN}[✓] Đã gán toàn bộ {len(pkgs)} package vào server!{C_RESET}")
+    time.sleep(1.2)
+
+def menu_list_selected(cfg):
+    print(f"\n{C_CYAN}=== Danh sách Package đã cấu hình ==={C_RESET}")
+    if not cfg["packages"]:
+        print(f"{C_GRAY}  (Chưa có package nào được chọn){C_RESET}")
+    else:
+        for idx, (pkg, info) in enumerate(cfg["packages"].items(), 1):
+            uid, uname = get_package_user_info(pkg)
+            u_disp = uname if uname else "Chưa đăng nhập / Chưa rõ"
+            print(f"  {C_YELLOW}{idx}.{C_RESET} {C_GREEN}{pkg}{C_RESET} | Acc: {C_WHITE}{u_disp}{C_RESET} | Place: {C_CYAN}{info.get('place_id')}{C_RESET}")
+    input(f"\n{C_GRAY}Nhấn Enter để quay lại...{C_RESET}")
+
+def menu_open_all_tabs(cfg):
+    if not cfg["packages"]:
+        print(f"\n{C_RED}[!] Chưa chọn package nào! Hãy chọn ở mục 3 hoặc 5 trước.{C_RESET}")
+        time.sleep(1.5)
+        return
+    delay = cfg.get("launch_delay", 15)
+    print(f"\n{C_CYAN}[*] Đang mở lần lượt {len(cfg['packages'])} tab Roblox (delay {delay}s)...{C_RESET}")
+    for idx, (pkg, info) in enumerate(cfg["packages"].items(), 1):
+        print(f"  [{idx}/{len(cfg['packages'])}] Launching {C_GREEN}{pkg}{C_RESET}...")
+        launch_package(pkg, info.get("link", ""), cfg.get("auto_clear_cache", True))
+        if idx < len(cfg["packages"]):
+            time.sleep(delay)
+    print(f"{C_GREEN}[✓] Đã mở xong tất cả các tab!{C_RESET}")
+    time.sleep(1.5)
+
+def menu_configuration(cfg):
+    while True:
+        clear_screen()
+        print_banner()
+        print(f"\n{C_PURPLE}{C_BOLD}=== CONFIGURATION (XUANTAM REJON) ==={C_RESET}")
+        print(f"  {C_YELLOW}1.{C_RESET} Check UI time (hiện tại: {C_CYAN}{cfg.get('check_ui_time', 180)}s{C_RESET})")
+        print(f"  {C_YELLOW}2.{C_RESET} Delay mở giữa các tab (hiện tại: {C_CYAN}{cfg.get('launch_delay', 15)}s{C_RESET})")
+        print(f"  {C_YELLOW}3.{C_RESET} Tự động xóa cache khi rejoin (hiện tại: {C_CYAN}{cfg.get('auto_clear_cache')}{C_RESET})")
+        print(f"  {C_YELLOW}4.{C_RESET} Ẩn bớt tên nhân vật *** (hiện tại: {C_CYAN}{cfg.get('mask_username')}{C_RESET})")
+        print(f"  {C_YELLOW}5.{C_RESET} Xóa toàn bộ danh sách package đã chọn")
+        print(f"  {C_RED}0.{C_RESET} Quay lại menu chính")
+        ch = input(f"\n{C_PURPLE}Chọn mục: {C_RESET}").strip()
+        if ch == "1":
+            val = input("Nhập số giây Check UI time (khuyên dùng 150-240): ").strip()
+            if val.isdigit() and int(val) >= 30:
+                cfg["check_ui_time"] = int(val)
+                save_config(cfg)
+        elif ch == "2":
+            val = input("Nhập số giây delay giữa các tab (khuyên dùng 10-25): ").strip()
+            if val.isdigit() and int(val) >= 2:
+                cfg["launch_delay"] = int(val)
+                save_config(cfg)
+        elif ch == "3":
+            cfg["auto_clear_cache"] = not cfg.get("auto_clear_cache", True)
+            save_config(cfg)
+        elif ch == "4":
+            cfg["mask_username"] = not cfg.get("mask_username", True)
+            save_config(cfg)
+        elif ch == "5":
+            cfg["packages"] = {}
+            save_config(cfg)
+            print(f"{C_GREEN}Đã reset danh sách package!{C_RESET}")
+            time.sleep(1)
+        elif ch == "0":
+            break
+
+# ==========================================
+# AUTO REJOIN WATCHDOG LOOP
+# ==========================================
+
+def start_auto_rejoin(cfg, use_bypass=False):
+    if not cfg["packages"]:
+        print(f"\n{C_RED}[!] Chưa có package nào được cấu hình! Hãy chọn mục 3 hoặc 5 trước.{C_RESET}")
+        time.sleep(1.8)
+        return
+
+    if use_bypass:
+        new_aid = randomize_android_id()
+        print(f"{C_YELLOW}[*] Bypass Mode: Đã đổi Android ID sang {new_id}{C_RESET}")
+        time.sleep(1.0)
+
+    state = {}
+    now = time.time()
+    delay = cfg.get("launch_delay", 15)
+    for idx, pkg in enumerate(cfg["packages"].keys()):
+        uid, uname = get_package_user_info(pkg)
+        state[pkg] = {
+            "uid": uid,
+            "username": uname,
+            "status": f"Waiting turn to launch ({idx * delay}s)...",
+            "color": C_YELLOW,
+            "next_launch_at": now + (idx * delay),
+            "launched_at": 0,
+            "last_hb_ts": 0,
+            "zero_fps_streak": 0,
+        }
+
+    logs = []
+    def add_log(msg):
+        ts_str = time.strftime("%H:%M:%S")
+        logs.append(f"{C_GRAY}[{ts_str}]{C_RESET} {msg}")
+        if len(logs) > 12:
+            logs.pop(0)
+
+    add_log(f"{C_GREEN}Bắt đầu giám sát {len(state)} tài khoản (Nhấn Ctrl+C để dừng)...{C_RESET}")
+    ui_timeout = cfg.get("check_ui_time", 180)
+    do_mask = cfg.get("mask_username", True)
+
+    try:
+        while True:
+            now = time.time()
+            cpu_pct, ram_pct = get_cpu_ram()
+
+            for pkg, info in cfg["packages"].items():
+                st = state[pkg]
+                # Cập nhật lại uid/username nếu trước đó chưa đọc được
+                if not st["uid"] or not st["username"]:
+                    u_id, u_nm = get_package_user_info(pkg)
+                    if u_id:
+                        st["uid"] = u_id
+                    if u_nm:
+                        st["username"] = u_nm
+
+                # Đang chờ tới lượt mở lần đầu
+                if st["launched_at"] == 0:
+                    rem = int(st["next_launch_at"] - now)
+                    if rem > 0:
+                        st["status"] = f"Waiting turn to launch ({rem}s)..."
+                        st["color"] = C_YELLOW
+                        continue
+                    else:
+                        st["status"] = "Initializing..."
+                        st["color"] = C_CYAN
+                        st["launched_at"] = now
+                        st["zero_fps_streak"] = 0
+                        add_log(f"Launching {C_CYAN}{pkg}{C_RESET} ({mask_name(st['username'], do_mask)})")
+                        launch_package(pkg, info.get("link", ""), cfg.get("auto_clear_cache", True))
+                        continue
+
+                # Kiểm tra tiến trình còn sống không
+                running = is_pkg_running(pkg)
+                if not running:
+                    st["status"] = "Crashed / Closed - Rejoining..."
+                    st["color"] = C_RED
+                    st["launched_at"] = now
+                    st["zero_fps_streak"] = 0
+                    if use_bypass:
+                        randomize_android_id()
+                    add_log(f"{C_RED}[!] {pkg} bị tắt đột ngột -> Đang mở lại...{C_RESET}")
+                    launch_package(pkg, info.get("link", ""), cfg.get("auto_clear_cache", True))
+                    continue
+
+                # Kiểm tra heartbeat.json từ xuantam_client.lua
+                hb = find_heartbeat(st["uid"])
+                elapsed_since_launch = now - st["launched_at"]
+
+                if hb and isinstance(hb, dict):
+                    if hb.get("username"):
+                        st["username"] = str(hb.get("username"))
+                    hb_ts = float(hb.get("ts", 0))
+                    age = now - hb_ts
+                    err_prompt = hb.get("error_prompt", False)
+                    err_code = str(hb.get("error_code", "")).strip()
+                    fps = hb.get("fps")
+                    ping = hb.get("ping_ms")
+
+                    # Chỉ xét heartbeat thuộc phiên chạy hiện tại (sau lúc launch - 5s)
+                    if hb_ts >= (st["launched_at"] - 5):
+                        if err_prompt or err_code:
+                            code_lbl = err_code if err_code else "DISCONNECT"
+                            st["status"] = f"Error ({code_lbl}) - Rejoining..."
+                            st["color"] = C_RED
+                            st["launched_at"] = now
+                            st["zero_fps_streak"] = 0
+                            if use_bypass:
+                                randomize_android_id()
+                            add_log(f"{C_RED}[!] {mask_name(st['username'], do_mask)} dính lỗi {code_lbl} -> Rejoin!{C_RESET}")
+                            launch_package(pkg, info.get("link", ""), cfg.get("auto_clear_cache", True))
+                            continue
+
+                        if age > 45:
+                            st["status"] = f"Frozen ({int(age)}s) - Rejoining..."
+                            st["color"] = C_RED
+                            st["launched_at"] = now
+                            add_log(f"{C_RED}[!] {mask_name(st['username'], do_mask)} treo heartbeat {int(age)}s -> Rejoin!{C_RESET}")
+                            launch_package(pkg, info.get("link", ""), cfg.get("auto_clear_cache", True))
+                            continue
+
+                        if fps == 0:
+                            st["zero_fps_streak"] += 1
+                        else:
+                            st["zero_fps_streak"] = 0
+
+                        if st["zero_fps_streak"] >= 5:
+                            st["status"] = "0 FPS Freeze - Rejoining..."
+                            st["color"] = C_RED
+                            st["launched_at"] = now
+                            st["zero_fps_streak"] = 0
+                            add_log(f"{C_RED}[!] {mask_name(st['username'], do_mask)} đứng hình 0 FPS -> Rejoin!{C_RESET}")
+                            launch_package(pkg, info.get("link", ""), cfg.get("auto_clear_cache", True))
+                            continue
+
+                        fps_txt = f"{fps} FPS" if fps is not None else "OK"
+                        ping_txt = f" | {ping}ms" if ping is not None else ""
+                        st["status"] = f"Joined ({fps_txt}{ping_txt})"
+                        st["color"] = C_GREEN
+                        continue
+
+                # Chưa có heartbeat mới
+                if elapsed_since_launch > ui_timeout:
+                    st["status"] = f"Timeout ({ui_timeout}s) - Relaunching..."
+                    st["color"] = C_RED
+                    st["launched_at"] = now
+                    if use_bypass:
+                        randomize_android_id()
+                    add_log(f"{C_YELLOW}Executor did not load within {ui_timeout}s for {pkg} -> Relaunching...{C_RESET}")
+                    launch_package(pkg, info.get("link", ""), cfg.get("auto_clear_cache", True))
+                else:
+                    st["status"] = f"Initializing ({int(elapsed_since_launch)}s)..."
+                    st["color"] = C_CYAN
+
+            # Vẽ giao diện Dashboard giống ảnh
+            clear_screen()
+            print_banner()
+            print_status_header(cfg)
+            print(f"{C_WHITE}{C_BOLD}        CPU: {cpu_pct}% | RAM: {ram_pct}%{C_RESET}")
+
+            w_pkg, w_usr, w_sts = 20, 14, 28
+            top_b = f"┌{'─'*w_pkg}┬{'─'*w_usr}┬{'─'*w_sts}┐"
+            mid_b = f"├{'─'*w_pkg}┼{'─'*w_usr}┼{'─'*w_sts}┤"
+            bot_b = f"└{'─'*w_pkg}┴{'─'*w_usr}┴{'─'*w_sts}┘"
+
+            print(C_GRAY + top_b + C_RESET)
+            print(
+                f"{C_GRAY}│{C_RESET} {C_PURPLE}{'Package':<{w_pkg-2}}{C_RESET} "
+                f"{C_GRAY}│{C_RESET} {C_PURPLE}{'Username':<{w_usr-2}}{C_RESET} "
+                f"{C_GRAY}│{C_RESET} {C_PURPLE}{'Status':<{w_sts-2}}{C_RESET} {C_GRAY}│{C_RESET}"
+            )
+            print(C_GRAY + mid_b + C_RESET)
+
+            for pkg, st in state.items():
+                p_disp = (pkg[:w_pkg-4] + "..") if len(pkg) > w_pkg - 2 else pkg
+                u_raw = mask_name(st["username"], do_mask)
+                u_disp = (u_raw[:w_usr-4] + "..") if len(u_raw) > w_usr - 2 else u_raw
+                s_raw = st["status"]
+                s_disp = (s_raw[:w_sts-4] + "..") if len(s_raw) > w_sts - 2 else s_raw
+                col = st["color"]
+                print(
+                    f"{C_GRAY}│{C_RESET} {C_CYAN}{p_disp:<{w_pkg-2}}{C_RESET} "
+                    f"{C_GRAY}│{C_RESET} {C_GREEN}{u_disp:<{w_usr-2}}{C_RESET} "
+                    f"{C_GRAY}│{C_RESET} {col}{s_disp:<{w_sts-2}}{C_RESET} {C_GRAY}│{C_RESET}"
+                )
+            print(C_GRAY + bot_b + C_RESET)
+
+            print("")
+            for lg in logs:
+                print(lg)
+
+            time.sleep(cfg.get("loop_interval", 8))
+
+    except KeyboardInterrupt:
+        print(f"\n{C_YELLOW}[*] Đã dừng Auto Rejoin. Quay lại menu chính...{C_RESET}")
+        time.sleep(1.2)
+
+# ==========================================
+# MAIN TUI MENU
+# ==========================================
 
 def main():
-    cfg = load_cfg()
-    if not cfg.get("packages"):
-        cfg["packages"] = scan_roblox_packages()
-        save_cfg(cfg)
+    if not check_root():
+        print(f"{C_RED}[!] Tool cần quyền ROOT! Hãy chạy bằng lệnh: su -c 'python3 xuantam_rejoin.py'{C_RESET}")
+        sys.exit(1)
 
-    sync_autoexec(cfg["packages"], cfg.get("fps_cap", 12), cfg.get("disable_3d", True))
-    optimize_redfinger_once(cfg["packages"])
-
-    start_ts = time.time()
-    last_trim_ts = 0.0
-    launch_ts = {}
-    running = True
-    note = "San sang"
-
+    cfg = load_config()
     while True:
-        pkgs = cfg.get("packages") or []
-        accounts = cfg.get("accounts") or {}
-        pid_map = get_running_pids(pkgs)
-        errs = get_disconnect_errors(pid_map)
-        now = time.time()
-        now_clock = time.strftime("%I:%M:%S %p")
-        r_delay = int(cfg.get("rejoin_delay", 6))
-        grace = int(cfg.get("join_grace", 110))
+        clear_screen()
+        print_banner()
+        print_status_header(cfg)
+        print(f"\n           {C_YELLOW}{C_BOLD}⚡ XUANTAM REJON Menu{C_RESET}")
 
-        rows = []
-        launched_this_tick = False
+        w = 56
+        print(f"{C_GRAY}┌{'─'*w}┐{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_BLUE}— Auto Rejoin —{C_RESET}{' '*(w-17)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_RED}1{C_RESET}  {C_GREEN}Start auto rejoin{C_RESET}{' '*(w-22)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_RED}2{C_RESET}  {C_GREEN}Start auto rejoin with bypass{C_RESET}{' '*(w-34)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}├{'─'*w}┤{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_BLUE}— Server Setup —{C_RESET}{' '*(w-18)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_RED}3{C_RESET}  {C_GREEN}Select packages & assign server link{C_RESET}{' '*(w-41)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_RED}4{C_RESET}  {C_GREEN}List selected packages{C_RESET}{' '*(w-27)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_RED}5{C_RESET}  {C_GREEN}Auto-select all Roblox packages with one link{C_RESET}{' '*(w-50)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}├{'─'*w}┤{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_BLUE}— Tabs —{C_RESET}{' '*(w-10)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_RED}6{C_RESET}  {C_GREEN}Open all Roblox tabs{C_RESET}{' '*(w-25)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}├{'─'*w}┤{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_BLUE}— System —{C_RESET}{' '*(w-12)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_RED}7{C_RESET}  {C_GREEN}Set Random Android ID{C_RESET}{' '*(w-26)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_RED}8{C_RESET}  {C_GREEN}Install xuantam_client.lua to Executor autoexec{C_RESET}{' '*(w-52)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}├{'─'*w}┤{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_RED}9{C_RESET}  {C_YELLOW}0 Configuration{C_RESET}{' '*(w-20)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}│{C_RESET}  {C_RED}10{C_RESET} {C_RED}Exit{C_RESET}{' '*(w-9)}{C_GRAY}│{C_RESET}")
+        print(f"{C_GRAY}└{'─'*w}┘{C_RESET}")
 
-        for pkg in pkgs:
-            pids = pid_map.get(pkg, [])
-            acc = accounts.get(pkg, {})
-            if not acc.get("name"):
-                uid, uname = read_pkg_user(pkg)
-                if uid or uname:
-                    acc = {"uid": uid, "name": uname}
-                    accounts[pkg] = acc
-                    cfg["accounts"] = accounts
-                    save_cfg(cfg)
-
-            user_masked = mask_username(acc.get("name", ""))
-            err_code = errs.get(pkg, "")
-            in_grace = (now - launch_ts.get(pkg, 0)) < grace
-            udp_ok = has_game_udp(pids) if pids else False
-
-            if not pids:
-                online, joining = False, False
-                info_txt, short_txt = "Tab dang tat", "Tat"
-            elif err_code:
-                online, joining = False, False
-                info_txt, short_txt = f"Loi {err_code} - Rejoin", f"Err {err_code}"
-            elif udp_ok:
-                online, joining = True, False
-                info_txt, short_txt = "Dang o dung game 🎮", "In-Game"
-            elif in_grace:
-                online, joining = False, True
-                info_txt, short_txt = "Dang vao game...", "Loading"
-            else:
-                online, joining = True, False
-                info_txt, short_txt = "Dang treo game 🎮", "Alive"
-
-            rows.append({
-                "pkg": pkg,
-                "user": user_masked,
-                "online": online,
-                "joining": joining,
-                "info": info_txt,
-                "short_info": short_txt,
-                "time": now_clock,
-                "delay": r_delay,
-            })
-
-            if running and not launched_this_tick:
-                need_rejoin = (not pids) or (bool(err_code) and not in_grace)
-                if need_rejoin:
-                    if pids:
-                        exec_sh(f"{AM_BIN} force-stop {shlex.quote(pkg)}")
-                        time.sleep(r_delay)
-                    exec_sh("logcat -c 2>/dev/null || true", timeout=2)
-                    uri = build_uri(cfg.get("game_id"), cfg.get("private_server"))
-                    exec_sh(f"{AM_BIN} start -a android.intent.action.VIEW -d {shlex.quote(uri)} -p {shlex.quote(pkg)}")
-                    launch_ts[pkg] = time.time()
-                    launched_this_tick = True
-                    note = f"Da mo lai {pkg}"
-
-        # Dinh ky ep don RAM & ha uu tien luong phu moi 5 phut
-        trim_int = int(cfg.get("auto_trim_sec", 300))
-        if trim_int > 0 and (now - last_trim_ts) >= trim_int:
-            trim_ram_and_cpu_safe(pkgs, pid_map)
-            last_trim_ts = now
-            note = "Da toi uu RAM/CPU dinh ky"
-
-        draw_ui(cfg, rows, start_ts, running, note)
-
-        key = read_key(float(cfg.get("check_interval", 15)))
-        if key == "0":
+        choice = input(f"\n{C_PURPLE}{C_BOLD}Enter choice: {C_RESET}").strip()
+        if choice == "1":
+            start_auto_rejoin(cfg, use_bypass=False)
+        elif choice == "2":
+            start_auto_rejoin(cfg, use_bypass=True)
+        elif choice == "3":
+            menu_select_packages(cfg)
+        elif choice == "4":
+            menu_list_selected(cfg)
+        elif choice == "5":
+            menu_auto_select_all(cfg)
+        elif choice == "6":
+            menu_open_all_tabs(cfg)
+        elif choice == "7":
+            aid = randomize_android_id()
+            print(f"\n{C_GREEN}[✓] Đã đổi Android ID mới: {C_YELLOW}{aid}{C_RESET}")
+            time.sleep(1.5)
+        elif choice == "8":
+            cnt = deploy_lua_to_executors()
+            if cnt == 0:
+                print(f"{C_YELLOW}[!] Không tự tìm thấy thư mục autoexec, hãy chép thủ công xuantam_client.lua vào thư mục autoexec của Executor.{C_RESET}")
+            time.sleep(2.0)
+        elif choice in ("9", "0"):
+            menu_configuration(cfg)
+        elif choice == "10":
+            print(f"{C_CYAN}Tạm biệt!{C_RESET}")
             break
-        elif key == "1":
-            running = not running
-            note = "Da bat Auto Rejoin" if running else "Da tam dung Rejoin"
-        elif key == "2":
-            note = "Dang quet & nap toi uu..."
-            draw_ui(cfg, rows, start_ts, running, note)
-            pkgs = scan_roblox_packages()
-            cfg["packages"] = pkgs
-            if os.path.isfile(COOKIES_PATH):
-                with open(COOKIES_PATH, "r", encoding="utf-8", errors="ignore") as f:
-                    cks = [normalize_cookie(l) for l in f if l.strip() and not l.startswith("#")]
-                cks = [c for c in cks if len(c) > 50]
-                for idx, pkg in enumerate(pkgs):
-                    if idx < len(cks):
-                        v = verify_cookie(cks[idx])
-                        if v and inject_cookie(pkg, v["cookie"]):
-                            cfg.setdefault("accounts", {})[pkg] = {"uid": v["uid"], "name": v["name"]}
-            save_cfg(cfg)
-            sync_autoexec(pkgs, cfg.get("fps_cap", 12), cfg.get("disable_3d", True))
-            optimize_redfinger_once(pkgs)
-            trim_ram_and_cpu_safe(pkgs, get_running_pids(pkgs))
-            note = f"Dong bo xong {len(pkgs)} clone"
-        elif key == "3":
-            sys.stdout.write(f"\n{C_CYAN}>> Place ID moi (Enter giu {cfg.get('game_id')}): {C_RESET}")
-            sys.stdout.flush()
-            gid = input().strip()
-            sys.stdout.write(f"{C_CYAN}>> Link VIP ('none' xoa, Enter giu): {C_RESET}")
-            sys.stdout.flush()
-            vip = input().strip()
-            if gid:
-                cfg["game_id"] = gid
-            if vip.lower() == "none":
-                cfg["private_server"] = ""
-            elif vip:
-                cfg["private_server"] = vip
-            save_cfg(cfg)
-            note = "Da cap nhat Game ID/VIP"
-        elif key == "4":
-            trim_ram_and_cpu_safe(pkgs, pid_map)
-            last_trim_ts = time.time()
-            note = "Da ep don RAM & CPU ngay"
-        elif key == "5":
-            running = False
-            for pkg in pkgs:
-                exec_sh(f"{AM_BIN} force-stop {shlex.quote(pkg)}")
-            note = "Da tat toan bo tab Roblox"
-        elif key == "6":
-            cfg["disable_3d"] = not cfg.get("disable_3d", True)
-            save_cfg(cfg)
-            sync_autoexec(pkgs, cfg.get("fps_cap", 12), cfg.get("disable_3d", True))
-            note = f"3D Render: {'TAT' if cfg['disable_3d'] else 'BAT'} (ap dung khi vao tab)"
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        pass
+    main()
