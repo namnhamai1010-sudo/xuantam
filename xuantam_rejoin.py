@@ -53,7 +53,7 @@ BANNER_ART = f"""{BLUE}{BOLD}
 """
 
 LUA_BRIDGE_SCRIPT = r"""-- XUANTAM REJON: Local Heartbeat Bridge
-local BRIDGE_VER = 15
+local BRIDGE_VER = 16
 if getgenv and getgenv().__XUANTAM_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then getgenv().__XUANTAM_BRIDGE_VER = BRIDGE_VER end
 
@@ -200,8 +200,8 @@ task.spawn(function()
 end)
 """
 
-LUA_HEADLESS_SCRIPT = r"""-- XUANTAM REJON: Ultra-Safe Anti-Lag (No FFlags / No Native GPU Crash)
-local SAFE_VER = "xuantam_zerocrash_v3"
+LUA_HEADLESS_SCRIPT = r"""-- XUANTAM REJON: Ultra-Safe Anti-Lag (Zero Crash on App Cloner Android 10)
+local SAFE_VER = "xuantam_zerocrash_v4"
 if getgenv and getgenv().__XUANTAM_SAFE_HL == SAFE_VER then return end
 if getgenv then getgenv().__XUANTAM_SAFE_HL = SAFE_VER end
 
@@ -670,9 +670,7 @@ def deploy_local_lua_scripts(packages, cfg):
     return deployed
 
 
-def read_local_heartbeats(packages):
-    hb_by_uid = {}
-    hb_by_uname = {}
+def get_heartbeat_roots(packages):
     search_roots = [
         "/storage/emulated/0/Delta/Workspace/xuantam_bridge",
         "/storage/emulated/0/Codex/Workspace/xuantam_bridge",
@@ -695,7 +693,31 @@ def read_local_heartbeats(packages):
                 p = os.path.join(base, sub)
                 if os.path.isdir(p):
                     search_roots.append(p)
-    for root in search_roots:
+    return search_roots
+
+
+def clear_stale_heartbeats(packages, target_uid=None):
+    for root in get_heartbeat_roots(packages):
+        if not os.path.isdir(root):
+            continue
+        try:
+            if target_uid:
+                hb_file = os.path.join(root, str(target_uid), "heartbeat.json")
+                if os.path.exists(hb_file):
+                    os.remove(hb_file)
+            else:
+                for uid_dir in os.listdir(root):
+                    hb_file = os.path.join(root, uid_dir, "heartbeat.json")
+                    if os.path.exists(hb_file):
+                        os.remove(hb_file)
+        except Exception:
+            pass
+
+
+def read_local_heartbeats(packages):
+    hb_by_uid = {}
+    hb_by_uname = {}
+    for root in get_heartbeat_roots(packages):
         if not os.path.isdir(root):
             continue
         try:
@@ -749,10 +771,10 @@ def launch_roblox_package(pkg, server_link, use_bypass=False):
         fix_permissions(pkg, f"/data/data/{pkg}")
 
     uri = parse_server_link_to_uri(server_link)
-    cmd_view = f'am start -a android.intent.action.VIEW -d "{uri}" -p {pkg}'
-    rc, _, _ = run_cmd(cmd_view)
-    if rc != 0:
-        run_cmd(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
+    # Khởi động mồi Launcher trước 2.5s để App Cloner trên Android 10 không bị crash khi nhận deep-link
+    run_cmd(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
+    time.sleep(2.5)
+    run_cmd(f'am start -a android.intent.action.VIEW -d "{uri}" -p {pkg}')
 
 
 def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
@@ -781,12 +803,14 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
     except ValueError:
         force_interval_min = 0.0
 
-    deployed_cnt = deploy_local_lua_scripts(list(selected.keys()), cfg)
+    pkg_list = list(selected.keys())
+    # Xóa sạch heartbeat cũ tránh lỗi nhận nhầm Frozen >90s ngay lúc mới mở tab
+    clear_stale_heartbeats(pkg_list)
+    deployed_cnt = deploy_local_lua_scripts(pkg_list, cfg)
     print(f"{CYAN}[XUANTAM REJON] Đã nạp bản Zero-Crash PS99 ({default_id}) vào {deployed_cnt} thư mục Executor.{RESET}")
     get_cpu_ram_usage()
     time.sleep(1.0)
 
-    pkg_list = list(selected.keys())
     stagger_sec = max(3, int(cfg.get("launch_stagger_sec", 12)))
     check_ui_timeout = max(30, int(cfg.get("check_ui_time", 180)))
 
@@ -833,6 +857,7 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
                         st["status"] = "Force Rejoining..."
                         push_event(f"{CYAN}[{pkg}] Force interval ({force_interval_min}m) -> Restarting...{RESET}")
                         run_cmd(f"am force-stop {pkg}")
+                        clear_stale_heartbeats(pkg_list, target_uid=st["uid"])
                         time.sleep(1.0)
                         st["launch_at"] = now + 2
                         st["launched_ts"] = 0
@@ -845,20 +870,26 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
                         continue
                     else:
                         st["status"] = f"{CYAN}Launching PS99...{RESET}"
+                        clear_stale_heartbeats(pkg_list, target_uid=st["uid"])
                         launch_roblox_package(pkg, link, use_bypass=use_bypass)
-                        st["launched_ts"] = now
+                        st["launched_ts"] = time.time()
                         st["exec_warned"] = False
                         continue
 
                 if not pid:
-                    if (now - st["launched_ts"]) > 8:
+                    if (now - st["launched_ts"]) > 10:
                         st["status"] = f"{RED}Closed/Crashed -> Rejoining{RESET}"
                         push_event(f"{RED}[{pkg}] App closed/crashed -> Rejoining PS99...{RESET}")
+                        clear_stale_heartbeats(pkg_list, target_uid=st["uid"])
                         st["launch_at"] = now + 4
                         st["launched_ts"] = 0
                     continue
 
                 hb = hb_uid.get(st["uid"]) or hb_uname.get(st["username"].lower())
+                # Bỏ qua mọi file heartbeat có timestamp cũ hơn thời điểm mở app hiện tại
+                if hb and float(hb.get("ts", 0)) < (st["launched_ts"] - 2):
+                    hb = None
+
                 if hb:
                     hb_age = now - float(hb.get("ts", 0))
                     err_code = str(hb.get("error_code") or "")
@@ -868,6 +899,7 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
                         st["status"] = f"{RED}Error {err_code} -> Rejoining{RESET}"
                         push_event(f"{RED}[{pkg}] Disconnected (Code {err_code}) -> Rejoining...{RESET}")
                         run_cmd(f"am force-stop {pkg}")
+                        clear_stale_heartbeats(pkg_list, target_uid=st["uid"])
                         st["launch_at"] = now + 4
                         st["launched_ts"] = 0
                         continue
@@ -878,14 +910,15 @@ def menu_1_or_2_auto_rejoin(cfg, use_bypass=False):
                         st["exec_warned"] = False
                     else:
                         st["status"] = f"{YELLOW}Freeze ({int(hb_age)}s)...{RESET}"
-                        if hb_age > 90:
+                        if hb_age > 90 and (now - st["launched_ts"]) > 95:
                             push_event(f"{RED}[{pkg}] Frozen >90s -> Restarting...{RESET}")
                             run_cmd(f"am force-stop {pkg}")
+                            clear_stale_heartbeats(pkg_list, target_uid=st["uid"])
                             st["launch_at"] = now + 3
                             st["launched_ts"] = 0
                 else:
                     elapsed = int(now - st["launched_ts"])
-                    st["status"] = f"{GREEN}In Game ({elapsed}s){RESET}" if elapsed > 20 else f"{YELLOW}Loading PS99...{RESET}"
+                    st["status"] = f"{GREEN}In Game ({elapsed}s){RESET}" if elapsed > 20 else f"{YELLOW}Loading PS99 ({elapsed}s)...{RESET}"
                     if elapsed >= check_ui_timeout and not st["exec_warned"]:
                         st["exec_warned"] = True
                         target_id = st["uid"] if st["uid"] else pkg
