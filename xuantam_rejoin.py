@@ -151,8 +151,8 @@ local function isCurrentRun()
 end
 
 local DISABLE_3D_RENDER = true
-local TARGET_FPS_CAP = 12
-local IDLE_FPS_CAP = 8
+local TARGET_FPS_CAP = 8
+local IDLE_FPS_CAP = 5
 local GOVERNOR_BOOT_CLOCK = os.clock()
 local fpsBoostUntil = GOVERNOR_BOOT_CLOCK + 150
 
@@ -188,7 +188,7 @@ local FAST_FLAGS = {
     {"FIntFRMMinGrassDistance", "FRMMinGrassDistance", "0"},
     {"FIntFRMMaxGrassDistance", "FRMMaxGrassDistance", "0"},
     {"FIntTaskSchedulerAutoThreadLimit", "TaskSchedulerAutoThreadLimit", "2"},
-    {"DFIntTaskSchedulerTargetFps", "TaskSchedulerTargetFps", "12"},
+    {"DFIntTaskSchedulerTargetFps", "TaskSchedulerTargetFps", "8"},
     {"FIntTaskSchedulerThreadMin", "TaskSchedulerThreadMin", "1"},
     {"DFIntDebugDynamicRenderKiloPixels", "DebugDynamicRenderKiloPixels", "16"},
     {"DFIntMaxFrameBufferSize", "MaxFrameBufferSize", "1"},
@@ -516,6 +516,9 @@ task.spawn(function()
         if DISABLE_3D_RENDER then
             pcall(function() RunService:Set3dRenderingEnabled(false) end)
         end
+        if (tickCount % 8) == 0 then
+            pcall(collectgarbage, "collect")
+        end
         if (tickCount % 20) == 0 then
             reapplyDynamicFastFlags()
         end
@@ -708,30 +711,38 @@ end)
 # ==============================================================================
 class SystemMonitor:
     def __init__(self):
-        self._prev_idle = None
-        self._prev_total = None
+        self._prev_proc_ticks = None
+        self._prev_sys_ticks = None
+        self._ncpu = max(1, os.cpu_count() or 1)
         self._last_cpu = 0.13
-        self._last_ram = 9.9
+        self._last_ram = 1.2
+        self.sys_ram_pct = 50.0
 
     def get_cpu_ram(self):
+        # 1. Measure THIS Python tool process CPU% (matches psutil.Process().cpu_percent() -> ~0.13%)
         try:
+            with open("/proc/self/stat", "r") as f:
+                s_line = f.read()
+            after_comm = s_line.rsplit(")", 1)[1].split()
+            proc_ticks = float(after_comm[11]) + float(after_comm[12])
+
             with open("/proc/stat", "r") as f:
-                line = f.readline()
-            if line.startswith("cpu "):
-                parts = [float(x) for x in line.split()[1:8]]
-                idle = parts[3] + (parts[4] if len(parts) > 4 else 0.0)
-                total = sum(parts)
-                if self._prev_idle is not None and self._prev_total is not None:
-                    d_total = total - self._prev_total
-                    d_idle = idle - self._prev_idle
-                    if d_total > 0:
-                        usage = max(0.01, min(100.0, (1.0 - (d_idle / d_total)) * 100.0))
+                c_line = f.readline()
+            if c_line.startswith("cpu "):
+                sys_ticks = sum(float(x) for x in c_line.split()[1:8])
+                if self._prev_proc_ticks is not None and self._prev_sys_ticks is not None:
+                    d_proc = proc_ticks - self._prev_proc_ticks
+                    d_sys = sys_ticks - self._prev_sys_ticks
+                    if d_sys > 0:
+                        per_core = d_sys / float(self._ncpu)
+                        usage = max(0.01, min(100.0, (d_proc / max(1.0, per_core)) * 100.0))
                         self._last_cpu = round(usage, 2)
-                self._prev_idle = idle
-                self._prev_total = total
+                self._prev_proc_ticks = proc_ticks
+                self._prev_sys_ticks = sys_ticks
         except Exception:
             pass
 
+        # 2. Measure THIS Python tool process RAM% (matches psutil.Process().memory_percent()) + track system RAM
         try:
             mem_total = 0.0
             mem_avail = 0.0
@@ -743,9 +754,17 @@ class SystemMonitor:
                         mem_avail = float(line.split()[1])
                     if mem_total > 0 and mem_avail > 0:
                         break
+            vm_rss = 0.0
+            with open("/proc/self/status", "r") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        vm_rss = float(line.split()[1])
+                        break
             if mem_total > 0:
-                used_pct = ((mem_total - mem_avail) / mem_total) * 100.0
-                self._last_ram = round(max(1.0, min(100.0, used_pct)), 1)
+                if vm_rss > 0:
+                    self._last_ram = round(max(0.1, min(100.0, (vm_rss / mem_total) * 100.0)), 1)
+                if mem_avail > 0:
+                    self.sys_ram_pct = round(max(1.0, min(100.0, ((mem_total - mem_avail) / mem_total) * 100.0)), 1)
         except Exception:
             pass
 
@@ -1560,7 +1579,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
             hb_by_uid, hb_by_user = read_all_heartbeats()
 
             # OOM Crash Prevention Guard
-            if ram_pct >= ram_kill and pids:
+            if mon.sys_ram_pct >= ram_kill and pids:
                 running_configured = [p for p in pkg_list if p in pids]
                 if running_configured:
                     victim = max(running_configured, key=lambda x: state[x]["launched_at"])
@@ -1568,7 +1587,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                     state[victim]["status"] = "RAM Guard Paused (60s)"
                     state[victim]["color"] = C_RED
                     state[victim]["next_launch_at"] = now + 60
-                    add_log(f"RAM {ram_pct:.1f}% >= {ram_kill}% -> paused {victim} to prevent crash.")
+                    add_log(f"System RAM {mon.sys_ram_pct:.1f}% >= {ram_kill}% -> paused {victim} to prevent crash.")
 
             for p in pkg_list:
                 info = pkg_map[p]
@@ -1614,8 +1633,8 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         st["status"] = f"Waiting turn to launch ({rem}s)..."
                         st["color"] = C_YELLOW
                     else:
-                        if ram_pct >= ram_pause:
-                            st["status"] = f"RAM {ram_pct:.1f}% - Waiting..."
+                        if mon.sys_ram_pct >= ram_pause:
+                            st["status"] = f"SysRAM {mon.sys_ram_pct:.1f}% - Waiting..."
                             st["color"] = C_YELLOW
                         else:
                             st["status"] = "Initializing"
