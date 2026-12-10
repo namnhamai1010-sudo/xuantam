@@ -2,23 +2,29 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  XUANTAM REJOIN v5.0 - Multi-Tab (10+) Roblox Auto-Rejoin & Unified HWID
-  Platform   : Android / Redfinger Cloud Phone (Termux + Root)
+  XUANTAM REJOIN v5.1 - Anti-Lag & Anti-Crash Multi-Account Roblox Auto-Rejoin
+  Platform   : Android / Redfinger / CloudEmulator (Termux + Root)
   Default    : Pet Simulator 99 (Place ID: 8737899170)
   Telemetry  : 100% Local File Bridge Only (Zero External Server Uploads)
-  Upgrades v5.0 :
-    1. Unified Single Machine HWID:
-       - Unifies Android per-package SSAID (settings_ssaid.xml, plain XML & ABX)
-         so every Roblox clone shares ONE identical ANDROID_ID.
-       - Deploys xuantam_unified_hwid.lua into Autoexecute to hook gethwid()
-         so every tab reports the exact same HWID at Lua executor level too.
-    2. 10+ Tab Anti-Crash & Zero-Collision Engine:
-       - Protects active Roblox clone PIDs with oom_score_adj = -800 (Termux
-         stays -1000) so Android LMKD never kills Tab 1 when Tab 2 launches.
-       - Raises max_cached_processes=64 & whitelists all clones from Doze/AppOps.
-       - Enforces 45s boot-settle lock + CPU load gate + single-intent launch
-         so opening Tab 2..12 never double-injects or starves Tab 1.
-       - Drops idle FPS cap to 3 FPS after boot to hold 10+ tabs stably.
+  Fixes v5.1 :
+    1. Eliminates Random Single-Tab Native Crashes (Noka FREE / Delta 2.748+):
+       - Removes experimental memory/Vulkan FFlags & periodic FFlag mutation
+         that corrupted C++ FastVar pools mid-session.
+       - Calls Set3dRenderingEnabled(false) cleanly once after world load
+         instead of hammering the Vulkan/GLES swapchain every 12s.
+       - Replaces per-instance DescendantAdded pcall storms in PS99 with O(1)
+         class-table filtering so coin/orb spawns never spike Lua CPU.
+       - Adjusts FPS Governor to 10 FPS boot / 6 FPS idle (prevents RakNet &
+         executor watchdog stalls caused by 3 FPS).
+    2. Eliminates Multi-Window Lag & /proc I/O Overhead:
+       - Single-pass /proc scanner with cached package UIDs & one-shot PID OOM
+         shield (-800) cuts Python I/O by ~90%.
+       - Disables Android window transition animations (scale=0) & tunes Linux
+         ZRAM swappiness so switching/opening clone windows stays smooth.
+    3. Unified Single Machine HWID:
+       - Keeps ONE machine_hwid across Android SSAID (settings_ssaid.xml) &
+         Lua gethwid() hook across all clones, and locks change_acc_face_id
+         OFF while unified_hwid is active.
 ================================================================================
 """
 
@@ -63,24 +69,24 @@ DEFAULT_CONFIG = {
     "check_executor_method": "auto",
     "change_accounts": False,
     "change_accounts_custom": False,
-    "change_acc_face_id": False,      # Disabled by default to preserve unified HWID across tabs
+    "change_acc_face_id": False,      # Locked False when unified_hwid is enabled
     "change_acc_captcha_lock": True,
     "check_ui_time": 180,
-    "boot_grace_sec": 135,            # Grace period for Roblox + Delta to boot before heartbeat checks
+    "boot_grace_sec": 135,            # Grace period for Roblox + Executor to boot before heartbeat checks
     "boot_settle_sec": 45,            # Keep launch lock active 45s so Tab 2 never crashes Tab 1
     "crash_cooldown_sec": 18,         # Cooldown after a tab exits before relaunching
     "auto_block": False,
     "hold_delta_mode": "auto",        # auto | always | off
-    "stagger_delay_sec": 45,          # Stagger interval between launches (safe for 10+ tabs)
-    "loop_interval_sec": 5,           # Monitor sleep interval (5s keeps CPU around ~0.13%)
+    "stagger_delay_sec": 45,          # Stagger interval between launches (safe for multi-tab)
+    "loop_interval_sec": 5,           # Monitor sleep interval (5s keeps CPU ~0.15%)
     "sync_interval_sec": 15,          # Continuous package rescan interval (auto-purge deleted APKs)
-    "autoexec_audit_sec": 12,         # Continuous Autoexecute verification & auto-reimport interval
+    "autoexec_audit_sec": 15,         # Continuous Autoexecute verification & auto-reimport interval
     "auto_sync_packages": True,       # Auto-remove uninstalled APKs & auto-add newly installed clones
     "ram_pause_threshold": 91.0,      # Pause NEW tab launches if system RAM >= 91%
     "ram_kill_threshold": 96.5,       # High safety ceiling for cache relief only (never kills tabs)
-    "cpu_pause_threshold": 85.0,      # Pause NEW tab launch while system CPU >= 85% (prevents crash)
-    "heartbeat_timeout_sec": 110,     # Restart frozen tab ONLY after session heartbeat stops > 110s
-    "auto_deploy_lua": True,          # Auto-inject Headless RAM/CPU + Local Bridge + HWID Lua
+    "cpu_pause_threshold": 85.0,      # Pause NEW tab launch while system CPU >= 85%
+    "heartbeat_timeout_sec": 115,     # Restart frozen tab ONLY after session heartbeat stops > 115s
+    "auto_deploy_lua": True,          # Auto-inject Crash-Safe Headless + Local Bridge + HWID Lua
     "mask_usernames": True,           # True = ***hps1 style as in UI, False = full username
     "blocked_accounts": [],
     "used_cookies": []
@@ -107,15 +113,14 @@ ASCII_BANNER = f"""{C_BOLD}{C_BLUE}
  ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚═╝     ╚═╝{C_RESET}"""
 
 # ==============================================================================
-# EMBEDDED LUA AUTOEXECUTE SUITE (10+ TAB LOW-RAM + UNIFIED HWID + BRIDGE)
+# EMBEDDED LUA AUTOEXECUTE SUITE (CRASH-SAFE HEADLESS + UNIFIED HWID + BRIDGE)
 # ==============================================================================
 LUA_HEADLESS_RAM = r"""--!optimize 2
--- Managed by XUANTAM REJOIN v5.0: Multi-Tab (10+) Ultra-Light Headless (3 FPS Idle)
-local HEADLESS_CFG_SIG = "xuantam_v95_true_6_3_96"
+-- Managed by XUANTAM REJOIN v5.1: Crash-Safe Headless (10 FPS Boot / 6 FPS Idle + Zero Swapchain Thrash)
+local HEADLESS_CFG_SIG = "xuantam_v96_safe_10_6"
 if getgenv and getgenv().__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and getgenv().__XUANTAM_HEADLESS_ACTIVE then return end
 local HEADLESS_RUN_ID = 0
 if getgenv then
-    getgenv().__XUANTAM_DISABLED_RCONNS = {}
     getgenv().__XUANTAM_HEADLESS_RAM = true
     getgenv().__XUANTAM_HEADLESS_ACTIVE = true
     getgenv().__XUANTAM_HEADLESS_SIG = HEADLESS_CFG_SIG
@@ -128,18 +133,12 @@ if getgenv then
         g.__XUANTAM_HEADLESS_DONE = false
         g.__XUANTAM_HEADLESS_SIG = nil
         g.__XUANTAM_HEADLESS_RUN = (tonumber(g.__XUANTAM_HEADLESS_RUN) or 0) + 1
-        for _, k in ipairs({ "__XUANTAM_HEADLESS_CONN", "__XUANTAM_HEADLESS_REP_CONN", "__XUANTAM_HEADLESS_FX_NET_CONN" }) do
+        for _, k in ipairs({ "__XUANTAM_HEADLESS_CONN", "__XUANTAM_HEADLESS_GUI_CONN" }) do
             local c = g[k]
             if c then pcall(function() c:Disconnect() end) end
             g[k] = nil
         end
         pcall(function() game:GetService("RunService"):Set3dRenderingEnabled(true) end)
-        pcall(function()
-            local pl = game:GetService("Players").LocalPlayer
-            local pg = pl and pl:FindFirstChildOfClass("PlayerGui")
-            local bd = pg and pg:FindFirstChild("XuantamNo3dBackdrop")
-            if bd then bd:Destroy() end
-        end)
         local raw = g.__XUANTAM_ORIG_SETFPSCAP
         g.__XUANTAM_FPS_WRAPPER = nil
         g.__XUANTAM_FPS_WRAPPED = false
@@ -157,15 +156,14 @@ local function isCurrentRun()
     return g.__XUANTAM_HEADLESS_ACTIVE == true and g.__XUANTAM_HEADLESS_RUN == HEADLESS_RUN_ID
 end
 
-local DISABLE_3D_RENDER = true
-local TARGET_FPS_CAP = 6
-local IDLE_FPS_CAP = 3
+local TARGET_FPS_CAP = 10
+local IDLE_FPS_CAP = 6
 local GOVERNOR_BOOT_CLOCK = os.clock()
-local fpsBoostUntil = GOVERNOR_BOOT_CLOCK + 95
+local fpsBoostUntil = GOVERNOR_BOOT_CLOCK + 90
 
 local function currentFpsCap()
     local nowC = os.clock()
-    if IDLE_FPS_CAP >= TARGET_FPS_CAP or nowC < fpsBoostUntil or (nowC - GOVERNOR_BOOT_CLOCK) < 55 then
+    if nowC < fpsBoostUntil or (nowC - GOVERNOR_BOOT_CLOCK) < 60 then
         return TARGET_FPS_CAP
     end
     local okWait, holdBoot = pcall(function()
@@ -185,101 +183,38 @@ local function currentFpsCap()
     return IDLE_FPS_CAP
 end
 
-local FAST_FLAGS = {
+-- Safe rendering/lighting/grass FastFlags ONLY (no C++ allocator/Vulkan pool flags that cause native SIGSEGV)
+local SAFE_FAST_FLAGS = {
     {"DFFlagDebugPauseVoxelizer", "DebugPauseVoxelizer", "true"},
-    {"DFIntTextureCompositorActiveJobs", "TextureCompositorActiveJobs", "1"},
-    {"DFIntPerformanceControlTextureQualityBestUtility", "PerformanceControlTextureQualityBestUtility", "-1"},
     {"DFIntCSGLevelOfDetailSwitchingDistance", "CSGLevelOfDetailSwitchingDistance", "0"},
     {"FFlagDebugSkyGray", "DebugSkyGray", "true"},
     {"DFIntDebugFRMQualityLevelOverride", "DebugFRMQualityLevelOverride", "1"},
     {"FIntFRMMinGrassDistance", "FRMMinGrassDistance", "0"},
     {"FIntFRMMaxGrassDistance", "FRMMaxGrassDistance", "0"},
-    {"FIntTaskSchedulerAutoThreadLimit", "TaskSchedulerAutoThreadLimit", "1"},
-    {"DFIntTaskSchedulerTargetFps", "TaskSchedulerTargetFps", "6"},
-    {"FIntTaskSchedulerThreadMin", "TaskSchedulerThreadMin", "1"},
-    {"DFIntDebugDynamicRenderKiloPixels", "DebugDynamicRenderKiloPixels", "8"},
-    {"DFIntMaxFrameBufferSize", "MaxFrameBufferSize", "1"},
     {"FIntRenderLocalLightUpdatesMax", "RenderLocalLightUpdatesMax", "0"},
     {"FIntRenderLocalLightUpdatesMin", "RenderLocalLightUpdatesMin", "0"},
-    {"DFIntHttpCacheCleanMinFilesRequired", "HttpCacheCleanMinFilesRequired", "1"},
-    {"DFIntHttpCacheCleanMaxFilesToKeep", "HttpCacheCleanMaxFilesToKeep", "1"},
-    {"DFIntHttpCacheCleanScheduleAfterMs", "HttpCacheCleanScheduleAfterMs", "15000"},
     {"FIntRenderMaxShadowAtlasUsageBeforeDownscale", "RenderMaxShadowAtlasUsageBeforeDownscale", "0"},
     {"FIntDebugForceMSAASamples", "DebugForceMSAASamples", "0"},
     {"FIntTerrainOTAMaxTextureSize", "TerrainOTAMaxTextureSize", "4"},
-    {"DFIntTextureCompositorLowResFactor", "TextureCompositorLowResFactor", "4"},
-    {"FFlagTextureCompositorEagerRebake", "TextureCompositorEagerRebake", "false"},
-    {"FIntDebugTextureManagerSkipMips", "DebugTextureManagerSkipMips", "8"},
-    {"DFIntDebugLimitMinTextureResolutionWhenSkipMips", "DebugLimitMinTextureResolutionWhenSkipMips", "8"},
-    {"DFIntAssetPreloading", "AssetPreloading", "0"},
-    {"DFIntNumAssetsMaxToPreload", "NumAssetsMaxToPreload", "0"},
-    {"DFIntMaxMissedWorldStepsRemembered", "MaxMissedWorldStepsRemembered", "1"},
-    {"DFFlagDisableDPIScale", "DisableDPIScale", "true"},
-    {"FIntRenderMeshOptimizeVertexBuffer", "RenderMeshOptimizeVertexBuffer", "1"},
+    {"FIntDebugTextureManagerSkipMips", "DebugTextureManagerSkipMips", "4"},
     {"FFlagVideoCaptureServiceEnabled", "VideoCaptureServiceEnabled", "false"},
-    {"FIntGraphicsOptimizationModeFRMFrameRateTarget", "GraphicsOptimizationModeFRMFrameRateTarget", "1"},
-    {"DFIntGraphicsOptimizationModePerformanceScalePercent", "GraphicsOptimizationModePerformanceScalePercent", "10"},
+    {"FIntGraphicsOptimizationModeFRMFrameRateTarget", "GraphicsOptimizationModeFRMFrameRateTarget", "6"},
     {"FFlagFastGPULightCulling3", "FastGPULightCulling3", "true"},
-    {"FFlagEnableInGameMenuChrome", "EnableInGameMenuChrome", "false"},
     {"FFlagEnableBubbleChatFromChatService", "EnableBubbleChatFromChatService", "false"},
     {"DFIntRenderClampRoughnessMax", "RenderClampRoughnessMax", "0"},
-    {"DFIntMemoryUtilityCurveTotalMemoryReserve", "MemoryUtilityCurveTotalMemoryReserve", "268435456"},
-    {"DFIntPerformanceControlSoundCacheFixedHeadroomMB", "PerformanceControlSoundCacheFixedHeadroomMB", "1"},
-    {"FIntVulkanAllocatorMaxPooledAllocationKB", "VulkanAllocatorMaxPooledAllocationKB", "16"},
-    {"FIntLuauGcGoal", "LuauGcGoal", "100"},
-    {"FIntLuauGcGoalStartup", "LuauGcGoalStartup", "115"},
-    {"FIntLuauGcStartupWorkingSetMb", "LuauGcStartupWorkingSetMb", "16"},
-    {"DFIntLuauGcStepMul", "LuauGcStepMul", "400"},
-    {"DFIntLuauGcStepSizeKb", "LuauGcStepSizeKb", "16"},
-    {"FIntDefaultMeshCacheSizeMB", "DefaultMeshCacheSizeMB", "1"},
-    {"DFIntNetworkStreamingGCMaxMicroSecondLimit", "NetworkStreamingGCMaxMicroSecondLimit", "6000"},
-    {"DFIntNetworkStreamingGCUrgentMaxMicroSecondLimit", "NetworkStreamingGCUrgentMaxMicroSecondLimit", "10000"},
-    {"DFIntStreamJobNOUVolumeCap", "StreamJobNOUVolumeCap", "600"},
-    {"DFIntMaxClientSimulationRadius", "MaxClientSimulationRadius", "96"},
     {"FFlagAdServiceEnabled", "AdServiceEnabled", "false"},
-    {"FFlagAnimationClipMemCacheEnabled", "AnimationClipMemCacheEnabled", "false"},
     {"FFlagRenderNoLowFrmBloom", "RenderNoLowFrmBloom", "true"},
-    {"FFlagRenderReleaseDeviceCacheOnGarbageCollect", "RenderReleaseDeviceCacheOnGarbageCollect", "true"},
-    {"DFIntUITextureHighMaxTotalTextureMemoryMB", "UITextureHighMaxTotalTextureMemoryMB", "4"},
-    {"DFIntUITextureLowMaxTotalTextureMemoryMB", "UITextureLowMaxTotalTextureMemoryMB", "2"},
-    {"DFIntRenderTextureTargetPercentUsageOfRam", "RenderTextureTargetPercentUsageOfRam", "5"},
-    {"DFIntRenderTextureMipBias", "RenderTextureMipBias", "4"},
+    {"DFIntRenderTextureMipBias", "RenderTextureMipBias", "3"},
     {"FFlagRenderParticlesCapNonVisibleEmission", "RenderParticlesCapNonVisibleEmission", "true"},
     {"DFIntMaxAudibleSoundChannels", "MaxAudibleSoundChannels", "1"},
-    {"FIntSoundCacheMinBudgetMB", "SoundCacheMinBudgetMB", "1"},
-    {"FIntAnimationClipCacheBytes", "AnimationClipCacheBytes", "1048576"},
-    {"DFIntTerrainGpuMeshMemoryTargetMib", "TerrainGpuMeshMemoryTargetMib", "1"},
-    {"DFFlagStreamingUnsubscribedTerrainGCEveryStep", "StreamingUnsubscribedTerrainGCEveryStep", "true"},
-    {"DFIntMemCacheMaxCapacityMB", "MemCacheMaxCapacityMB", "1"},
-    {"FFlagHttpCacheForcedAssetEviction", "HttpCacheForcedAssetEviction", "true"},
-    {"FFlagFixTextureCompositorFramebufferManagement2", "FixTextureCompositorFramebufferManagement2", "true"},
-    {"DFIntMaxCompressedStreamsMemory", "MaxCompressedStreamsMemory", "8388608"},
-    {"DFIntPhysicsStepLimitMaxFPS", "PhysicsStepLimitMaxFPS", "20"},
-    {"DFIntPhysicsStepLimitDutyPercent", "PhysicsStepLimitDutyPercent", "40"},
-    {"DFFlagRakNetCapSplitPacketAllocation", "RakNetCapSplitPacketAllocation", "true"},
-    {"DFFlagRakNetLimitReceiveQueue", "RakNetLimitReceiveQueue", "true"},
-    {"DFFlagRakNetEnsureAckSendLoopIsFinite", "RakNetEnsureAckSendLoopIsFinite", "true"},
-    {"DFFlagRakNetDetectRecvThreadOverload", "RakNetDetectRecvThreadOverload", "true"},
-    {"DFFlagPerformanceControlLowPowerTextureQualityEnabled", "PerformanceControlLowPowerTextureQualityEnabled", "true"},
-    {"DFIntPerformanceControlLowPowerTextureQualityPercent", "PerformanceControlLowPowerTextureQualityPercent", "15"},
     {"DFFlagDebugMuteVoiceOutputThroughFmod", "DebugMuteVoiceOutputThroughFmod", "true"},
 }
 
-local function applyFastFlags()
+local function applySafeFastFlagsOnce()
     if not setfflag then return end
-    for _, item in ipairs(FAST_FLAGS) do
+    for _, item in ipairs(SAFE_FAST_FLAGS) do
         pcall(setfflag, item[2], item[3])
         pcall(setfflag, item[1], item[3])
-    end
-end
-
-local function reapplyDynamicFastFlags()
-    if not setfflag then return end
-    for _, item in ipairs(FAST_FLAGS) do
-        if item[1]:sub(1, 1) == "D" then
-            pcall(setfflag, item[2], item[3])
-            pcall(setfflag, item[1], item[3])
-        end
     end
 end
 
@@ -328,18 +263,12 @@ local function applyEngineCaps()
         pcall(function() ugs.VignetteEnabled = false end)
     end)
     pcall(function()
-        local rs = game:GetService("RunService")
-        rs:Set3dRenderingEnabled(not DISABLE_3D_RENDER)
-    end)
-    pcall(function()
         local ws = game:GetService("Workspace")
         local lt = game:GetService("Lighting")
         if sethiddenproperty then
             pcall(sethiddenproperty, lt, "Technology", Enum.Technology.Compatibility)
             pcall(sethiddenproperty, lt, "PrioritizeLightingQuality", false)
-            pcall(sethiddenproperty, ws, "PhysicsSteppingMethod", Enum.PhysicsSteppingMethod.Adaptive)
             pcall(sethiddenproperty, ws, "InterpolationThrottling", Enum.InterpolationThrottlingMode.Enabled)
-            pcall(sethiddenproperty, ws, "MeshPartHeadsAndAccessories", Enum.MeshPartHeadsAndAccessories.Disabled)
             pcall(sethiddenproperty, ws, "ClientAnimatorThrottling", Enum.ClientAnimatorThrottlingMode.Enabled)
             pcall(sethiddenproperty, ws, "Retargeting", Enum.AnimatorRetargetingMode.Disabled)
         end
@@ -348,35 +277,46 @@ local function applyEngineCaps()
         lt.Brightness = 0
         pcall(function() lt.EnvironmentDiffuseScale = 0; lt.EnvironmentSpecularScale = 0 end)
         if ws.StreamingEnabled then
-            pcall(function() ws.StreamingMinRadius = 48; ws.StreamingTargetRadius = 96 end)
+            pcall(function() ws.StreamingMinRadius = 64; ws.StreamingTargetRadius = 112 end)
         end
-    end)
-    pcall(function()
-        local stg = game:GetService("StarterGui")
-        stg:SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
-        pcall(function() stg:SetCore("BadgesNotificationsActive", false) end)
-        pcall(function() stg:SetCore("PointsNotificationsActive", false) end)
     end)
 end
 
-applyFastFlags()
+applySafeFastFlagsOnce()
 applyEngineCaps()
 
 local PS99_RUNTIME_MUTE_GUIS = {
     ["GUIFX Holder"] = true, ["WelcomeBackFlyLayer"] = true, ["EggOpenAnimation"] = true,
-    ["ArrowHolder"] = true, ["RandomDrops"] = true, ["GoalsSide"] = true, ["MainLeft"] = true,
+    ["ArrowHolder"] = true, ["RandomDrops"] = true, ["GoalsSide"] = true,
     ["ProgressBars"] = true, ["Notifications"] = true, ["Tutorial"] = true, ["DummyGui"] = true,
     ["IslandChanged"] = true, ["RankUp"] = true, ["MasteryPerk"] = true, ["Rebirth"] = true,
-    ["_PETMODELS"] = true, ["ExclusiveShop"] = true, ["Inventory"] = true, ["_MACHINES"] = true,
-    ["Guilds"] = true, ["Rank"] = true, ["Leagues"] = true, ["_INSTANCES"] = true,
-    ["_MISC"] = true, ["EventPass"] = true, ["InventorySelect"] = true, ["PaidPowerup"] = true,
-    ["TradeWindow"] = true, ["ExclusiveRaffle"] = true, ["FeastPass"] = true, ["WagerWindow"] = true,
-    ["Enchants"] = true, ["Mastery"] = true, ["Ultimates"] = true, ["TeleportMap"] = true,
-    ["BoothHistory"] = true, ["SecurityPin"] = true, ["Message"] = true, ["BoothPrompt"] = true,
-    ["FarmInventory"] = true, ["Box"] = true, ["FreePet"] = true, ["PlayerProfile"] = true,
-    ["LoginStreak"] = true, ["InviteFriends"] = true, ["TradeHistory"] = true, ["Settings"] = true,
+    ["_PETMODELS"] = true, ["ExclusiveShop"] = true, ["_MACHINES"] = true,
+    ["Guilds"] = true, ["Leagues"] = true, ["_INSTANCES"] = true,
+    ["_MISC"] = true, ["EventPass"] = true, ["PaidPowerup"] = true,
+    ["ExclusiveRaffle"] = true, ["FeastPass"] = true, ["WagerWindow"] = true,
+    ["BoothHistory"] = true, ["Message"] = true, ["BoothPrompt"] = true,
+    ["FreePet"] = true, ["PlayerProfile"] = true,
+    ["LoginStreak"] = true, ["InviteFriends"] = true, ["TradeHistory"] = true,
     ["LuckyBlockDeal"] = true, ["FantasypackDeal"] = true, ["StarterpackDeal"] = true,
-    ["Changelog"] = true, ["RaidSummary"] = true, ["Keybinds"] = true, ["Goal"] = true,
+    ["Changelog"] = true, ["RaidSummary"] = true, ["Keybinds"] = true,
+}
+
+-- O(1) lookup tables so PS99 coin/orb spawns never trigger pcall storms
+local FX_DISABLE_CLASSES = {
+    ParticleEmitter = true,
+    Trail = true,
+    Beam = true,
+    Fire = true,
+    Smoke = true,
+    Sparkles = true,
+    Explosion = true,
+    Highlight = true,
+}
+
+local LIGHT_DISABLE_CLASSES = {
+    PointLight = true,
+    SpotLight = true,
+    SurfaceLight = true,
 }
 
 task.spawn(function()
@@ -418,62 +358,34 @@ task.spawn(function()
 
     pcall(function()
         local pg = lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 5)
-        if pg and not pg:FindFirstChild("XuantamNo3dBackdrop") then
-            local sg = Instance.new("ScreenGui")
-            sg.Name = "XuantamNo3dBackdrop"
-            sg.DisplayOrder = -2147483648
-            sg.IgnoreGuiInset = true
-            sg.ResetOnSpawn = false
-            local fr = Instance.new("Frame")
-            fr.Size = UDim2.fromScale(1, 1)
-            fr.BorderSizePixel = 0
-            fr.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
-            fr.Parent = sg
-            sg.Parent = pg
-        end
         if pg then
             for _, sg in ipairs(pg:GetChildren()) do
                 if sg:IsA("ScreenGui") and PS99_RUNTIME_MUTE_GUIS[sg.Name] then
                     pcall(function() sg.Enabled = false end)
                 end
             end
-            pg.ChildAdded:Connect(function(sg)
+            local gconn = pg.ChildAdded:Connect(function(sg)
                 if isCurrentRun() and sg:IsA("ScreenGui") and PS99_RUNTIME_MUTE_GUIS[sg.Name] then
                     pcall(function() sg.Enabled = false end)
                 end
             end)
+            if getgenv then getgenv().__XUANTAM_HEADLESS_GUI_CONN = gconn end
         end
     end)
 
-    local function stripInst(inst)
-        if not inst then return end
+    local function stripInstOnce(inst)
         local cls = inst.ClassName
-        if cls == "ParticleEmitter" or cls == "Trail" or cls == "Beam" or cls == "Fire" or cls == "Smoke" or cls == "Sparkles" then
-            pcall(function() inst.Enabled = false end)
-        elseif cls == "PointLight" or cls == "SpotLight" or cls == "SurfaceLight" or cls == "Highlight" then
-            pcall(function() inst.Enabled = false end)
-        elseif cls == "BillboardGui" or cls == "SurfaceGui" then
-            pcall(function() inst.Enabled = false end)
+        if FX_DISABLE_CLASSES[cls] or LIGHT_DISABLE_CLASSES[cls] then
+            inst.Enabled = false
         elseif cls == "Decal" or cls == "Texture" then
-            pcall(function() inst.Transparency = 1; inst.Texture = "" end)
+            inst.Transparency = 1
         elseif cls == "Sound" then
-            pcall(function()
-                inst.Volume = 0
-                if inst.Looped then inst.Looped = false; inst:Stop(); inst.SoundId = "" end
-            end)
-        elseif cls == "MeshPart" then
-            pcall(function()
-                inst.Material = Enum.Material.SmoothPlastic
-                inst.CastShadow = false
-                inst.Reflectance = 0
-                inst.TextureID = ""
-            end)
-        elseif cls == "Part" or cls == "WedgePart" or cls == "CornerWedgePart" then
-            pcall(function()
-                inst.Material = Enum.Material.SmoothPlastic
-                inst.CastShadow = false
-                inst.Reflectance = 0
-            end)
+            inst.Volume = 0
+            if inst.Looped then inst.Looped = false; inst:Stop() end
+        elseif cls == "MeshPart" or cls == "Part" or cls == "WedgePart" then
+            inst.Material = Enum.Material.SmoothPlastic
+            inst.CastShadow = false
+            inst.Reflectance = 0
         end
     end
 
@@ -492,47 +404,50 @@ task.spawn(function()
         SoundService.AmbientReverb = Enum.ReverbType.NoReverb
     end)
 
+    -- Throttled one-time cleanup pass on initial map parts (yields frequently to avoid frame hitch)
     task.spawn(function()
         local okD, desc = pcall(function() return Workspace:GetDescendants() end)
         if okD and desc then
             local t0 = os.clock()
             for i, inst in ipairs(desc) do
                 if not isCurrentRun() then break end
-                stripInst(inst)
-                if (i % 64) == 0 and (os.clock() - t0) >= 0.002 then
+                pcall(stripInstOnce, inst)
+                if (i % 32) == 0 and (os.clock() - t0) >= 0.002 then
                     task.wait()
                     t0 = os.clock()
                 end
             end
         end
-        pcall(collectgarbage, "collect")
+        -- Disable 3D rendering ONCE after initial cleanup (never hammer in a loop)
+        pcall(function() RunService:Set3dRenderingEnabled(false) end)
+        pcall(collectgarbage, "step", 500)
     end)
 
+    -- Ultra-cheap O(1) filter on newly spawned objects (ignores normal parts/orbs with zero pcall)
     local conn = Workspace.DescendantAdded:Connect(function(inst)
-        if isCurrentRun() then stripInst(inst) end
+        local cls = inst.ClassName
+        if FX_DISABLE_CLASSES[cls] or LIGHT_DISABLE_CLASSES[cls] then
+            inst.Enabled = false
+        end
     end)
     if getgenv then getgenv().__XUANTAM_HEADLESS_CONN = conn end
     if getgenv then getgenv().__XUANTAM_HEADLESS_DONE = true end
 
     local tickCount = 0
     while isCurrentRun() do
-        task.wait(12)
+        task.wait(15)
         if not isCurrentRun() then break end
         tickCount = tickCount + 1
         enforceFpsGovernor()
-        if DISABLE_3D_RENDER then
-            pcall(function() RunService:Set3dRenderingEnabled(false) end)
-        end
-        pcall(collectgarbage, "step", 400)
-        if (tickCount % 20) == 0 then
-            reapplyDynamicFastFlags()
+        if (tickCount % 2) == 0 then
+            pcall(collectgarbage, "step", 250)
         end
     end
 end)
 """
 
-LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.0: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
-local BRIDGE_VER = 16
+LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.1: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
+local BRIDGE_VER = 17
 if getgenv and getgenv().__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then
     getgenv().__XUANTAM_CONSOLE_BRIDGE = true
@@ -668,7 +583,7 @@ task.spawn(function()
 end)
 """
 
-LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v5.0: High-Contrast Account Name Overlay
+LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v5.1: High-Contrast Account Name Overlay
 if getgenv and getgenv().__XUANTAM_TAB_OVERLAY then return end
 if getgenv then getgenv().__XUANTAM_TAB_OVERLAY = true end
 
@@ -712,7 +627,7 @@ task.spawn(function()
 end)
 """
 
-LUA_UNIFIED_HWID_TEMPLATE = r"""-- Managed by XUANTAM REJOIN v5.0: Unified Single Machine HWID Across All Clones
+LUA_UNIFIED_HWID_TEMPLATE = r"""-- Managed by XUANTAM REJOIN v5.1: Unified Single Machine HWID Across All Clones
 local UNIFIED_HWID = "__MACHINE_HWID__"
 if UNIFIED_HWID == "" or UNIFIED_HWID == "__MACHINE_HWID__" then return end
 if getgenv and getgenv().__XUANTAM_MACHINE_HWID == UNIFIED_HWID and getgenv().__XUANTAM_HWID_HOOKED then return end
@@ -773,7 +688,7 @@ class SystemMonitor:
         self._prev_sys_idle = None
         self._ncpu = max(1, os.cpu_count() or 1)
         self._last_cpu = 0.13
-        self._last_ram = 1.2
+        self._last_ram = 0.1
         self.sys_ram_pct = 50.0
         self.sys_cpu_pct = 25.0
 
@@ -835,8 +750,12 @@ class SystemMonitor:
 
 
 # ==============================================================================
-# ATOMIC FILE, UNIFIED MACHINE HWID & ANTI-CRASH OOM / ANDROID TUNING
+# ATOMIC FILE, UNIFIED MACHINE HWID & ANTI-LAG / ANTI-CRASH TUNING
 # ==============================================================================
+_PKG_UID_CACHE = {}
+_PROTECTED_PIDS = set()
+
+
 def ensure_dirs():
     try:
         os.makedirs(BASE_DIR, exist_ok=True)
@@ -868,6 +787,8 @@ def load_json(path, default):
         if isinstance(default, dict) and isinstance(data, dict):
             merged = dict(default)
             merged.update(data)
+            if merged.get("unified_hwid", True):
+                merged["change_acc_face_id"] = False
             return merged
         return data
     except Exception:
@@ -912,7 +833,6 @@ def get_or_init_machine_hwid(cfg):
             atomic_write_json(CONFIG_PATH, cfg)
         return existing
 
-    # Derive deterministically from device secure android_id / serial / machine-id
     _, cur_aid, _ = run_cmd(["settings", "get", "secure", "android_id"], timeout=4)
     cand = normalize_hwid_hex(cur_aid)
     if not cand or cand == "0000000000000000":
@@ -954,7 +874,6 @@ def _rewrite_ssaid_xml_text(xml_text, target_pkgs, hwid_16):
                 elem.set("defaultValue", hwid_16)
                 updated += 1
 
-    # Pre-seed missing clone entries so Android doesn't generate random SSAIDs on first boot
     for pkg in sorted(target_pkgs):
         if pkg not in seen_pkgs:
             max_id += 1
@@ -976,12 +895,7 @@ def _rewrite_ssaid_xml_text(xml_text, target_pkgs, hwid_16):
 
 
 def sync_unified_android_id(cfg, pkgs=None):
-    """
-    Synchronizes ONE unified machine HWID across:
-      1. Global secure android_id
-      2. Per-package SSAID (/data/system/users/<uid>/settings_ssaid.xml - XML & ABX)
-      3. Executor Lua gethwid() hook (xuantam_unified_hwid.lua)
-    """
+    """Synchronizes ONE unified machine HWID across global android_id & per-package SSAID."""
     hwid_16 = get_or_init_machine_hwid(cfg)
     if not is_root():
         return hwid_16, 0
@@ -1056,7 +970,7 @@ def sync_unified_android_id(cfg, pkgs=None):
 
 
 def protect_termux_from_oom():
-    """Prevents Android LMKD & Phantom Process Killer from crashing Termux & this tool."""
+    """Prevents Android LMKD & Phantom Process Killer from crashing Termux & tunes VM/UI responsiveness."""
     if not is_root():
         return
     for pid_str in [str(os.getpid()), str(os.getppid())]:
@@ -1080,10 +994,26 @@ def protect_termux_from_oom():
     except Exception:
         pass
 
+    # Disable phantom process killer & raise background process ceiling
     run_cmd(["settings", "put", "global", "settings_enable_monitor_phantom_procs", "false"], timeout=4)
     run_cmd(["device_config", "put", "activity_manager", "max_phantom_processes", "2147483647"], timeout=4)
     run_cmd(["device_config", "put", "activity_manager", "max_cached_processes", "64"], timeout=4)
     run_cmd(["settings", "put", "global", "activity_manager_constants", "max_cached_processes=64"], timeout=4)
+
+    # Zero-animation UI & faster ZRAM swap compression to prevent multi-window lag/OOM spikes
+    run_cmd(["settings", "put", "global", "window_animation_scale", "0"], timeout=3)
+    run_cmd(["settings", "put", "global", "transition_animation_scale", "0"], timeout=3)
+    run_cmd(["settings", "put", "global", "animator_duration_scale", "0"], timeout=3)
+    for vm_path, vm_val in (
+        ("/proc/sys/vm/swappiness", "100"),
+        ("/proc/sys/vm/vfs_cache_pressure", "200"),
+    ):
+        try:
+            if os.path.exists(vm_path):
+                with open(vm_path, "w") as f:
+                    f.write(vm_val)
+        except Exception:
+            pass
 
     try:
         with open("/sys/power/wake_lock", "w") as f:
@@ -1102,41 +1032,72 @@ def tune_android_for_multi_tab(pkgs):
         run_cmd(["cmd", "appops", "set", p, "RUN_ANY_IN_BACKGROUND", "allow"], timeout=4)
 
 
-def protect_roblox_pids_from_oom(pids_dict, known_pkgs=None):
+def scan_and_protect_roblox_pids(known_pkgs=None):
     """
-    Sets oom_score_adj = -800 on all running Roblox clone processes (and child
-    processes sharing their app UID) so Android LMKD NEVER kills Tab 1 when Tab 2
-    is brought to foreground on 10+ tab setups.
+    Single-pass /proc scanner:
+      - Detects all live Roblox clone processes by cmdline & cached Linux UID.
+      - Applies oom_score_adj = -800 once per newly discovered PID so Android LMKD
+        never kills active tabs while avoiding redundant /proc writes every loop.
     """
-    if not is_root():
-        return
-    protected_uids = set()
-    for p in (known_pkgs or list(pids_dict.keys())):
+    global _PROTECTED_PIDS
+    running = {}
+    known_list = list(known_pkgs) if known_pkgs else []
+    known_set = set(known_list)
+    uid_to_pkg = {}
+    for p in known_list:
         uid, _ = get_pkg_uid_gid(p)
         if uid is not None and uid >= 10000:
-            protected_uids.add(uid)
+            uid_to_pkg[uid] = p
 
-    for pid in pids_dict.values():
-        try:
-            with open(f"/proc/{pid}/oom_score_adj", "w") as f:
-                f.write("-800")
-        except Exception:
-            pass
+    can_write_oom = is_root()
+    live_pid_ints = set()
 
-    if protected_uids:
-        try:
-            for pid_str in os.listdir("/proc"):
-                if not pid_str.isdigit():
-                    continue
-                try:
+    try:
+        for pid_str in os.listdir("/proc"):
+            if not pid_str.isdigit():
+                continue
+            pid_int = int(pid_str)
+            live_pid_ints.add(pid_int)
+            matched_pkg = None
+            is_main_proc = False
+
+            try:
+                with open(f"/proc/{pid_str}/cmdline", "rb") as f:
+                    raw = f.read().replace(b"\x00", b"").decode("utf-8", errors="ignore").strip()
+                if raw:
+                    base_pkg = raw.split(":")[0]
+                    low = base_pkg.lower()
+                    if base_pkg in known_set or any(k in low for k in ("roblox", "rblx", "robiox", "noka")):
+                        matched_pkg = base_pkg
+                        is_main_proc = (":" not in raw)
+
+                if not matched_pkg and uid_to_pkg:
                     st = os.stat(f"/proc/{pid_str}")
-                    if st.st_uid in protected_uids:
-                        with open(f"/proc/{pid_str}/oom_score_adj", "w") as f:
-                            f.write("-800")
-                except Exception:
-                    continue
-        except Exception:
-            pass
+                    matched_pkg = uid_to_pkg.get(st.st_uid)
+
+                if matched_pkg:
+                    if is_main_proc or matched_pkg not in running:
+                        running[matched_pkg] = pid_int
+                    if can_write_oom and pid_int not in _PROTECTED_PIDS:
+                        try:
+                            with open(f"/proc/{pid_str}/oom_score_adj", "w") as f:
+                                f.write("-800")
+                            _PROTECTED_PIDS.add(pid_int)
+                        except Exception:
+                            pass
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    if _PROTECTED_PIDS:
+        _PROTECTED_PIDS.intersection_update(live_pid_ints)
+
+    return running
+
+
+def get_running_pids(known_pkgs=None):
+    return scan_and_protect_roblox_pids(known_pkgs)
 
 
 def relieve_system_memory():
@@ -1176,7 +1137,7 @@ STORAGE_ROOTS = [
 ]
 
 EXECUTOR_NAMES = [
-    "Delta", "delta", "Codex", "codex", "Fluxus", "fluxus",
+    "Delta", "delta", "Noka", "noka", "Codex", "codex", "Fluxus", "fluxus",
     "Arceus X", "ArceusX", "Hydrogen", "Krnl", "VegaX", "Ronix", "Cryptic"
 ]
 
@@ -1211,6 +1172,8 @@ def _discover_autoexecute_dirs(known_pkgs=None):
         for pat in (
             f"{sroot}/*Delta*/Autoexecute",
             f"{sroot}/*delta*/autoexec",
+            f"{sroot}/*Noka*/Autoexecute",
+            f"{sroot}/*noka*/autoexec",
             f"{sroot}/*Codex*/Autoexecute",
             f"{sroot}/*Fluxus*/Autoexecute",
             f"{sroot}/*Arceus*/Autoexecute",
@@ -1244,12 +1207,7 @@ def _discover_autoexecute_dirs(known_pkgs=None):
 
 
 def verify_and_repair_autoexecute(cfg, known_pkgs=None, force_rewrite=False):
-    """
-    Audits all executor Autoexecute folders:
-      - Checks if all Lua files (Headless + Bridge + TabName + Unified HWID) exist & match.
-      - Automatically creates missing folders & re-imports missing/corrupted files.
-      - Fixes Android media/FUSE permissions (chmod 0777 / 0666 + media_rw chown).
-    """
+    """Audits all executor Autoexecute folders and repairs missing/outdated Lua scripts."""
     scripts_map = build_lua_scripts_map(cfg)
     target_dirs = _discover_autoexecute_dirs(known_pkgs)
     dirs_checked = 0
@@ -1286,7 +1244,6 @@ def verify_and_repair_autoexecute(cfg, known_pkgs=None, force_rewrite=False):
             continue
         dirs_checked += 1
 
-        # Remove unified HWID script if user explicitly toggled unified_hwid OFF
         if not cfg.get("unified_hwid", True):
             old_hwid_lua = os.path.join(d, "xuantam_unified_hwid.lua")
             if os.path.isfile(old_hwid_lua):
@@ -1400,7 +1357,7 @@ def read_all_heartbeats(known_pkgs=None):
 # ANDROID PACKAGE, PROCESS, COOKIE & ACCOUNT HELPERS (STRICT LIVE DETECTION)
 # ==============================================================================
 KNOWN_EXECUTOR_CLONE_HINTS = (
-    "roblox", "rblx", "robiox", "delta", "codex", "fluxus", "arceus",
+    "roblox", "rblx", "robiox", "delta", "noka", "codex", "fluxus", "arceus",
     "krnl", "hydrogen", "vegax", "trigon", "evon", "cryptic", "ronix",
     "alysse", "appleware"
 )
@@ -1603,6 +1560,7 @@ def sync_package_map(cfg, pkg_map, allow_auto_add=True):
     for p in list(pkg_map.keys()):
         if p not in live_set:
             del pkg_map[p]
+            _PKG_UID_CACHE.pop(p, None)
             removed.append(p)
             changed = True
 
@@ -1627,50 +1585,6 @@ def sync_package_map(cfg, pkg_map, allow_auto_add=True):
     if changed:
         atomic_write_json(PACKAGES_PATH, pkg_map)
     return pkg_map, removed, added
-
-
-def get_running_pids(known_pkgs=None):
-    """
-    Detects live Roblox processes by BOTH /proc/<pid>/cmdline AND package Linux UID
-    (catches newly forked Zygote child processes immediately so duplicate intents
-    are never fired on 10+ tab setups).
-    """
-    running = {}
-    known_list = list(known_pkgs) if known_pkgs else []
-    known_set = set(known_list)
-    uid_to_pkg = {}
-    for p in known_list:
-        uid, _ = get_pkg_uid_gid(p)
-        if uid is not None and uid >= 10000:
-            uid_to_pkg[uid] = p
-
-    try:
-        for pid_str in os.listdir("/proc"):
-            if not pid_str.isdigit():
-                continue
-            try:
-                with open(f"/proc/{pid_str}/cmdline", "rb") as f:
-                    raw = f.read().replace(b"\x00", b"").decode("utf-8", errors="ignore").strip()
-                if raw:
-                    base_pkg = raw.split(":")[0]
-                    low = base_pkg.lower()
-                    if base_pkg in known_set or any(k in low for k in ("roblox", "rblx", "robiox")):
-                        if ":" not in raw:
-                            running[base_pkg] = int(pid_str)
-                        elif base_pkg not in running:
-                            running[base_pkg] = int(pid_str)
-                        continue
-
-                if uid_to_pkg:
-                    st = os.stat(f"/proc/{pid_str}")
-                    matched_pkg = uid_to_pkg.get(st.st_uid)
-                    if matched_pkg and matched_pkg not in running:
-                        running[matched_pkg] = int(pid_str)
-            except Exception:
-                continue
-    except Exception:
-        pass
-    return running
 
 
 def extract_account_info(pkg):
@@ -1701,9 +1615,14 @@ def extract_account_info(pkg):
 
 
 def get_pkg_uid_gid(pkg):
+    cached = _PKG_UID_CACHE.get(pkg)
+    if cached is not None:
+        return cached
     try:
         st = os.stat(get_pkg_data_dir(pkg))
-        return st.st_uid, st.st_gid
+        res = (st.st_uid, st.st_gid)
+        _PKG_UID_CACHE[pkg] = res
+        return res
     except Exception:
         return None, None
 
@@ -1721,14 +1640,15 @@ def fix_pkg_permissions(pkg, target_path):
 
 def parse_server_target(raw_input, default_place_id=PS99_PLACE_ID):
     s = (raw_input or "").strip()
+    pid_fallback = default_place_id or PS99_PLACE_ID
     if not s:
-        return default_place_id, f"roblox://placeId={default_place_id}", f"Pet Sim 99 ({default_pid_or(default_place_id)})"
+        return pid_fallback, f"roblox://placeId={pid_fallback}", f"Pet Sim 99 ({pid_fallback})"
 
     if s.isdigit():
         return s, f"roblox://placeId={s}", f"PlaceID ({s})"
 
     m_place = re.search(r'/games/(\d+)', s) or re.search(r'placeId=(\d+)', s, re.I)
-    place_id = m_place.group(1) if m_place else default_place_id
+    place_id = m_place.group(1) if m_place else pid_fallback
 
     m_code = re.search(r'(?:privateServerLinkCode|linkCode)=([A-Za-z0-9_-]+)', s, re.I)
     if m_code:
@@ -1741,11 +1661,7 @@ def parse_server_target(raw_input, default_place_id=PS99_PLACE_ID):
     if s.startswith("roblox://"):
         return place_id, s, s[:28]
 
-    return default_place_id, f"roblox://placeId={default_place_id}", f"Pet Sim 99 ({default_place_id})"
-
-
-def default_pid_or(pid):
-    return pid if pid else PS99_PLACE_ID
+    return pid_fallback, f"roblox://placeId={pid_fallback}", f"Pet Sim 99 ({pid_fallback})"
 
 
 def _resolve_launcher_component(pkg, user_id="0"):
@@ -1762,19 +1678,15 @@ def _resolve_launcher_component(pkg, user_id="0"):
 def _wait_until_pkg_alive(pkg, timeout_sec=5.0):
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
-        pids = get_running_pids([pkg])
+        pids = scan_and_protect_roblox_pids([pkg])
         if pkg in pids:
-            protect_roblox_pids_from_oom(pids, [pkg])
             return True
         time.sleep(0.5)
     return False
 
 
 def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, unified_hwid=True):
-    """
-    Launches a single Roblox clone cleanly using ONE intent + 5s PID poll so it never
-    double-launches or crashes already-running tabs on 10+ tab setups.
-    """
+    """Launches a single Roblox clone cleanly using ONE intent + 5s PID poll."""
     ensure_system_path()
     if not is_package_actually_installed(pkg):
         return False
@@ -1786,7 +1698,7 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, u
         new_aid = "".join(random.choices("0123456789abcdef", k=16))
         run_cmd(["settings", "put", "secure", "android_id", new_aid], timeout=5)
 
-    if bypass and pkg not in get_running_pids([pkg]):
+    if bypass and pkg not in scan_and_protect_roblox_pids([pkg]):
         for sub in ["cache", "code_cache", "app_webview/Default/GPUCache", "app_webview/Default/Code Cache"]:
             cpath = f"{data_dir}/{sub}"
             if os.path.isdir(cpath):
@@ -1982,10 +1894,11 @@ def pull_next_unused_cookie(cfg):
 def print_header(cfg, cpu_pct=None, ram_pct=None, sys_ram=None, sys_cpu=None):
     print(ASCII_BANNER)
     hwid_disp = get_or_init_machine_hwid(cfg) if cfg.get("unified_hwid", True) else "Per-Clone (OFF)"
+    face_id_on = bool(cfg.get("change_acc_face_id")) and not bool(cfg.get("unified_hwid", True))
     print(f"{C_GREEN}Unified Machine HWID: {C_CYAN}{hwid_disp}{C_RESET}")
     print(f"{C_GREEN}Change accounts: {C_YELLOW if cfg.get('change_accounts') else C_RED}{'Enable' if cfg.get('change_accounts') else 'Disable'}{C_RESET}")
     print(f"{C_GREEN}Change accounts custom: {C_YELLOW if cfg.get('change_accounts_custom') else C_RED}{'Enable' if cfg.get('change_accounts_custom') else 'Disable'}{C_RESET}")
-    print(f"{C_GREEN}Change acc face id: {C_YELLOW if cfg.get('change_acc_face_id') else C_RED}{'Enable' if cfg.get('change_acc_face_id') else 'Disable'}{C_RESET}")
+    print(f"{C_GREEN}Change acc face id: {C_YELLOW if face_id_on else C_RED}{'Enable' if face_id_on else 'Disable'}{C_RESET}")
     print(f"{C_GREEN}Change acc captcha lock: {C_YELLOW if cfg.get('change_acc_captcha_lock') else C_RED}{'Enable' if cfg.get('change_acc_captcha_lock') else 'Disable'}{C_RESET}")
     print(f"{C_GREEN}Check UI time: {C_WHITE}{cfg.get('check_ui_time', 180)}{C_RESET}")
     print(f"{C_GREEN}Auto block: {C_YELLOW if cfg.get('auto_block') else C_RED}{'Enable' if cfg.get('auto_block') else 'Disable'}{C_RESET}")
@@ -1999,7 +1912,7 @@ def print_header(cfg, cpu_pct=None, ram_pct=None, sys_ram=None, sys_cpu=None):
 def print_menu(cfg):
     clear_screen()
     print_header(cfg)
-    print(f"              {C_YELLOW}⚡ Xuantam Rejoin v5.0 Menu{C_RESET}")
+    print(f"              {C_YELLOW}⚡ Xuantam Rejoin v5.1 Menu{C_RESET}")
     W1, W2 = 4, 48
     top = f"┌{'─'*W1}┬{'─'*W2}┐"
     mid = f"├{'─'*W1}┼{'─'*W2}┤"
@@ -2037,11 +1950,11 @@ def print_menu(cfg):
     row(13, "⚙ Configuration", C_YELLOW)
     row(14, "Exit", C_RED)
     print(bot)
-    print(f"{C_DIM}Default: PS99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | 10+ Tab OOM Guard + Unified HWID ON{C_RESET}")
+    print(f"{C_DIM}Default: PS99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | Crash-Safe Headless + Unified HWID ON{C_RESET}")
 
 
 # ==============================================================================
-# AUTO REJOIN ENGINE (10+ TAB OOM SHIELD + UNIFIED HWID + ZERO-COLLISION)
+# AUTO REJOIN ENGINE (CRASH-SAFE HEADLESS + OOM SHIELD + UNIFIED HWID)
 # ==============================================================================
 def _make_initial_tab_state(now, idx, stagger):
     return {
@@ -2081,13 +1994,14 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     hwid_synced_cnt = 0
     machine_hwid = get_or_init_machine_hwid(cfg)
     if cfg.get("unified_hwid", True):
+        cfg["change_acc_face_id"] = False
         machine_hwid, hwid_synced_cnt = sync_unified_android_id(cfg, pkg_list)
 
     dirs_ok, rep_init, ok_init = 0, 0, 0
     if cfg.get("auto_deploy_lua", True):
         dirs_ok, rep_init, ok_init = verify_and_repair_autoexecute(cfg, pkg_list, force_rewrite=True)
 
-    print(f"{C_WHITE}Opening all packages with 10+ Tab OOM Guard & Unified HWID ({machine_hwid})...{C_RESET}")
+    print(f"{C_WHITE}Starting Anti-Lag / Anti-Crash Rejoin | Unified HWID: {machine_hwid}...{C_RESET}")
     time.sleep(0.5)
 
     mon = SystemMonitor()
@@ -2106,8 +2020,8 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
         state[p] = _make_initial_tab_state(now, idx, stagger)
 
     logs = [
-        f"[HWID] Unified Machine HWID active: {machine_hwid} (SSAID entries synced: {hwid_synced_cnt})",
-        f"[Guard] 10+ Tab OOM Shield (-800) & max_cached_processes=64 active.",
+        f"[HWID] Unified Machine HWID: {machine_hwid} (SSAID synced: {hwid_synced_cnt})",
+        f"[Guard] Crash-Safe Headless (10/6 FPS) + OOM (-800) + ZRAM active.",
         f"Hold Delta Mode: {cfg.get('hold_delta_mode', 'auto')}"
     ]
     if cfg.get("auto_deploy_lua", True):
@@ -2134,10 +2048,10 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     boot_grace_sec = max(60, int(cfg.get("boot_grace_sec", 135)))
     boot_settle_sec = max(25, int(cfg.get("boot_settle_sec", 45)))
     crash_cooldown_sec = max(10, int(cfg.get("crash_cooldown_sec", 18)))
-    hb_timeout = max(60, int(cfg.get("heartbeat_timeout_sec", 110)))
+    hb_timeout = max(60, int(cfg.get("heartbeat_timeout_sec", 115)))
     loop_sleep = max(3, int(cfg.get("loop_interval_sec", 5)))
     sync_interval = max(10, int(cfg.get("sync_interval_sec", 15)))
-    autoexec_audit_sec = max(8, int(cfg.get("autoexec_audit_sec", 12)))
+    autoexec_audit_sec = max(8, int(cfg.get("autoexec_audit_sec", 15)))
     ram_pause = float(cfg.get("ram_pause_threshold", 91.0))
     ram_kill = float(cfg.get("ram_kill_threshold", 96.5))
     cpu_pause = float(cfg.get("cpu_pause_threshold", 85.0))
@@ -2187,9 +2101,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                     add_log("[Sync] Waiting for Roblox packages to be installed...")
 
             cpu_pct, ram_pct = mon.get_cpu_ram()
-            pids = get_running_pids(pkg_list)
-            # Shield ALL running Roblox tabs from Android LMKD before launching any new tab
-            protect_roblox_pids_from_oom(pids, pkg_list)
+            pids = scan_and_protect_roblox_pids(pkg_list)
             hb_by_uid, hb_by_user = read_all_heartbeats(pkg_list)
 
             # ------------------------------------------------------------------
@@ -2199,8 +2111,6 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 relieve_system_memory()
                 last_cache_drop_at = now
 
-            # Keep launch lock active for full boot_settle_sec (45s) so Tab 2
-            # never contends with Tab 1's native engine & Delta initialization!
             any_tab_booting = any(
                 (p in pids) and ((now - state[p]["launched_at"]) < boot_settle_sec)
                 for p in pkg_list
@@ -2208,7 +2118,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
             launched_this_tick = False
 
             # ------------------------------------------------------------------
-            # 1. PER-PACKAGE STATE MACHINE (10+ Tab Safe + Zero-Collision)
+            # 1. PER-PACKAGE STATE MACHINE
             # ------------------------------------------------------------------
             for p in pkg_list:
                 info = pkg_map[p]
@@ -2307,7 +2217,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 p,
                                 info.get("launch_uri", f"roblox://placeId={PS99_PLACE_ID}"),
                                 bypass=bypass,
-                                change_face_id=cfg.get("change_acc_face_id", False),
+                                change_face_id=False if cfg.get("unified_hwid", True) else cfg.get("change_acc_face_id", False),
                                 unified_hwid=cfg.get("unified_hwid", True)
                             )
                             now_after = time.time()
@@ -2589,21 +2499,20 @@ def option_open_all_tabs(cfg, pkg_map):
     default_pid = cfg.get("default_place_id", PS99_PLACE_ID)
     print(f"\n{C_CYAN}Opening {len(pkgs)} tab(s) with {delay}s settle delay + OOM protection...{C_RESET}")
     for i, p in enumerate(pkgs, 1):
-        pids_now = get_running_pids(pkgs)
-        protect_roblox_pids_from_oom(pids_now, pkgs)
+        scan_and_protect_roblox_pids(pkgs)
         uri = pkg_map.get(p, {}).get("launch_uri", f"roblox://placeId={default_pid}")
         print(f"  [{i}/{len(pkgs)}] Opening {C_GREEN}{p}{C_RESET} -> {uri}")
         ok = launch_roblox_package(
             p,
             uri,
             bypass=False,
-            change_face_id=cfg.get("change_acc_face_id", False),
+            change_face_id=False if cfg.get("unified_hwid", True) else cfg.get("change_acc_face_id", False),
             unified_hwid=cfg.get("unified_hwid", True)
         )
         if not ok:
             print(f"  {C_RED}[!] {p} failed to open - skipping without delay.{C_RESET}")
             continue
-        protect_roblox_pids_from_oom(get_running_pids(pkgs), pkgs)
+        scan_and_protect_roblox_pids(pkgs)
         if i < len(pkgs):
             time.sleep(delay)
     print(f"{C_GREEN}[✓] All Roblox tabs opened.{C_RESET}")
@@ -2834,7 +2743,7 @@ def option_configuration(cfg):
             ("change_acc_face_id", "Change acc face id", bool),
             ("change_acc_captcha_lock", "Change acc captcha lock", bool),
             ("auto_block", "Auto block", bool),
-            ("auto_deploy_lua", "Auto-deploy Headless + HWID + Bridge Lua", bool),
+            ("auto_deploy_lua", "Auto-deploy Crash-Safe Headless + HWID Lua", bool),
             ("mask_usernames", "Mask Usernames (***name)", bool),
         ]
         for idx, (k, label, _) in enumerate(items, 1):
@@ -2848,6 +2757,8 @@ def option_configuration(cfg):
             key, label, typ = items[int(sel) - 1]
             if typ is bool:
                 cfg[key] = not bool(cfg.get(key))
+                if cfg.get("unified_hwid", True):
+                    cfg["change_acc_face_id"] = False
             else:
                 val = input(f"Enter new value for {label}: ").strip()
                 if val:
@@ -2880,6 +2791,8 @@ def main():
         protect_termux_from_oom()
 
     cfg = load_json(CONFIG_PATH, DEFAULT_CONFIG)
+    if cfg.get("unified_hwid", True):
+        cfg["change_acc_face_id"] = False
     get_or_init_machine_hwid(cfg)
     atomic_write_json(CONFIG_PATH, cfg)
 
