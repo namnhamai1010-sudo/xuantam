@@ -634,137 +634,272 @@ task.spawn(function()
 end)
 """
 
-LUA_UNIFIED_HWID_TEMPLATE = r"""-- Managed by XUANTAM REJOIN v5.2: Real HWID Capture & Full-Length Cross-Device Sync
-local HWID_MODE = "__HWID_MODE__"
-local TARGET_HWID = "__TARGET_HWID__"
-local TARGET_CID = "__TARGET_CLIENT_ID__"
+LUA_UNIFIED_HWID_TEMPLATE = r"""-- [XUANTAM_HWID_GUARD_START]
+-- Managed by XUANTAM REJOIN v5.3: Zero-Race 5-Layer HWID + ClientId + HTTP Fingerprint Sync
+do
+    local HWID_MODE = "__HWID_MODE__"
+    local TARGET_HWID = "__TARGET_HWID__"
+    local TARGET_CID = "__TARGET_CLIENT_ID__"
 
-local g = getgenv and getgenv() or _G
-if g.__XUANTAM_HWID_INIT_DONE then return end
-g.__XUANTAM_HWID_INIT_DONE = true
+    local g = (getgenv and getgenv()) or _G
+    if not g.__XUANTAM_HWID_INIT_DONE then
+        g.__XUANTAM_HWID_INIT_DONE = true
 
--- 1. Read TRUE native gethwid() & RbxAnalyticsService:GetClientId() BEFORE any hook runs
-local nativeHwid = ""
-for _, fnName in ipairs({"gethwid", "get_hwid", "GetHWID"}) do
-    local fn = g[fnName] or _G[fnName]
-    if type(fn) == "function" then
-        local ok, res = pcall(fn)
-        if ok and type(res) == "string" and #res >= 8 then
-            nativeHwid = res
-            break
-        end
-    end
-end
-
-local nativeClientId = ""
-local okRbx, rbx = pcall(function() return game:GetService("RbxAnalyticsService") end)
-if okRbx and rbx then
-    local okCid, cid = pcall(function() return rbx:GetClientId() end)
-    if okCid and type(cid) == "string" and #cid >= 8 then
-        nativeClientId = cid
-    end
-end
-
-g.__XUANTAM_NATIVE_HWID = nativeHwid
-g.__XUANTAM_NATIVE_CLIENT_ID = nativeClientId
-
--- 2. Save native HWID to local workspace bridge so Option 15 can read & export it
-if writefile and nativeHwid ~= "" then
-    task.spawn(function()
-        pcall(function()
-            if makefolder and not (isfolder and isfolder("oc_bridge")) then
-                pcall(makefolder, "oc_bridge")
+        -- 1. Capture TRUE native HWID & ClientId synchronously on Line 1 BEFORE any hook
+        local nativeHwid = ""
+        local hwidFnNames = {
+            "gethwid", "get_hwid", "GetHWID", "get_hw_id",
+            "getdeviceid", "GetDeviceId", "get_device_id",
+            "getfingerprint", "GetFingerprint", "get_fingerprint"
+        }
+        for _, fnName in ipairs(hwidFnNames) do
+            local fn = g[fnName] or _G[fnName]
+            if type(fn) == "function" then
+                local ok, res = pcall(fn)
+                if ok and type(res) == "string" and #res >= 8 then
+                    nativeHwid = res
+                    break
+                end
             end
-            local hs = game:GetService("HttpService")
-            local data = hs:JSONEncode({
-                native_hwid = nativeHwid,
-                native_client_id = nativeClientId,
-                mode = HWID_MODE,
-                ts = os.time()
-            })
-            writefile("oc_bridge/real_hwid.json", data)
-        end)
-    end)
-end
-
--- 3. Resolve effective HWID:
---    - "host": Keep 100% genuine native HWID of Machine 1 (never overwrite with fake android_id)
---    - "synced": Spoof Machine 1's exact real HWID & ClientId across all tabs on Machine 2
-local effectiveHwid = ""
-local effectiveCid = ""
-
-if HWID_MODE == "synced" and TARGET_HWID ~= "" and TARGET_HWID ~= "__TARGET_HWID__" then
-    effectiveHwid = TARGET_HWID
-    if TARGET_CID ~= "" and TARGET_CID ~= "__TARGET_CLIENT_ID__" then
-        effectiveCid = TARGET_CID
-    else
-        local hex = string.gsub(string.lower(effectiveHwid), "[^0-9a-f]", "")
-        while #hex < 32 do hex = hex .. hex end
-        effectiveCid = string.sub(hex, 1, 8) .. "-" .. string.sub(hex, 9, 12) .. "-4" .. string.sub(hex, 14, 16) .. "-a" .. string.sub(hex, 18, 20) .. "-" .. string.sub(hex, 21, 32)
-    end
-elseif HWID_MODE == "host" then
-    effectiveHwid = (TARGET_HWID ~= "" and TARGET_HWID ~= "__TARGET_HWID__") and TARGET_HWID or nativeHwid
-    effectiveCid = (TARGET_CID ~= "" and TARGET_CID ~= "__TARGET_CLIENT_ID__") and TARGET_CID or nativeClientId
-end
-
-g.__XUANTAM_MACHINE_HWID = effectiveHwid ~= "" and effectiveHwid or nativeHwid
-g.__XUANTAM_MACHINE_UUID = effectiveCid ~= "" and effectiveCid or nativeClientId
-
-local needHookHwid = (effectiveHwid ~= "" and effectiveHwid ~= nativeHwid)
-local needHookCid = (effectiveCid ~= "" and effectiveCid ~= nativeClientId)
-
-if needHookHwid then
-    local function returnSyncedHwid()
-        return effectiveHwid
-    end
-    if newcclosure then
-        local okC, cc = pcall(newcclosure, returnSyncedHwid)
-        if okC and type(cc) == "function" then returnSyncedHwid = cc end
-    end
-    for _, fnName in ipairs({"gethwid", "get_hwid", "GetHWID"}) do
-        local orig = g[fnName] or _G[fnName]
-        if type(orig) == "function" and hookfunction then
-            pcall(hookfunction, orig, returnSyncedHwid)
         end
-        pcall(function() g[fnName] = returnSyncedHwid end)
-        pcall(function() _G[fnName] = returnSyncedHwid end)
-    end
-end
 
-if needHookCid and okRbx and rbx then
-    local function returnSyncedClientId()
-        return effectiveCid
-    end
-    if newcclosure then
-        local okU, cu = pcall(newcclosure, returnSyncedClientId)
-        if okU and type(cu) == "function" then returnSyncedClientId = cu end
-    end
-    if hookfunction and type(rbx.GetClientId) == "function" then
-        pcall(hookfunction, rbx.GetClientId, returnSyncedClientId)
-    end
-    if hookmetamethod and getnamecallmethod and not g.__XUANTAM_NC_HWID_HOOKED then
-        g.__XUANTAM_NC_HWID_HOOKED = true
-        local oldNc
-        local ncFn = function(self, ...)
-            if self == rbx and getnamecallmethod() == "GetClientId" then
+        local nativeClientId = ""
+        local okRbx, rbx = pcall(function() return game:GetService("RbxAnalyticsService") end)
+        if okRbx and rbx then
+            local okCid, cid = pcall(function() return rbx:GetClientId() end)
+            if okCid and type(cid) == "string" and #cid >= 8 then
+                nativeClientId = cid
+            end
+        end
+
+        g.__XUANTAM_NATIVE_HWID = nativeHwid
+        g.__XUANTAM_NATIVE_CLIENT_ID = nativeClientId
+
+        -- 2. Resolve effective HWID & ClientId
+        local effectiveHwid = ""
+        local effectiveCid = ""
+        if HWID_MODE == "synced" and TARGET_HWID ~= "" and TARGET_HWID ~= "__TARGET_HWID__" then
+            effectiveHwid = TARGET_HWID
+            if TARGET_CID ~= "" and TARGET_CID ~= "__TARGET_CLIENT_ID__" then
+                effectiveCid = TARGET_CID
+            else
+                local hex = string.gsub(string.lower(effectiveHwid), "[^0-9a-f]", "")
+                if #hex == 0 then hex = "0123456789abcdef0123456789abcdef" end
+                while #hex < 32 do hex = hex .. hex end
+                effectiveCid = string.sub(hex, 1, 8) .. "-" .. string.sub(hex, 9, 12) .. "-4" .. string.sub(hex, 14, 16) .. "-a" .. string.sub(hex, 18, 20) .. "-" .. string.sub(hex, 21, 32)
+            end
+        else
+            effectiveHwid = (TARGET_HWID ~= "" and TARGET_HWID ~= "__TARGET_HWID__") and TARGET_HWID or nativeHwid
+            effectiveCid = (TARGET_CID ~= "" and TARGET_CID ~= "__TARGET_CLIENT_ID__") and TARGET_CID or nativeClientId
+        end
+
+        g.__XUANTAM_MACHINE_HWID = effectiveHwid ~= "" and effectiveHwid or nativeHwid
+        g.__XUANTAM_MACHINE_UUID = effectiveCid ~= "" and effectiveCid or nativeClientId
+
+        local function wrapC(fn)
+            if newcclosure then
+                local ok, cc = pcall(newcclosure, fn)
+                if ok and type(cc) == "function" then return cc end
+            end
+            return fn
+        end
+
+        local function escPat(s)
+            return (string.gsub(s, "([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1"))
+        end
+
+        local function rewriteStr(str)
+            if type(str) ~= "string" or str == "" then return str end
+            local out = str
+            if effectiveHwid ~= "" and nativeHwid ~= "" and effectiveHwid ~= nativeHwid then
+                out = string.gsub(out, escPat(nativeHwid), effectiveHwid)
+                out = string.gsub(out, escPat(string.lower(nativeHwid)), effectiveHwid)
+                out = string.gsub(out, escPat(string.upper(nativeHwid)), effectiveHwid)
+            end
+            if effectiveCid ~= "" and nativeClientId ~= "" and effectiveCid ~= nativeClientId then
+                out = string.gsub(out, escPat(nativeClientId), effectiveCid)
+                out = string.gsub(out, escPat(string.lower(nativeClientId)), effectiveCid)
+                out = string.gsub(out, escPat(string.upper(nativeClientId)), effectiveCid)
+            end
+            return out
+        end
+
+        -- 3. Layer A: Synchronous hook on all HWID / DeviceID / Fingerprint Lua functions
+        if effectiveHwid ~= "" then
+            local returnSyncedHwid = wrapC(function()
+                return effectiveHwid
+            end)
+            for _, fnName in ipairs(hwidFnNames) do
+                local orig = g[fnName] or _G[fnName]
+                if type(orig) == "function" and hookfunction then
+                    pcall(hookfunction, orig, returnSyncedHwid)
+                end
+                pcall(function() g[fnName] = returnSyncedHwid end)
+                pcall(function() _G[fnName] = returnSyncedHwid end)
+            end
+        end
+
+        -- 4. Layer B: Synchronous hook on RbxAnalyticsService:GetClientId (hookfunction + __namecall + __index)
+        local returnSyncedClientId = nil
+        if effectiveCid ~= "" and okRbx and rbx then
+            returnSyncedClientId = wrapC(function()
                 return effectiveCid
+            end)
+            if hookfunction and type(rbx.GetClientId) == "function" then
+                pcall(hookfunction, rbx.GetClientId, returnSyncedClientId)
             end
-            return oldNc(self, ...)
         end
-        if newcclosure then
-            local okNc, cNc = pcall(newcclosure, ncFn)
-            if okNc and type(cNc) == "function" then ncFn = cNc end
+
+        -- 5. Layer C: Synchronous hook on HTTP request() / http_request() / syn.request() / http.request()
+        if HWID_MODE == "synced" and effectiveHwid ~= "" then
+            local fpHeaderKeys = {
+                "Noka-Fingerprint", "Delta-Fingerprint", "Exploit-Guid", "Fingerprint",
+                "Sw-Fingerprint", "Codex-Fingerprint", "Flux-Fingerprint",
+                "Arceus-Fingerprint", "Hydrogen-Fingerprint", "X-Hwid"
+            }
+            local function patchRequestTable(req)
+                if type(req) ~= "table" then return req end
+                if type(req.Url) == "string" then
+                    req.Url = rewriteStr(req.Url)
+                end
+                if type(req.Body) == "string" then
+                    req.Body = rewriteStr(req.Body)
+                end
+                local hdrs = type(req.Headers) == "table" and req.Headers or {}
+                local newHdrs = {}
+                for k, v in pairs(hdrs) do
+                    local lk = string.lower(tostring(k))
+                    if string.find(lk, "fingerprint", 1, true) or string.find(lk, "hwid", 1, true) or string.find(lk, "guid", 1, true) then
+                        newHdrs[k] = effectiveHwid
+                    elseif type(v) == "string" then
+                        newHdrs[k] = rewriteStr(v)
+                    else
+                        newHdrs[k] = v
+                    end
+                end
+                for _, hk in ipairs(fpHeaderKeys) do
+                    newHdrs[hk] = effectiveHwid
+                end
+                req.Headers = newHdrs
+                return req
+            end
+
+            local function hookHttpFn(holder, key)
+                if type(holder) ~= "table" then return end
+                local orig = holder[key]
+                if type(orig) ~= "function" then return end
+                if hookfunction then
+                    local oldFn
+                    oldFn = hookfunction(orig, wrapC(function(req, ...)
+                        return oldFn(patchRequestTable(req), ...)
+                    end))
+                else
+                    holder[key] = wrapC(function(req, ...)
+                        return orig(patchRequestTable(req), ...)
+                    end)
+                end
+            end
+
+            for _, fnKey in ipairs({"request", "http_request"}) do
+                hookHttpFn(g, fnKey)
+                if _G ~= g then hookHttpFn(_G, fnKey) end
+            end
+            if type(g.syn) == "table" then hookHttpFn(g.syn, "request") end
+            if type(_G.syn) == "table" and _G.syn ~= g.syn then hookHttpFn(_G.syn, "request") end
+            if type(g.http) == "table" then hookHttpFn(g.http, "request") end
+            if type(_G.http) == "table" and _G.http ~= g.http then hookHttpFn(_G.http, "request") end
         end
-        pcall(function()
-            oldNc = hookmetamethod(game, "__namecall", ncFn)
-        end)
+
+        -- 6. Layer D: Synchronous metamethod hooks (__namecall & __index) for GetClientId & HttpGet/HttpPost
+        if hookmetamethod and getnamecallmethod and not g.__XUANTAM_MM_HWID_HOOKED then
+            g.__XUANTAM_MM_HWID_HOOKED = true
+            local oldNc
+            oldNc = hookmetamethod(game, "__namecall", wrapC(function(self, ...)
+                local m = getnamecallmethod()
+                if self == rbx and m == "GetClientId" and effectiveCid ~= "" then
+                    return effectiveCid
+                end
+                if self == game and (m == "HttpGet" or m == "HttpGetAsync") then
+                    local url, a2, a3 = ...
+                    if type(url) == "string" then
+                        return oldNc(self, rewriteStr(url), a2, a3)
+                    end
+                elseif self == game and (m == "HttpPost" or m == "HttpPostAsync") then
+                    local url, body, a3, a4, a5 = ...
+                    if type(url) == "string" or type(body) == "string" then
+                        return oldNc(self, rewriteStr(url), rewriteStr(body), a3, a4, a5)
+                    end
+                end
+                return oldNc(self, ...)
+            end))
+
+            if returnSyncedClientId then
+                local oldIdx
+                oldIdx = hookmetamethod(game, "__index", wrapC(function(self, k)
+                    if self == rbx and k == "GetClientId" then
+                        return returnSyncedClientId
+                    end
+                    return oldIdx(self, k)
+                end))
+            end
+        end
+
+        -- 7. Persist captured native HWID asynchronously to workspace bridge
+        if writefile and nativeHwid ~= "" then
+            task.spawn(function()
+                pcall(function()
+                    if makefolder and not (isfolder and isfolder("oc_bridge")) then
+                        pcall(makefolder, "oc_bridge")
+                    end
+                    local hs = game:GetService("HttpService")
+                    local data = hs:JSONEncode({
+                        native_hwid = nativeHwid,
+                        native_client_id = nativeClientId,
+                        mode = HWID_MODE,
+                        ts = os.time()
+                    })
+                    writefile("oc_bridge/real_hwid.json", data)
+                end)
+            end)
+        end
     end
 end
+-- [XUANTAM_HWID_GUARD_END]
 """
+
+GUARD_START_MARKER = "-- [XUANTAM_HWID_GUARD_START]"
+GUARD_END_MARKER = "-- [XUANTAM_HWID_GUARD_END]"
 
 
 def _lua_escape(s):
     return (s or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", "").replace("\r", "")
+
+
+def build_hwid_guard_lua(cfg):
+    mode = cfg.get("hwid_mode", "host")
+    if mode == "synced" and cfg.get("synced_hwid"):
+        target_hwid = cfg.get("synced_hwid", "")
+        target_cid = cfg.get("synced_client_id", "")
+    else:
+        mode = "host"
+        target_hwid = cfg.get("real_machine_hwid", "")
+        target_cid = cfg.get("real_client_id", "")
+    return (
+        LUA_UNIFIED_HWID_TEMPLATE
+        .replace("__HWID_MODE__", _lua_escape(mode))
+        .replace("__TARGET_HWID__", _lua_escape(target_hwid))
+        .replace("__TARGET_CLIENT_ID__", _lua_escape(target_cid))
+    ).strip() + "\n"
+
+
+def _strip_existing_hwid_guard(text):
+    if GUARD_START_MARKER in text and GUARD_END_MARKER in text:
+        s_idx = text.index(GUARD_START_MARKER)
+        e_idx = text.index(GUARD_END_MARKER) + len(GUARD_END_MARKER)
+        after = text[e_idx:].lstrip("\r\n")
+        before = text[:s_idx].rstrip("\r\n")
+        return (before + "\n" + after).lstrip("\r\n") if before else after
+    return text
 
 
 def build_lua_scripts_map(cfg):
@@ -774,21 +909,7 @@ def build_lua_scripts_map(cfg):
         "xuantam_tabname.lua": LUA_TABNAME,
     }
     if cfg.get("unified_hwid", True):
-        mode = cfg.get("hwid_mode", "host")
-        if mode == "synced" and cfg.get("synced_hwid"):
-            target_hwid = cfg.get("synced_hwid", "")
-            target_cid = cfg.get("synced_client_id", "")
-        else:
-            mode = "host"
-            target_hwid = cfg.get("real_machine_hwid", "")
-            target_cid = cfg.get("real_client_id", "")
-        lua_code = (
-            LUA_UNIFIED_HWID_TEMPLATE
-            .replace("__HWID_MODE__", _lua_escape(mode))
-            .replace("__TARGET_HWID__", _lua_escape(target_hwid))
-            .replace("__TARGET_CLIENT_ID__", _lua_escape(target_cid))
-        )
-        scripts["00_xuantam_unified_hwid.lua"] = lua_code
+        scripts["00_xuantam_unified_hwid.lua"] = build_hwid_guard_lua(cfg)
     return scripts
 
 
@@ -1434,8 +1555,12 @@ def _discover_autoexecute_dirs(known_pkgs=None):
 
 
 def verify_and_repair_autoexecute(cfg, known_pkgs=None, force_rewrite=False):
-    """Audits all executor Autoexecute folders and repairs missing/outdated Lua scripts."""
+    """Audits all executor Autoexecute folders, repairs Lua files, and injects zero-race HWID guard into user scripts."""
     scripts_map = build_lua_scripts_map(cfg)
+    managed_names = set(scripts_map.keys()) | {"00_xuantam_unified_hwid.lua", "xuantam_unified_hwid.lua"}
+    unified_on = bool(cfg.get("unified_hwid", True))
+    guard_header = build_hwid_guard_lua(cfg) if unified_on else ""
+
     target_dirs = _discover_autoexecute_dirs(known_pkgs)
     dirs_checked = 0
     files_repaired = 0
@@ -1477,7 +1602,7 @@ def verify_and_repair_autoexecute(cfg, known_pkgs=None, force_rewrite=False):
                 os.remove(legacy_hwid_lua)
             except Exception:
                 pass
-        if not cfg.get("unified_hwid", True):
+        if not unified_on:
             old_hwid_lua = os.path.join(d, "00_xuantam_unified_hwid.lua")
             if os.path.isfile(old_hwid_lua):
                 try:
@@ -1485,7 +1610,14 @@ def verify_and_repair_autoexecute(cfg, known_pkgs=None, force_rewrite=False):
                 except Exception:
                     pass
 
+        ordered_items = []
+        if "00_xuantam_unified_hwid.lua" in scripts_map:
+            ordered_items.append(("00_xuantam_unified_hwid.lua", scripts_map["00_xuantam_unified_hwid.lua"]))
         for fname, content in scripts_map.items():
+            if fname != "00_xuantam_unified_hwid.lua":
+                ordered_items.append((fname, content))
+
+        for fname, content in ordered_items:
             fpath = os.path.join(d, fname)
             need_write = force_rewrite
             if not need_write:
@@ -1522,6 +1654,37 @@ def verify_and_repair_autoexecute(cfg, known_pkgs=None, force_rewrite=False):
                         pass
             else:
                 files_ok += 1
+
+        try:
+            for entry in os.listdir(d):
+                if entry in managed_names or entry.endswith(".tmp"):
+                    continue
+                if not entry.lower().endswith((".lua", ".txt")):
+                    continue
+                upath = os.path.join(d, entry)
+                if not os.path.isfile(upath):
+                    continue
+                try:
+                    with open(upath, "r", encoding="utf-8", errors="ignore") as rf:
+                        orig_txt = rf.read()
+                    clean_body = _strip_existing_hwid_guard(orig_txt)
+                    desired_txt = (guard_header + "\n" + clean_body) if unified_on else clean_body
+                    if orig_txt != desired_txt:
+                        tmp_u = upath + ".tmp"
+                        with open(tmp_u, "w", encoding="utf-8") as wf:
+                            wf.write(desired_txt)
+                        os.replace(tmp_u, upath)
+                        if media_uid is not None and media_gid is not None:
+                            try:
+                                os.chown(upath, media_uid, media_gid)
+                                os.chmod(upath, 0o666)
+                            except Exception:
+                                pass
+                        files_repaired += 1
+                except Exception:
+                    continue
+        except Exception:
+            pass
 
     return dirs_checked, files_repaired, files_ok
 
@@ -3041,10 +3204,14 @@ def option_sync_hwid_multi_device(cfg):
 
         print(f"\n{C_YELLOW}═══ [15] LẤY HWID THẬT MÁY 1 & ĐỒNG BỘ SANG MÁY 2 ═══{C_RESET}")
         if mode == "synced" and synced_hwid:
+            _, live_aid, _ = run_cmd(["settings", "get", "secure", "android_id"], timeout=3)
+            expected_16 = derive_ssaid_16_from_hwid(synced_hwid, cfg.get("machine_hwid", ""))
+            ram_ok = (live_aid.strip().lower() == expected_16.lower())
             print(f"  {C_WHITE}Trạng thái máy này    :{C_RESET} {C_CYAN}{C_BOLD}ĐÃ ĐỒNG BỘ THEO MÁY 1{C_RESET}")
             print(f"  {C_WHITE}HWID đang dùng (Máy 1):{C_RESET} {C_GREEN}{C_BOLD}{synced_hwid}{C_RESET}")
             if synced_cid:
                 print(f"  {C_WHITE}ClientId đang dùng    :{C_RESET} {C_GREEN}{synced_cid}{C_RESET}")
+            print(f"  {C_WHITE}Android SSAID (RAM)   :{C_RESET} {C_GREEN + 'ĐÃ KHỚP (' + live_aid + ')' if ram_ok else C_RED + 'CẦN REBOOT MÁY 2 (' + live_aid + ' != ' + expected_16 + ')'}{C_RESET}")
             if real_hwid:
                 print(f"  {C_DIM}HWID gốc riêng máy này: {real_hwid}{C_RESET}")
         else:
@@ -3135,6 +3302,8 @@ def option_sync_hwid_multi_device(cfg):
         cfg["change_acc_face_id"] = False
         atomic_write_json(CONFIG_PATH, cfg)
 
+        for p in pkgs:
+            force_stop_package(p)
         _, synced_cnt = sync_unified_android_id(cfg, pkgs)
         d_cnt, rep, ok = verify_and_repair_autoexecute(cfg, pkgs, force_rewrite=True)
 
@@ -3142,9 +3311,14 @@ def option_sync_hwid_multi_device(cfg):
         print(f"  {C_WHITE}HWID áp dụng  :{C_RESET} {C_CYAN}{parsed_hwid}{C_RESET}")
         if parsed_cid:
             print(f"  {C_WHITE}ClientId      :{C_RESET} {C_CYAN}{parsed_cid}{C_RESET}")
-        print(f"  {C_WHITE}Autoexecute   :{C_RESET} Đã ghi {rep + ok} file Lua vào {d_cnt} thư mục (SSAID: {synced_cnt}).")
-        print(f"{C_YELLOW}[!] Hãy khởi động lại các tab Roblox trên Máy 2 (hoặc chạy Mục 1) để nhận HWID mới.{C_RESET}")
-        input("Bấm Enter để tiếp tục...")
+        print(f"  {C_WHITE}Autoexecute   :{C_RESET} Đã chèn Guard vào toàn bộ script trong {d_cnt} thư mục (SSAID: {synced_cnt}).")
+        print(f"{C_YELLOW}[!] BẮT BUỘC: Android lưu cache SSAID trong RAM cho tới khi khởi động lại máy ảo.{C_RESET}")
+        rb = input(f"{C_WHITE}Khởi động lại (Reboot) Máy 2 ngay để Android nạp HWID mới? (Y/n): {C_RESET}").strip().lower()
+        if rb != "n":
+            print(f"{C_CYAN}[*] Đang khởi động lại Máy 2... Sau khi máy lên hãy mở Termux chạy lại Mục 1.{C_RESET}")
+            run_cmd(["svc", "power", "reboot"], timeout=5)
+            run_cmd(["reboot"], timeout=5)
+            break
 
 
 # ==============================================================================
