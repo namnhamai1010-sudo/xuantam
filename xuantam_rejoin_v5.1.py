@@ -627,24 +627,30 @@ task.spawn(function()
 end)
 """
 
-LUA_UNIFIED_HWID_TEMPLATE = r"""-- Managed by XUANTAM REJOIN v5.1: Unified Single Machine HWID Across All Clones
+LUA_UNIFIED_HWID_TEMPLATE = r"""-- Managed by XUANTAM REJOIN v5.1: Unified Single Machine HWID Across All Devices & Clones
 local UNIFIED_HWID = "__MACHINE_HWID__"
 if UNIFIED_HWID == "" or UNIFIED_HWID == "__MACHINE_HWID__" then return end
-if getgenv and getgenv().__XUANTAM_MACHINE_HWID == UNIFIED_HWID and getgenv().__XUANTAM_HWID_HOOKED then return end
+local CLIENT_UUID = string.sub(UNIFIED_HWID, 1, 8) .. "-" .. string.sub(UNIFIED_HWID, 9, 12) .. "-" .. string.sub(UNIFIED_HWID, 13, 16) .. "-" .. string.sub(UNIFIED_HWID, 1, 4) .. "-" .. string.sub(UNIFIED_HWID, 5, 16)
 
 local g = getgenv and getgenv() or _G
+if g.__XUANTAM_MACHINE_HWID == UNIFIED_HWID and g.__XUANTAM_HWID_HOOKED then return end
 g.__XUANTAM_MACHINE_HWID = UNIFIED_HWID
+g.__XUANTAM_MACHINE_UUID = CLIENT_UUID
 g.__XUANTAM_HWID_HOOKED = true
 
 local function returnUnifiedHwid()
     return UNIFIED_HWID
 end
 
+local function returnUnifiedClientId()
+    return CLIENT_UUID
+end
+
 if newcclosure then
     local okC, cc = pcall(newcclosure, returnUnifiedHwid)
-    if okC and type(cc) == "function" then
-        returnUnifiedHwid = cc
-    end
+    if okC and type(cc) == "function" then returnUnifiedHwid = cc end
+    local okU, cu = pcall(newcclosure, returnUnifiedClientId)
+    if okU and type(cu) == "function" then returnUnifiedClientId = cu end
 end
 
 local function hookTarget(fnName)
@@ -663,6 +669,30 @@ end
 hookTarget("gethwid")
 hookTarget("get_hwid")
 hookTarget("GetHWID")
+
+local okRbx, rbx = pcall(function() return game:GetService("RbxAnalyticsService") end)
+if okRbx and rbx then
+    if hookfunction and type(rbx.GetClientId) == "function" then
+        pcall(hookfunction, rbx.GetClientId, returnUnifiedClientId)
+    end
+    if hookmetamethod and getnamecallmethod and not g.__XUANTAM_NC_HWID_HOOKED then
+        g.__XUANTAM_NC_HWID_HOOKED = true
+        local oldNc
+        local ncFn = function(self, ...)
+            if self == rbx and getnamecallmethod() == "GetClientId" then
+                return g.__XUANTAM_MACHINE_UUID or CLIENT_UUID
+            end
+            return oldNc(self, ...)
+        end
+        if newcclosure then
+            local okNc, cNc = pcall(newcclosure, ncFn)
+            if okNc and type(cNc) == "function" then ncFn = cNc end
+        end
+        pcall(function()
+            oldNc = hookmetamethod(game, "__namecall", ncFn)
+        end)
+    end
+end
 """
 
 
@@ -674,7 +704,7 @@ def build_lua_scripts_map(cfg):
     }
     if cfg.get("unified_hwid", True):
         hwid = get_or_init_machine_hwid(cfg)
-        scripts["xuantam_unified_hwid.lua"] = LUA_UNIFIED_HWID_TEMPLATE.replace("__MACHINE_HWID__", hwid)
+        scripts["00_xuantam_unified_hwid.lua"] = LUA_UNIFIED_HWID_TEMPLATE.replace("__MACHINE_HWID__", hwid)
     return scripts
 
 
@@ -1244,8 +1274,14 @@ def verify_and_repair_autoexecute(cfg, known_pkgs=None, force_rewrite=False):
             continue
         dirs_checked += 1
 
+        legacy_hwid_lua = os.path.join(d, "xuantam_unified_hwid.lua")
+        if os.path.isfile(legacy_hwid_lua):
+            try:
+                os.remove(legacy_hwid_lua)
+            except Exception:
+                pass
         if not cfg.get("unified_hwid", True):
-            old_hwid_lua = os.path.join(d, "xuantam_unified_hwid.lua")
+            old_hwid_lua = os.path.join(d, "00_xuantam_unified_hwid.lua")
             if os.path.isfile(old_hwid_lua):
                 try:
                     os.remove(old_hwid_lua)
