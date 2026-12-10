@@ -64,8 +64,13 @@ DEFAULT_CONFIG = {
     "default_place_id": PS99_PLACE_ID,
     "active_launch_uri": f"roblox://placeId={PS99_PLACE_ID}",
     "active_label": f"Pet Sim 99 ({PS99_PLACE_ID})",
-    "unified_hwid": True,             # Force ALL clone tabs to share 1 identical machine HWID
-    "machine_hwid": "",               # Auto-derived once & persisted (16-char hex)
+    "unified_hwid": True,             # Share 1 real HWID across clones / synced devices
+    "hwid_mode": "host",              # "host" = keep & export this device's real HWID | "synced" = use Machine 1's real HWID
+    "machine_hwid": "",               # 16-char hex for Android SSAID sync
+    "real_machine_hwid": "",          # Full native gethwid() captured from this device's executor
+    "real_client_id": "",             # Full native RbxAnalyticsService:GetClientId() captured from this device
+    "synced_hwid": "",                # Full native gethwid() imported from Machine 1
+    "synced_client_id": "",           # Full native GetClientId() imported from Machine 1
     "check_executor_method": "auto",
     "change_accounts": False,
     "change_accounts_custom": False,
@@ -554,6 +559,8 @@ task.spawn(function()
             user_id = uid,
             username = lp.Name,
             hwid = (getgenv and getgenv().__XUANTAM_MACHINE_HWID) or "",
+            native_hwid = (getgenv and getgenv().__XUANTAM_NATIVE_HWID) or "",
+            native_client_id = (getgenv and getgenv().__XUANTAM_NATIVE_CLIENT_ID) or "",
             game_id = game.GameId,
             place_id = game.PlaceId,
             job_id = game.JobId,
@@ -627,60 +634,120 @@ task.spawn(function()
 end)
 """
 
-LUA_UNIFIED_HWID_TEMPLATE = r"""-- Managed by XUANTAM REJOIN v5.1: Unified Single Machine HWID Across All Devices & Clones
-local UNIFIED_HWID = "__MACHINE_HWID__"
-if UNIFIED_HWID == "" or UNIFIED_HWID == "__MACHINE_HWID__" then return end
-local CLIENT_UUID = string.sub(UNIFIED_HWID, 1, 8) .. "-" .. string.sub(UNIFIED_HWID, 9, 12) .. "-" .. string.sub(UNIFIED_HWID, 13, 16) .. "-" .. string.sub(UNIFIED_HWID, 1, 4) .. "-" .. string.sub(UNIFIED_HWID, 5, 16)
+LUA_UNIFIED_HWID_TEMPLATE = r"""-- Managed by XUANTAM REJOIN v5.2: Real HWID Capture & Full-Length Cross-Device Sync
+local HWID_MODE = "__HWID_MODE__"
+local TARGET_HWID = "__TARGET_HWID__"
+local TARGET_CID = "__TARGET_CLIENT_ID__"
 
 local g = getgenv and getgenv() or _G
-if g.__XUANTAM_MACHINE_HWID == UNIFIED_HWID and g.__XUANTAM_HWID_HOOKED then return end
-g.__XUANTAM_MACHINE_HWID = UNIFIED_HWID
-g.__XUANTAM_MACHINE_UUID = CLIENT_UUID
-g.__XUANTAM_HWID_HOOKED = true
+if g.__XUANTAM_HWID_INIT_DONE then return end
+g.__XUANTAM_HWID_INIT_DONE = true
 
-local function returnUnifiedHwid()
-    return UNIFIED_HWID
-end
-
-local function returnUnifiedClientId()
-    return CLIENT_UUID
-end
-
-if newcclosure then
-    local okC, cc = pcall(newcclosure, returnUnifiedHwid)
-    if okC and type(cc) == "function" then returnUnifiedHwid = cc end
-    local okU, cu = pcall(newcclosure, returnUnifiedClientId)
-    if okU and type(cu) == "function" then returnUnifiedClientId = cu end
-end
-
-local function hookTarget(fnName)
-    local orig = g[fnName] or _G[fnName]
-    if type(orig) == "function" then
-        if hookfunction then
-            pcall(hookfunction, orig, returnUnifiedHwid)
+-- 1. Read TRUE native gethwid() & RbxAnalyticsService:GetClientId() BEFORE any hook runs
+local nativeHwid = ""
+for _, fnName in ipairs({"gethwid", "get_hwid", "GetHWID"}) do
+    local fn = g[fnName] or _G[fnName]
+    if type(fn) == "function" then
+        local ok, res = pcall(fn)
+        if ok and type(res) == "string" and #res >= 8 then
+            nativeHwid = res
+            break
         end
-        pcall(function() g[fnName] = returnUnifiedHwid end)
-        pcall(function() _G[fnName] = returnUnifiedHwid end)
-    else
-        pcall(function() g[fnName] = returnUnifiedHwid end)
     end
 end
 
-hookTarget("gethwid")
-hookTarget("get_hwid")
-hookTarget("GetHWID")
-
+local nativeClientId = ""
 local okRbx, rbx = pcall(function() return game:GetService("RbxAnalyticsService") end)
 if okRbx and rbx then
+    local okCid, cid = pcall(function() return rbx:GetClientId() end)
+    if okCid and type(cid) == "string" and #cid >= 8 then
+        nativeClientId = cid
+    end
+end
+
+g.__XUANTAM_NATIVE_HWID = nativeHwid
+g.__XUANTAM_NATIVE_CLIENT_ID = nativeClientId
+
+-- 2. Save native HWID to local workspace bridge so Option 15 can read & export it
+if writefile and nativeHwid ~= "" then
+    task.spawn(function()
+        pcall(function()
+            if makefolder and not (isfolder and isfolder("oc_bridge")) then
+                pcall(makefolder, "oc_bridge")
+            end
+            local hs = game:GetService("HttpService")
+            local data = hs:JSONEncode({
+                native_hwid = nativeHwid,
+                native_client_id = nativeClientId,
+                mode = HWID_MODE,
+                ts = os.time()
+            })
+            writefile("oc_bridge/real_hwid.json", data)
+        end)
+    end)
+end
+
+-- 3. Resolve effective HWID:
+--    - "host": Keep 100% genuine native HWID of Machine 1 (never overwrite with fake android_id)
+--    - "synced": Spoof Machine 1's exact real HWID & ClientId across all tabs on Machine 2
+local effectiveHwid = ""
+local effectiveCid = ""
+
+if HWID_MODE == "synced" and TARGET_HWID ~= "" and TARGET_HWID ~= "__TARGET_HWID__" then
+    effectiveHwid = TARGET_HWID
+    if TARGET_CID ~= "" and TARGET_CID ~= "__TARGET_CLIENT_ID__" then
+        effectiveCid = TARGET_CID
+    else
+        local hex = string.gsub(string.lower(effectiveHwid), "[^0-9a-f]", "")
+        while #hex < 32 do hex = hex .. hex end
+        effectiveCid = string.sub(hex, 1, 8) .. "-" .. string.sub(hex, 9, 12) .. "-4" .. string.sub(hex, 14, 16) .. "-a" .. string.sub(hex, 18, 20) .. "-" .. string.sub(hex, 21, 32)
+    end
+elseif HWID_MODE == "host" then
+    effectiveHwid = (TARGET_HWID ~= "" and TARGET_HWID ~= "__TARGET_HWID__") and TARGET_HWID or nativeHwid
+    effectiveCid = (TARGET_CID ~= "" and TARGET_CID ~= "__TARGET_CLIENT_ID__") and TARGET_CID or nativeClientId
+end
+
+g.__XUANTAM_MACHINE_HWID = effectiveHwid ~= "" and effectiveHwid or nativeHwid
+g.__XUANTAM_MACHINE_UUID = effectiveCid ~= "" and effectiveCid or nativeClientId
+
+local needHookHwid = (effectiveHwid ~= "" and effectiveHwid ~= nativeHwid)
+local needHookCid = (effectiveCid ~= "" and effectiveCid ~= nativeClientId)
+
+if needHookHwid then
+    local function returnSyncedHwid()
+        return effectiveHwid
+    end
+    if newcclosure then
+        local okC, cc = pcall(newcclosure, returnSyncedHwid)
+        if okC and type(cc) == "function" then returnSyncedHwid = cc end
+    end
+    for _, fnName in ipairs({"gethwid", "get_hwid", "GetHWID"}) do
+        local orig = g[fnName] or _G[fnName]
+        if type(orig) == "function" and hookfunction then
+            pcall(hookfunction, orig, returnSyncedHwid)
+        end
+        pcall(function() g[fnName] = returnSyncedHwid end)
+        pcall(function() _G[fnName] = returnSyncedHwid end)
+    end
+end
+
+if needHookCid and okRbx and rbx then
+    local function returnSyncedClientId()
+        return effectiveCid
+    end
+    if newcclosure then
+        local okU, cu = pcall(newcclosure, returnSyncedClientId)
+        if okU and type(cu) == "function" then returnSyncedClientId = cu end
+    end
     if hookfunction and type(rbx.GetClientId) == "function" then
-        pcall(hookfunction, rbx.GetClientId, returnUnifiedClientId)
+        pcall(hookfunction, rbx.GetClientId, returnSyncedClientId)
     end
     if hookmetamethod and getnamecallmethod and not g.__XUANTAM_NC_HWID_HOOKED then
         g.__XUANTAM_NC_HWID_HOOKED = true
         local oldNc
         local ncFn = function(self, ...)
             if self == rbx and getnamecallmethod() == "GetClientId" then
-                return g.__XUANTAM_MACHINE_UUID or CLIENT_UUID
+                return effectiveCid
             end
             return oldNc(self, ...)
         end
@@ -696,6 +763,10 @@ end
 """
 
 
+def _lua_escape(s):
+    return (s or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", "").replace("\r", "")
+
+
 def build_lua_scripts_map(cfg):
     scripts = {
         "xuantam_headless_ram.lua": LUA_HEADLESS_RAM,
@@ -703,8 +774,21 @@ def build_lua_scripts_map(cfg):
         "xuantam_tabname.lua": LUA_TABNAME,
     }
     if cfg.get("unified_hwid", True):
-        hwid = get_or_init_machine_hwid(cfg)
-        scripts["00_xuantam_unified_hwid.lua"] = LUA_UNIFIED_HWID_TEMPLATE.replace("__MACHINE_HWID__", hwid)
+        mode = cfg.get("hwid_mode", "host")
+        if mode == "synced" and cfg.get("synced_hwid"):
+            target_hwid = cfg.get("synced_hwid", "")
+            target_cid = cfg.get("synced_client_id", "")
+        else:
+            mode = "host"
+            target_hwid = cfg.get("real_machine_hwid", "")
+            target_cid = cfg.get("real_client_id", "")
+        lua_code = (
+            LUA_UNIFIED_HWID_TEMPLATE
+            .replace("__HWID_MODE__", _lua_escape(mode))
+            .replace("__TARGET_HWID__", _lua_escape(target_hwid))
+            .replace("__TARGET_CLIENT_ID__", _lua_escape(target_cid))
+        )
+        scripts["00_xuantam_unified_hwid.lua"] = lua_code
     return scripts
 
 
@@ -879,6 +963,119 @@ def get_or_init_machine_hwid(cfg):
     cfg["machine_hwid"] = cand
     atomic_write_json(CONFIG_PATH, cfg)
     return cand
+
+
+def normalize_full_hwid(raw_val):
+    """Preserves full-length executor HWID (16 to 256 printable non-whitespace chars)."""
+    s = re.sub(r"\s+", "", (raw_val or "").strip())
+    if 8 <= len(s) <= 256:
+        return s
+    return ""
+
+
+def parse_hwid_sync_input(raw_val):
+    """Parses either '<REAL_HWID>' or '<REAL_HWID>|<REAL_CLIENT_ID>' without truncating."""
+    s = (raw_val or "").strip()
+    if not s:
+        return "", ""
+    if "|" in s:
+        left, right = s.split("|", 1)
+        h = normalize_full_hwid(left)
+        c = re.sub(r"\s+", "", right.strip())
+        if len(c) > 128:
+            c = ""
+        return h, c
+    return normalize_full_hwid(s), ""
+
+
+def derive_ssaid_16_from_hwid(full_hwid, fallback_16=""):
+    hex_only = re.sub(r"[^0-9a-fA-F]", "", full_hwid or "").lower()
+    if len(hex_only) >= 16:
+        return hex_only[:16]
+    if full_hwid:
+        return hashlib.sha256(full_hwid.encode("utf-8")).hexdigest()[:16]
+    return fallback_16
+
+
+def get_all_bridge_roots(known_pkgs=None):
+    roots = []
+    for sroot in STORAGE_ROOTS:
+        for ex in EXECUTOR_NAMES:
+            cand = os.path.join(sroot, ex, "Workspace", "oc_bridge")
+            if cand not in roots:
+                roots.append(cand)
+        for extra in glob.glob(f"{sroot}/*/Workspace/oc_bridge") + glob.glob(f"{sroot}/*/workspace/oc_bridge"):
+            if extra not in roots:
+                roots.append(extra)
+    pkgs = known_pkgs if known_pkgs is not None else get_installed_roblox_packages()
+    for p in pkgs:
+        ddir = get_pkg_data_dir(p)
+        for pkg_ws in glob.glob(f"{ddir}/files/*/Workspace/oc_bridge") + glob.glob(f"{ddir}/files/*/workspace/oc_bridge"):
+            if pkg_ws not in roots:
+                roots.append(pkg_ws)
+        for sroot in STORAGE_ROOTS:
+            for ext_ws in glob.glob(f"{sroot}/Android/data/{p}/files/*/Workspace/oc_bridge"):
+                if ext_ws not in roots:
+                    roots.append(ext_ws)
+    return roots
+
+
+def read_captured_real_hwid(cfg, known_pkgs=None):
+    """Reads true native gethwid() & GetClientId() captured by 00_xuantam_unified_hwid.lua."""
+    best_ts = -1
+    best_hwid = ""
+    best_cid = ""
+
+    for root in get_all_bridge_roots(known_pkgs):
+        if not os.path.isdir(root):
+            continue
+        rh_file = os.path.join(root, "real_hwid.json")
+        if os.path.isfile(rh_file):
+            try:
+                with open(rh_file, "r", encoding="utf-8") as f:
+                    obj = json.load(f)
+                if isinstance(obj, dict):
+                    nh = normalize_full_hwid(obj.get("native_hwid", ""))
+                    nc = re.sub(r"\s+", "", str(obj.get("native_client_id", "")).strip())
+                    ts = int(obj.get("ts", 0))
+                    if nh and ts >= best_ts:
+                        best_ts = ts
+                        best_hwid = nh
+                        best_cid = nc
+            except Exception:
+                pass
+        try:
+            for sub in os.listdir(root):
+                hb_file = os.path.join(root, sub, "heartbeat.json")
+                if not os.path.isfile(hb_file):
+                    continue
+                try:
+                    with open(hb_file, "r", encoding="utf-8") as f:
+                        obj = json.load(f)
+                    if isinstance(obj, dict):
+                        nh = normalize_full_hwid(obj.get("native_hwid", ""))
+                        nc = re.sub(r"\s+", "", str(obj.get("native_client_id", "")).strip())
+                        ts = int(obj.get("ts", 0))
+                        if nh and ts >= best_ts:
+                            best_ts = ts
+                            best_hwid = nh
+                            best_cid = nc
+                except Exception:
+                    continue
+        except Exception:
+            continue
+
+    changed = False
+    if best_hwid and cfg.get("real_machine_hwid") != best_hwid:
+        cfg["real_machine_hwid"] = best_hwid
+        changed = True
+    if best_cid and cfg.get("real_client_id") != best_cid:
+        cfg["real_client_id"] = best_cid
+        changed = True
+    if changed:
+        atomic_write_json(CONFIG_PATH, cfg)
+
+    return cfg.get("real_machine_hwid", ""), cfg.get("real_client_id", "")
 
 
 def _rewrite_ssaid_xml_text(xml_text, target_pkgs, hwid_16):
@@ -1929,9 +2126,19 @@ def pull_next_unused_cookie(cfg):
 # ==============================================================================
 def print_header(cfg, cpu_pct=None, ram_pct=None, sys_ram=None, sys_cpu=None):
     print(ASCII_BANNER)
-    hwid_disp = get_or_init_machine_hwid(cfg) if cfg.get("unified_hwid", True) else "Per-Clone (OFF)"
+    def _short_hw(s):
+        if not s:
+            return "Chua doc (Mo 1 tab)"
+        return f"{s[:10]}...{s[-6:]} ({len(s)}c)" if len(s) > 20 else s
+
+    if not cfg.get("unified_hwid", True):
+        hwid_disp = "Per-Clone (OFF)"
+    elif cfg.get("hwid_mode") == "synced" and cfg.get("synced_hwid"):
+        hwid_disp = f"SYNCED -> {_short_hw(cfg.get('synced_hwid'))}"
+    else:
+        hwid_disp = f"HOST -> {_short_hw(cfg.get('real_machine_hwid'))}"
     face_id_on = bool(cfg.get("change_acc_face_id")) and not bool(cfg.get("unified_hwid", True))
-    print(f"{C_GREEN}Unified Machine HWID: {C_CYAN}{hwid_disp}{C_RESET}")
+    print(f"{C_GREEN}Unified HWID Status : {C_CYAN}{hwid_disp}{C_RESET}")
     print(f"{C_GREEN}Change accounts: {C_YELLOW if cfg.get('change_accounts') else C_RED}{'Enable' if cfg.get('change_accounts') else 'Disable'}{C_RESET}")
     print(f"{C_GREEN}Change accounts custom: {C_YELLOW if cfg.get('change_accounts_custom') else C_RED}{'Enable' if cfg.get('change_accounts_custom') else 'Disable'}{C_RESET}")
     print(f"{C_GREEN}Change acc face id: {C_YELLOW if face_id_on else C_RED}{'Enable' if face_id_on else 'Disable'}{C_RESET}")
@@ -2140,6 +2347,12 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
             cpu_pct, ram_pct = mon.get_cpu_ram()
             pids = scan_and_protect_roblox_pids(pkg_list)
             hb_by_uid, hb_by_user = read_all_heartbeats(pkg_list)
+            if not cfg.get("real_machine_hwid"):
+                prev_rh = cfg.get("real_machine_hwid", "")
+                new_rh, _ = read_captured_real_hwid(cfg, pkg_list)
+                if new_rh and new_rh != prev_rh:
+                    verify_and_repair_autoexecute(cfg, pkg_list, force_rewrite=True)
+                    add_log(f"[HWID] Captured real device HWID: {new_rh[:12]}... ({len(new_rh)} chars)")
 
             # ------------------------------------------------------------------
             # 0C. SAFE CACHE RELIEF ONLY (Never kills already-running tabs!)
@@ -2816,62 +3029,122 @@ def option_configuration(cfg):
 
 
 def option_sync_hwid_multi_device(cfg):
-    """Mục 15: Đồng bộ hoá HWID nhiều máy (Hiển thị HWID máy hiện tại & nhập HWID máy khác)."""
+    """Mục 15: Lấy HWID thật của Máy 1 và đồng bộ sang Máy 2 (giữ nguyên độ dài HWID thật)."""
     while True:
         clear_screen()
         print_header(cfg)
-        cur_hwid = get_or_init_machine_hwid(cfg)
-        root_ok = is_root()
         pkgs = get_installed_roblox_packages()
-        _, synced_now = sync_unified_android_id(cfg, pkgs)
+        real_hwid, real_cid = read_captured_real_hwid(cfg, pkgs)
+        mode = cfg.get("hwid_mode", "host")
+        synced_hwid = cfg.get("synced_hwid", "")
+        synced_cid = cfg.get("synced_client_id", "")
 
-        print(f"\n{C_YELLOW}═══ [15] ĐỒNG BỘ HOÁ HWID CHUNG NHIỀU MÁY ═══{C_RESET}")
-        print(f"  {C_WHITE}HWID của máy hiện tại :{C_RESET} {C_GREEN}{C_BOLD}{cur_hwid}{C_RESET}")
-        print(f"  {C_DIM}Quyền Root (su)       : {'OK (Đã cấp quyền)' if root_ok else 'CHƯA CÓ ROOT (Chạy bằng su -c để ghi SSAID)'}{C_RESET}")
-        print(f"  {C_DIM}Clone đã đồng bộ      : {synced_now} gói SSAID + Autoexecute Lua{C_RESET}")
-        print(f"{C_DIM}────────────────────────────────────────────────────────{C_RESET}")
-        print(f"{C_CYAN}* Copy HWID phía trên gửi cho máy khác nếu đây là máy gốc.{C_RESET}")
-        print(f"{C_CYAN}* Hoặc dán HWID (16 ký tự hex) của máy khác vào bên dưới:{C_RESET}")
+        print(f"\n{C_YELLOW}═══ [15] LẤY HWID THẬT MÁY 1 & ĐỒNG BỘ SANG MÁY 2 ═══{C_RESET}")
+        if mode == "synced" and synced_hwid:
+            print(f"  {C_WHITE}Trạng thái máy này    :{C_RESET} {C_CYAN}{C_BOLD}ĐÃ ĐỒNG BỘ THEO MÁY 1{C_RESET}")
+            print(f"  {C_WHITE}HWID đang dùng (Máy 1):{C_RESET} {C_GREEN}{C_BOLD}{synced_hwid}{C_RESET}")
+            if synced_cid:
+                print(f"  {C_WHITE}ClientId đang dùng    :{C_RESET} {C_GREEN}{synced_cid}{C_RESET}")
+            if real_hwid:
+                print(f"  {C_DIM}HWID gốc riêng máy này: {real_hwid}{C_RESET}")
+        else:
+            print(f"  {C_WHITE}Trạng thái máy này    :{C_RESET} {C_GREEN}{C_BOLD}MÁY GỐC (Giữ nguyên HWID thật){C_RESET}")
+            if real_hwid:
+                print(f"  {C_WHITE}HWID thật (gethwid)   :{C_RESET} {C_GREEN}{C_BOLD}{real_hwid}{C_RESET}")
+                if real_cid:
+                    print(f"  {C_WHITE}ClientId thật         :{C_RESET} {C_GREEN}{real_cid}{C_RESET}")
+                sync_token = f"{real_hwid}|{real_cid}" if real_cid else real_hwid
+                print(f"\n  {C_YELLOW}>>> MÃ ĐỒNG BỘ (Copy nguyên dòng dưới dán qua Máy 2):{C_RESET}")
+                print(f"  {C_CYAN}{C_BOLD}{sync_token}{C_RESET}")
+            else:
+                print(f"  {C_RED}HWID thật (gethwid)   : CHƯA ĐỌC ĐƯỢC (Chưa có tab Roblox nào chạy xong Autoexec){C_RESET}")
+                print(f"  {C_YELLOW}-> Bấm phím [M] bên dưới để tự mở 1 tab lấy HWID thật ngay trong ~20 giây!{C_RESET}")
 
-        raw_in = input(
-            f"\n{C_WHITE}Nhập HWID của máy khác (Enter = sync lại | r = random | 0 = quay lại): {C_RESET}"
-        ).strip()
+        print(f"{C_DIM}────────────────────────────────────────────────────────────────{C_RESET}")
+        print(f"{C_WHITE}Tùy chọn:{C_RESET}")
+        print(f"  {C_PURPLE}[Dán mã]{C_RESET} Dán HWID thật (hoặc HWID|ClientId) của Máy 1 để đồng bộ máy này theo Máy 1")
+        print(f"  {C_PURPLE}[M]{C_RESET}      Tự mở 1 tab Roblox trên máy này để bắt HWID thật ngay")
+        print(f"  {C_PURPLE}[R]{C_RESET}      Khôi phục máy này về lại HWID thật gốc của chính nó")
+        print(f"  {C_PURPLE}[Enter]{C_RESET}  Làm mới & ghi đè lại file Autoexecute | {C_PURPLE}[0]{C_RESET} Quay lại")
+
+        raw_in = input(f"\n{C_WHITE}Nhập lựa chọn hoặc dán HWID Máy 1: {C_RESET}").strip()
 
         if raw_in == "0":
             break
 
         if raw_in == "":
-            _, synced_cnt = sync_unified_android_id(cfg, pkgs)
+            real_hwid, real_cid = read_captured_real_hwid(cfg, pkgs)
             d_cnt, rep, ok = verify_and_repair_autoexecute(cfg, pkgs, force_rewrite=True)
-            print(f"{C_GREEN}[✓] Đã đồng bộ lại HWID {cur_hwid} ({synced_cnt} SSAID, {rep + ok} Lua / {d_cnt} dir).{C_RESET}")
+            print(f"{C_GREEN}[✓] Đã làm mới & đồng bộ {rep + ok} file Lua vào {d_cnt} thư mục Autoexecute.{C_RESET}")
             time.sleep(1.5)
             continue
 
-        if raw_in.lower() == "r":
-            norm = "".join(random.choices("0123456789abcdef", k=16))
-        else:
-            cleaned = re.sub(r"[^0-9a-fA-F]", "", raw_in).lower()
-            if len(cleaned) != 16:
-                print(f"{C_RED}[✗] HWID không hợp lệ! Phải nhập đúng 16 ký tự hex (0-9, a-f).{C_RESET}")
-                time.sleep(2.0)
+        if raw_in.lower() == "m":
+            if not pkgs:
+                print(f"{C_RED}[✗] Không tìm thấy gói Roblox nào trên máy!{C_RESET}")
+                time.sleep(1.5)
                 continue
-            norm = cleaned
+            verify_and_repair_autoexecute(cfg, pkgs, force_rewrite=True)
+            target_pkg = pkgs[0]
+            default_pid = cfg.get("default_place_id", PS99_PLACE_ID)
+            uri = cfg.get("active_launch_uri") or f"roblox://placeId={default_pid}"
+            print(f"{C_CYAN}[*] Đang mở {target_pkg} để đọc HWID thật từ Executor (tối đa 40s)...{C_RESET}")
+            launch_roblox_package(target_pkg, uri, bypass=False, change_face_id=False, unified_hwid=True)
+            captured = ""
+            for sec in range(40):
+                time.sleep(1.0)
+                rh, rc = read_captured_real_hwid(cfg, pkgs)
+                if rh:
+                    captured = rh
+                    break
+                if (sec + 1) % 5 == 0:
+                    print(f"  {C_DIM}... đang chờ Executor nạp script ({sec + 1}s/40s){C_RESET}")
+            if captured:
+                verify_and_repair_autoexecute(cfg, pkgs, force_rewrite=True)
+                print(f"{C_GREEN}[✓] ĐÃ BẮT ĐƯỢC HWID THẬT: {captured}{C_RESET}")
+            else:
+                print(f"{C_YELLOW}[!] Chưa thấy file phản hồi (nếu Noka đang hỏi Key Executor, hãy nhập Key Executor trước rồi bấm Enter).{C_RESET}")
+            input("Bấm Enter để tiếp tục...")
+            continue
 
+        if raw_in.lower() == "r":
+            cfg["hwid_mode"] = "host"
+            cfg["synced_hwid"] = ""
+            cfg["synced_client_id"] = ""
+            cfg["unified_hwid"] = True
+            cfg["change_acc_face_id"] = False
+            atomic_write_json(CONFIG_PATH, cfg)
+            d_cnt, rep, ok = verify_and_repair_autoexecute(cfg, pkgs, force_rewrite=True)
+            print(f"{C_GREEN}[✓] Đã trả máy này về lại HWID thật gốc ({rep + ok} file Lua / {d_cnt} thư mục).{C_RESET}")
+            time.sleep(1.8)
+            continue
+
+        parsed_hwid, parsed_cid = parse_hwid_sync_input(raw_in)
+        if not parsed_hwid:
+            print(f"{C_RED}[✗] Mã HWID không hợp lệ! Hãy copy nguyên chuỗi HWID thật của Máy 1 rồi dán vào.{C_RESET}")
+            time.sleep(2.0)
+            continue
+
+        ssaid_16 = derive_ssaid_16_from_hwid(parsed_hwid, cfg.get("machine_hwid", ""))
         cfg["unified_hwid"] = True
-        cfg["machine_hwid"] = norm
+        cfg["hwid_mode"] = "synced"
+        cfg["synced_hwid"] = parsed_hwid
+        cfg["synced_client_id"] = parsed_cid
+        if ssaid_16:
+            cfg["machine_hwid"] = ssaid_16
         cfg["change_acc_face_id"] = False
         atomic_write_json(CONFIG_PATH, cfg)
 
         _, synced_cnt = sync_unified_android_id(cfg, pkgs)
         d_cnt, rep, ok = verify_and_repair_autoexecute(cfg, pkgs, force_rewrite=True)
 
-        print(f"\n{C_GREEN}[✓] Đã đổi HWID máy thành : {norm}{C_RESET}")
-        print(f"{C_GREEN}[✓] Đồng bộ thành công   : {synced_cnt} SSAID + {rep + ok} Lua ({d_cnt} thư mục Autoexecute).{C_RESET}")
-        rb = input(f"\n{C_YELLOW}[!] Cần Restart máy ảo 1 lần để Android nhận HWID mới. Restart ngay? (y/N): {C_RESET}").strip().lower()
-        if rb == "y":
-            run_cmd(["reboot"], timeout=5)
-            run_cmd(["svc", "power", "reboot"], timeout=5)
-            break
+        print(f"\n{C_GREEN}[✓] Đã đồng bộ Máy 2 theo HWID thật của Máy 1!{C_RESET}")
+        print(f"  {C_WHITE}HWID áp dụng  :{C_RESET} {C_CYAN}{parsed_hwid}{C_RESET}")
+        if parsed_cid:
+            print(f"  {C_WHITE}ClientId      :{C_RESET} {C_CYAN}{parsed_cid}{C_RESET}")
+        print(f"  {C_WHITE}Autoexecute   :{C_RESET} Đã ghi {rep + ok} file Lua vào {d_cnt} thư mục (SSAID: {synced_cnt}).")
+        print(f"{C_YELLOW}[!] Hãy khởi động lại các tab Roblox trên Máy 2 (hoặc chạy Mục 1) để nhận HWID mới.{C_RESET}")
+        input("Bấm Enter để tiếp tục...")
 
 
 # ==============================================================================
@@ -2890,6 +3163,7 @@ def main():
     if cfg.get("unified_hwid", True):
         cfg["change_acc_face_id"] = False
     get_or_init_machine_hwid(cfg)
+    read_captured_real_hwid(cfg)
     atomic_write_json(CONFIG_PATH, cfg)
 
     pkg_map = load_json(PACKAGES_PATH, {})
