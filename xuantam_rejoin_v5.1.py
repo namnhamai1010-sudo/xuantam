@@ -2,29 +2,21 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  XUANTAM REJOIN v5.1 - Anti-Lag & Anti-Crash Multi-Account Roblox Auto-Rejoin
+  XUANTAM REJOIN v5.2 - Anti-Lag, Anti-Crash & Auto-Get-Key Multi-Tab Rejoin
   Platform   : Android / Redfinger / CloudEmulator (Termux + Root)
   Default    : Pet Simulator 99 (Place ID: 8737899170)
   Telemetry  : 100% Local File Bridge Only (Zero External Server Uploads)
-  Fixes v5.1 :
-    1. Eliminates Random Single-Tab Native Crashes (Noka FREE / Delta 2.748+):
-       - Removes experimental memory/Vulkan FFlags & periodic FFlag mutation
-         that corrupted C++ FastVar pools mid-session.
-       - Calls Set3dRenderingEnabled(false) cleanly once after world load
-         instead of hammering the Vulkan/GLES swapchain every 12s.
-       - Replaces per-instance DescendantAdded pcall storms in PS99 with O(1)
-         class-table filtering so coin/orb spawns never spike Lua CPU.
-       - Adjusts FPS Governor to 10 FPS boot / 6 FPS idle (prevents RakNet &
-         executor watchdog stalls caused by 3 FPS).
-    2. Eliminates Multi-Window Lag & /proc I/O Overhead:
-       - Single-pass /proc scanner with cached package UIDs & one-shot PID OOM
-         shield (-800) cuts Python I/O by ~90%.
-       - Disables Android window transition animations (scale=0) & tunes Linux
-         ZRAM swappiness so switching/opening clone windows stays smooth.
-    3. Unified Single Machine HWID:
-       - Keeps ONE machine_hwid across Android SSAID (settings_ssaid.xml) &
-         Lua gethwid() hook across all clones, and locks change_acc_face_id
-         OFF while unified_hwid is active.
+  New in v5.2:
+    - Zero-Touch Daily Auto-Key Engine (Platorelay / Platoboost):
+      1. Auto-captures each machine's dynamic `https://auth.platorelay.com/a?d=...`
+         link from Android logcat intents & clipboard (and auto-taps Get Key if
+         needed when Noka pauses at the key gate).
+      2. Auto-solves Platorelay checkpoints & Cloudflare Turnstile via Root
+         Browser + UIAutomator auto-tapper (100% free) OR optional CapSolver /
+         2Captcha API headless mode.
+      3. Auto-injects the key into Delta/Noka key files + Android Clipboard,
+         auto-pastes & taps Verify/Confirm, and unlocks ALL clones at once via
+         the shared Unified Machine HWID (1 key / 24h for every tab).
 ================================================================================
 """
 
@@ -42,6 +34,7 @@ import sqlite3
 import zipfile
 import subprocess
 import urllib.request
+import urllib.parse
 import xml.etree.ElementTree as ET
 
 # ==============================================================================
@@ -66,6 +59,18 @@ DEFAULT_CONFIG = {
     "active_label": f"Pet Sim 99 ({PS99_PLACE_ID})",
     "unified_hwid": True,             # Force ALL clone tabs to share 1 identical machine HWID
     "machine_hwid": "",               # Auto-derived once & persisted (16-char hex)
+    "auto_get_key": True,             # Auto-capture dynamic Platorelay link, solve & confirm key
+    "key_solver_mode": "browser_auto",# browser_auto (100% free root UIAutomator) | api_headless
+    "captcha_provider": "none",       # none | capsolver | 2captcha
+    "captcha_api_key": "",            # Optional API key for headless Turnstile solving
+    "key_detect_delay_sec": 35,       # Trigger auto-key if tab boots 35s without heartbeat
+    "key_cooldown_sec": 90,           # Min seconds between auto-key attempts
+    "cached_delta_key": "",           # Last retrieved KEY_... (valid ~24h across all clones)
+    "cached_key_ts": 0,               # Unix timestamp when cached_delta_key was solved
+    "last_platorelay_url": "",        # Last dynamic https://auth.platorelay.com/a?d=... seen
+    "tap_get_key_pct": "",            # Optional "x%,y%" fallback if Noka uses custom ImGui overlay
+    "tap_input_box_pct": "",          # Optional "x%,y%" fallback for key input box
+    "tap_confirm_pct": "",            # Optional "x%,y%" fallback for Verify/Confirm button
     "check_executor_method": "auto",
     "change_accounts": False,
     "change_accounts_custom": False,
@@ -116,7 +121,7 @@ ASCII_BANNER = f"""{C_BOLD}{C_BLUE}
 # EMBEDDED LUA AUTOEXECUTE SUITE (CRASH-SAFE HEADLESS + UNIFIED HWID + BRIDGE)
 # ==============================================================================
 LUA_HEADLESS_RAM = r"""--!optimize 2
--- Managed by XUANTAM REJOIN v5.1: Crash-Safe Headless (10 FPS Boot / 6 FPS Idle + Zero Swapchain Thrash)
+-- Managed by XUANTAM REJOIN v5.2: Crash-Safe Headless (10 FPS Boot / 6 FPS Idle + Zero Swapchain Thrash)
 local HEADLESS_CFG_SIG = "xuantam_v96_safe_10_6"
 if getgenv and getgenv().__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and getgenv().__XUANTAM_HEADLESS_ACTIVE then return end
 local HEADLESS_RUN_ID = 0
@@ -183,7 +188,6 @@ local function currentFpsCap()
     return IDLE_FPS_CAP
 end
 
--- Safe rendering/lighting/grass FastFlags ONLY (no C++ allocator/Vulkan pool flags that cause native SIGSEGV)
 local SAFE_FAST_FLAGS = {
     {"DFFlagDebugPauseVoxelizer", "DebugPauseVoxelizer", "true"},
     {"DFIntCSGLevelOfDetailSwitchingDistance", "CSGLevelOfDetailSwitchingDistance", "0"},
@@ -301,7 +305,6 @@ local PS99_RUNTIME_MUTE_GUIS = {
     ["Changelog"] = true, ["RaidSummary"] = true, ["Keybinds"] = true,
 }
 
--- O(1) lookup tables so PS99 coin/orb spawns never trigger pcall storms
 local FX_DISABLE_CLASSES = {
     ParticleEmitter = true,
     Trail = true,
@@ -404,7 +407,6 @@ task.spawn(function()
         SoundService.AmbientReverb = Enum.ReverbType.NoReverb
     end)
 
-    -- Throttled one-time cleanup pass on initial map parts (yields frequently to avoid frame hitch)
     task.spawn(function()
         local okD, desc = pcall(function() return Workspace:GetDescendants() end)
         if okD and desc then
@@ -418,12 +420,10 @@ task.spawn(function()
                 end
             end
         end
-        -- Disable 3D rendering ONCE after initial cleanup (never hammer in a loop)
         pcall(function() RunService:Set3dRenderingEnabled(false) end)
         pcall(collectgarbage, "step", 500)
     end)
 
-    -- Ultra-cheap O(1) filter on newly spawned objects (ignores normal parts/orbs with zero pcall)
     local conn = Workspace.DescendantAdded:Connect(function(inst)
         local cls = inst.ClassName
         if FX_DISABLE_CLASSES[cls] or LIGHT_DISABLE_CLASSES[cls] then
@@ -446,7 +446,7 @@ task.spawn(function()
 end)
 """
 
-LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.1: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
+LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.2: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
 local BRIDGE_VER = 17
 if getgenv and getgenv().__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then
@@ -583,7 +583,7 @@ task.spawn(function()
 end)
 """
 
-LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v5.1: High-Contrast Account Name Overlay
+LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v5.2: High-Contrast Account Name Overlay
 if getgenv and getgenv().__XUANTAM_TAB_OVERLAY then return end
 if getgenv then getgenv().__XUANTAM_TAB_OVERLAY = true end
 
@@ -627,7 +627,7 @@ task.spawn(function()
 end)
 """
 
-LUA_UNIFIED_HWID_TEMPLATE = r"""-- Managed by XUANTAM REJOIN v5.1: Unified Single Machine HWID Across All Clones
+LUA_UNIFIED_HWID_TEMPLATE = r"""-- Managed by XUANTAM REJOIN v5.2: Unified Single Machine HWID Across All Clones
 local UNIFIED_HWID = "__MACHINE_HWID__"
 if UNIFIED_HWID == "" or UNIFIED_HWID == "__MACHINE_HWID__" then return end
 if getgenv and getgenv().__XUANTAM_MACHINE_HWID == UNIFIED_HWID and getgenv().__XUANTAM_HWID_HOOKED then return end
@@ -825,7 +825,6 @@ def normalize_hwid_hex(raw_val):
 
 
 def get_or_init_machine_hwid(cfg):
-    """Returns ONE stable 16-char hex HWID persisted in config.json for the entire device."""
     existing = normalize_hwid_hex(cfg.get("machine_hwid", ""))
     if existing:
         if cfg.get("machine_hwid") != existing:
@@ -852,7 +851,6 @@ def get_or_init_machine_hwid(cfg):
 
 
 def _rewrite_ssaid_xml_text(xml_text, target_pkgs, hwid_16):
-    """Updates value & defaultValue to hwid_16 for all target Roblox packages in settings_ssaid.xml."""
     try:
         root = ET.fromstring(xml_text)
     except Exception:
@@ -895,7 +893,6 @@ def _rewrite_ssaid_xml_text(xml_text, target_pkgs, hwid_16):
 
 
 def sync_unified_android_id(cfg, pkgs=None):
-    """Synchronizes ONE unified machine HWID across global android_id & per-package SSAID."""
     hwid_16 = get_or_init_machine_hwid(cfg)
     if not is_root():
         return hwid_16, 0
@@ -970,7 +967,6 @@ def sync_unified_android_id(cfg, pkgs=None):
 
 
 def protect_termux_from_oom():
-    """Prevents Android LMKD & Phantom Process Killer from crashing Termux & tunes VM/UI responsiveness."""
     if not is_root():
         return
     for pid_str in [str(os.getpid()), str(os.getppid())]:
@@ -994,13 +990,11 @@ def protect_termux_from_oom():
     except Exception:
         pass
 
-    # Disable phantom process killer & raise background process ceiling
     run_cmd(["settings", "put", "global", "settings_enable_monitor_phantom_procs", "false"], timeout=4)
     run_cmd(["device_config", "put", "activity_manager", "max_phantom_processes", "2147483647"], timeout=4)
     run_cmd(["device_config", "put", "activity_manager", "max_cached_processes", "64"], timeout=4)
     run_cmd(["settings", "put", "global", "activity_manager_constants", "max_cached_processes=64"], timeout=4)
 
-    # Zero-animation UI & faster ZRAM swap compression to prevent multi-window lag/OOM spikes
     run_cmd(["settings", "put", "global", "window_animation_scale", "0"], timeout=3)
     run_cmd(["settings", "put", "global", "transition_animation_scale", "0"], timeout=3)
     run_cmd(["settings", "put", "global", "animator_duration_scale", "0"], timeout=3)
@@ -1023,7 +1017,6 @@ def protect_termux_from_oom():
 
 
 def tune_android_for_multi_tab(pkgs):
-    """Exempts all Roblox clone packages from Android background kill/Doze/AppOps limits."""
     if not is_root() or not pkgs:
         return
     for p in pkgs:
@@ -1033,12 +1026,6 @@ def tune_android_for_multi_tab(pkgs):
 
 
 def scan_and_protect_roblox_pids(known_pkgs=None):
-    """
-    Single-pass /proc scanner:
-      - Detects all live Roblox clone processes by cmdline & cached Linux UID.
-      - Applies oom_score_adj = -800 once per newly discovered PID so Android LMKD
-        never kills active tabs while avoiding redundant /proc writes every loop.
-    """
     global _PROTECTED_PIDS
     running = {}
     known_list = list(known_pkgs) if known_pkgs else []
@@ -1101,7 +1088,6 @@ def get_running_pids(known_pkgs=None):
 
 
 def relieve_system_memory():
-    """Safely drops Linux page/dentry caches under high RAM pressure without killing apps."""
     if not is_root():
         return
     try:
@@ -1128,6 +1114,566 @@ def mask_name(name, enabled=True):
 
 
 # ==============================================================================
+# AUTO-KEY ENGINE: DYNAMIC PLATORELAY CAPTURE + SOLVER + AUTO-CONFIRM
+# ==============================================================================
+PLATORELAY_URL_RE = re.compile(
+    r'https?://(?:auth\.platorelay\.com|gateway\.platoboost\.com|platoboost\.com)/[^\s"\'<>\]\)\{\}]+',
+    re.I
+)
+KEY_TOKEN_RE = re.compile(r'\b(KEY_[A-Za-z0-9_-]{12,64})\b')
+
+
+def extract_platorelay_url(text):
+    if not text:
+        return ""
+    m = PLATORELAY_URL_RE.search(text)
+    return m.group(0).strip() if m else ""
+
+
+def extract_key_token(text):
+    if not text:
+        return ""
+    m = KEY_TOKEN_RE.search(text)
+    return m.group(1).strip() if m else ""
+
+
+def get_android_clipboard():
+    """Reads current Android system clipboard via Termux API or root service/cmd."""
+    if shutil.which("termux-clipboard-get"):
+        rc, out, _ = run_cmd(["termux-clipboard-get"], timeout=4)
+        if rc == 0 and out:
+            return out.strip()
+    rc, out, _ = run_cmd(["cmd", "clipboard", "get"], timeout=4)
+    if rc == 0 and out and "error" not in out.lower():
+        return out.strip()
+    rc2, out2, _ = run_cmd(["service", "call", "clipboard", "2", "i32", "1", "s16", "com.android.shell"], timeout=4)
+    if rc2 == 0 and out2:
+        chars = re.findall(r"'([^']+)'", out2)
+        if chars:
+            joined = "".join(chars).replace(".", "")
+            u = extract_platorelay_url(joined)
+            if u:
+                return u
+            k = extract_key_token(joined)
+            if k:
+                return k
+    return ""
+
+
+def set_android_clipboard(text):
+    """Writes text directly into Android system clipboard."""
+    if not text:
+        return False
+    ok = False
+    if shutil.which("termux-clipboard-set"):
+        rc, _, _ = run_cmd(["termux-clipboard-set", text], timeout=4)
+        if rc == 0:
+            ok = True
+    rc2, _, _ = run_cmd(["cmd", "clipboard", "set", "text", text], timeout=4)
+    if rc2 == 0:
+        ok = True
+    # Escape spaces for shell safe broadcast if Clipper/ADBKeyboard is present
+    run_cmd(["am", "broadcast", "-a", "clipper.set", "-e", "text", text], timeout=3)
+    return ok
+
+
+def get_foreground_package():
+    rc, out, _ = run_cmd("dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity'", timeout=4)
+    if rc == 0 and out:
+        m = re.search(r'([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)/', out)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def get_screen_size():
+    rc, out, _ = run_cmd(["wm", "size"], timeout=3)
+    if rc == 0 and out:
+        m = re.search(r'(\d+)x(\d+)', out)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    return 1280, 720
+
+
+def parse_pct_coords(pct_str):
+    if not pct_str or "," not in pct_str:
+        return None
+    try:
+        px, py = [float(x.strip().replace("%", "")) for x in pct_str.split(",", 1)]
+        w, h = get_screen_size()
+        return int((px / 100.0) * w), int((py / 100.0) * h)
+    except Exception:
+        return None
+
+
+def dump_ui_nodes():
+    """Dumps current Android UI hierarchy via uiautomator and returns parsed node dicts."""
+    dump_path = "/sdcard/xt_ui_dump.xml"
+    if os.path.exists(dump_path):
+        try:
+            os.remove(dump_path)
+        except Exception:
+            pass
+    rc, _, _ = run_cmd(["uiautomator", "dump", dump_path], timeout=7)
+    if rc != 0 or not os.path.isfile(dump_path):
+        return []
+    try:
+        tree = ET.parse(dump_path)
+        root = tree.getroot()
+    except Exception:
+        return []
+
+    nodes = []
+    for elem in root.iter("node"):
+        bounds_str = elem.get("bounds", "")
+        m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', bounds_str)
+        cx, cy = 0, 0
+        if m:
+            x1, y1, x2, y2 = map(int, m.groups())
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+        nodes.append({
+            "text": (elem.get("text") or "").strip(),
+            "desc": (elem.get("content-desc") or "").strip(),
+            "res_id": (elem.get("resource-id") or "").strip(),
+            "cls": (elem.get("class") or "").strip(),
+            "pkg": (elem.get("package") or "").strip(),
+            "clickable": elem.get("clickable") == "true",
+            "cx": cx,
+            "cy": cy,
+        })
+    return nodes
+
+
+def find_node_matching(nodes, keywords, prefer_clickable=False):
+    kw_low = [k.lower() for k in keywords]
+    best = None
+    for n in nodes:
+        if n["cx"] <= 0 and n["cy"] <= 0:
+            continue
+        blob = f"{n['text']} {n['desc']} {n['res_id']}".lower()
+        if any(k in blob for k in kw_low):
+            if not prefer_clickable or n["clickable"]:
+                return n
+            if best is None:
+                best = n
+    return best
+
+
+def capture_platorelay_url_from_system(cfg, target_pkg=None, log_fn=None):
+    """
+    Captures the dynamic `https://auth.platorelay.com/a?d=...` URL for this machine:
+      1. Checks Android Clipboard & logcat intent history first.
+      2. If not yet emitted, brings `target_pkg` (e.g. free.nokaA) to foreground,
+         locates & taps 'Get Key' via UIAutomator (or configured % coordinates),
+         and reads the generated URL from logcat / clipboard.
+    """
+    def _log(msg):
+        if log_fn:
+            log_fn(msg)
+
+    # 1. Check Clipboard right away
+    cb = get_android_clipboard()
+    url = extract_platorelay_url(cb)
+    if url:
+        return url
+
+    # 2. Check recent logcat for ACTION_VIEW intents to platorelay / platoboost
+    rc, out, _ = run_cmd("logcat -d -t 250 | grep -iE 'platorelay|platoboost'", timeout=5)
+    if rc == 0 and out:
+        for line in reversed(out.splitlines()):
+            url = extract_platorelay_url(line)
+            if url:
+                return url
+
+    # 3. Bring Noka tab to front & trigger "Get Key"
+    if target_pkg and is_package_actually_installed(target_pkg):
+        _log(f"[AutoKey] Opening {target_pkg} to capture dynamic Platorelay link...")
+        run_cmd(["monkey", "-p", target_pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=6)
+        time.sleep(2.5)
+
+        nodes = dump_ui_nodes()
+        btn = find_node_matching(nodes, ["get key", "copy link", "copy key link", "getkey"])
+        if btn:
+            run_cmd(["input", "tap", str(btn["cx"]), str(btn["cy"])], timeout=3)
+            time.sleep(2.0)
+        else:
+            custom_xy = parse_pct_coords(cfg.get("tap_get_key_pct", ""))
+            if custom_xy:
+                run_cmd(["input", "tap", str(custom_xy[0]), str(custom_xy[1])], timeout=3)
+                time.sleep(2.0)
+            else:
+                # Smart fallback taps on common Noka floating key panel "Get Key" positions
+                w, h = get_screen_size()
+                for rx, ry in ((0.42, 0.58), (0.38, 0.62), (0.50, 0.60)):
+                    run_cmd(["input", "tap", str(int(w * rx)), str(int(h * ry))], timeout=3)
+                    time.sleep(1.2)
+                    cb_try = get_android_clipboard()
+                    u_try = extract_platorelay_url(cb_try)
+                    if u_try:
+                        return u_try
+
+        cb2 = get_android_clipboard()
+        url2 = extract_platorelay_url(cb2)
+        if url2:
+            return url2
+
+        rc2, out2, _ = run_cmd("logcat -d -t 120 | grep -iE 'platorelay|platoboost'", timeout=5)
+        if rc2 == 0 and out2:
+            for line in reversed(out2.splitlines()):
+                u2 = extract_platorelay_url(line)
+                if u2:
+                    return u2
+
+    return ""
+
+
+def _solve_turnstile_via_api(provider, api_key, page_url, sitekey):
+    """Optional headless Turnstile solver via CapSolver or 2Captcha HTTP API."""
+    if not api_key or not sitekey:
+        return ""
+    try:
+        if provider == "capsolver":
+            create_payload = json.dumps({
+                "clientKey": api_key,
+                "task": {
+                    "type": "AntiTurnstileTaskProxyLess",
+                    "websiteURL": page_url,
+                    "websiteKey": sitekey
+                }
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.capsolver.com/createTask",
+                data=create_payload,
+                headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+            task_id = res.get("taskId")
+            if not task_id:
+                return ""
+            for _ in range(25):
+                time.sleep(3)
+                poll_req = urllib.request.Request(
+                    "https://api.capsolver.com/getTaskResult",
+                    data=json.dumps({"clientKey": api_key, "taskId": task_id}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}
+                )
+                with urllib.request.urlopen(poll_req, timeout=15) as presp:
+                    pres = json.loads(presp.read().decode("utf-8"))
+                if pres.get("status") == "ready":
+                    return pres.get("solution", {}).get("token", "")
+        elif provider == "2captcha":
+            in_url = (
+                f"https://2captcha.com/in.php?key={urllib.parse.quote(api_key)}"
+                f"&method=turnstile&sitekey={urllib.parse.quote(sitekey)}"
+                f"&pageurl={urllib.parse.quote(page_url)}&json=1"
+            )
+            with urllib.request.urlopen(in_url, timeout=15) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+            req_id = res.get("request")
+            if res.get("status") != 1 or not req_id:
+                return ""
+            for _ in range(25):
+                time.sleep(4)
+                res_url = f"https://2captcha.com/res.php?key={urllib.parse.quote(api_key)}&action=get&id={req_id}&json=1"
+                with urllib.request.urlopen(res_url, timeout=15) as presp:
+                    pres = json.loads(presp.read().decode("utf-8"))
+                if pres.get("status") == 1:
+                    return pres.get("request", "")
+    except Exception:
+        pass
+    return ""
+
+
+def solve_platorelay_url_auto(cfg, url, log_fn=None):
+    """
+    Completes `https://auth.platorelay.com/a?d=...` automatically without human touch:
+      - Authenticates the machine's Unified HWID on Platorelay's backend (24h).
+      - Extracts & returns `KEY_...`.
+    """
+    def _log(msg):
+        if log_fn:
+            log_fn(msg)
+
+    if not url:
+        return ""
+
+    # Optional Headless Turnstile API mode if user configured CapSolver / 2Captcha
+    provider = (cfg.get("captcha_provider") or "none").lower()
+    api_key = (cfg.get("captcha_api_key") or "").strip()
+    if cfg.get("key_solver_mode") == "api_headless" and provider in ("capsolver", "2captcha") and api_key:
+        try:
+            _log(f"[AutoKey] Solving Platorelay headlessly via {provider}...")
+            parsed = urllib.parse.urlparse(url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            d_param = (qs.get("d") or [""])[0]
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 13)"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+            m_sk = re.search(r'data-sitekey=["\']([0-9A-Za-z_-]{20,})["\']', html)
+            sitekey = m_sk.group(1) if m_sk else "0x4AAAAAAADnPIDROrmt1Wwj"
+            token = _solve_turnstile_via_api(provider, api_key, url, sitekey)
+            if token and d_param:
+                verify_payload = json.dumps({"d": d_param, "captchaToken": token}).encode("utf-8")
+                vreq = urllib.request.Request(
+                    "https://api-gateway.platoboost.com/v1/sessions/auth/platorelay",
+                    data=verify_payload,
+                    headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+                )
+                with urllib.request.urlopen(vreq, timeout=15) as vresp:
+                    vres = json.loads(vresp.read().decode("utf-8"))
+                k_found = extract_key_token(json.dumps(vres))
+                if k_found:
+                    return k_found
+        except Exception as e:
+            _log(f"[AutoKey] Headless API fallback to Root Browser ({e})...")
+
+    # Default Mode: 100% Free Root Browser + UIAutomator Auto-Solver
+    _log("[AutoKey] Launching Root Browser solver for Platorelay...")
+    browser_pkg = ""
+    for bp in ("com.android.chrome", "mark.via.gp", "org.mozilla.firefox", "com.sec.android.app.sbrowser"):
+        if is_package_actually_installed(bp):
+            browser_pkg = bp
+            break
+
+    open_cmd = ["am", "start", "-a", "android.intent.action.VIEW", "-d", url]
+    if browser_pkg:
+        open_cmd.extend(["-p", browser_pkg])
+    run_cmd(open_cmd, timeout=8)
+    time.sleep(4.0)
+
+    deadline = time.time() + 125.0
+    last_tap_ts = 0.0
+
+    while time.time() < deadline:
+        # 1. Check clipboard in case page auto-copied KEY_...
+        cb = get_android_clipboard()
+        k_cb = extract_key_token(cb)
+        if k_cb:
+            _log(f"[AutoKey] Captured key from clipboard: {k_cb[:12]}...")
+            return k_cb
+
+        # 2. Keep browser in foreground (dismisses popup ads / Play Store redirects)
+        fg = get_foreground_package()
+        if browser_pkg and fg and fg != browser_pkg and "noka" not in fg.lower() and "roblox" not in fg.lower():
+            run_cmd(["input", "keyevent", "4"], timeout=3)  # KEYCODE_BACK
+            time.sleep(0.8)
+            run_cmd(open_cmd, timeout=6)
+            time.sleep(2.0)
+            continue
+
+        # 3. Inspect UI nodes & tap Turnstile / Continue / Create Key / Copy
+        nodes = dump_ui_nodes()
+        if not nodes:
+            time.sleep(2.0)
+            continue
+
+        all_text = " ".join(f"{n['text']} {n['desc']}" for n in nodes)
+        k_page = extract_key_token(all_text)
+        if k_page:
+            set_android_clipboard(k_page)
+            _log(f"[AutoKey] Extracted key from Platorelay page: {k_page[:12]}...")
+            return k_page
+
+        now_t = time.time()
+        if (now_t - last_tap_ts) >= 2.8:
+            # Priority 1: Copy Key button (page finished!)
+            copy_btn = find_node_matching(nodes, ["copy key", "copy"])
+            if copy_btn and "key" in all_text.lower():
+                run_cmd(["input", "tap", str(copy_btn["cx"]), str(copy_btn["cy"])], timeout=3)
+                last_tap_ts = now_t
+                time.sleep(1.2)
+                k_after = extract_key_token(get_android_clipboard())
+                if k_after:
+                    return k_after
+
+            # Priority 2: Cloudflare Turnstile / human checkbox
+            cf_node = find_node_matching(
+                nodes,
+                ["verify you are human", "cloudflare", "turnstile", "i'm human", "i am human", "human verification"]
+            )
+            if cf_node:
+                # Tap slightly left of center where the Turnstile checkbox sits
+                tap_x = max(20, cf_node["cx"] - 75)
+                run_cmd(["input", "tap", str(tap_x), str(cf_node["cy"])], timeout=3)
+                last_tap_ts = now_t
+                time.sleep(3.5)
+                continue
+
+            # Priority 3: Checkpoint progression buttons
+            next_btn = find_node_matching(
+                nodes,
+                ["continue", "create key", "get key", "unlock", "next step", "proceed", "go to destination"],
+                prefer_clickable=True
+            ) or find_node_matching(
+                nodes,
+                ["continue", "create key", "get key", "unlock", "next step", "proceed"]
+            )
+            if next_btn:
+                run_cmd(["input", "tap", str(next_btn["cx"]), str(next_btn["cy"])], timeout=3)
+                last_tap_ts = now_t
+                time.sleep(3.0)
+                continue
+
+        time.sleep(2.0)
+
+    return ""
+
+
+def write_key_to_executor_files(key_str, known_pkgs=None):
+    """Writes KEY_... into all standard Delta/Noka key files across shared & app storage."""
+    if not key_str:
+        return 0
+    written = 0
+    cand_dirs = [
+        "/storage/emulated/0/Delta/Internals",
+        "/storage/emulated/0/Delta",
+        "/storage/emulated/0/Noka/Internals",
+        "/storage/emulated/0/Noka",
+        "/data/media/0/Delta/Internals",
+        "/data/media/0/Noka/Internals",
+    ]
+    if known_pkgs:
+        for p in known_pkgs:
+            ddir = get_pkg_data_dir(p)
+            cand_dirs.extend([
+                f"{ddir}/files/Delta/Internals",
+                f"{ddir}/files/Noka/Internals",
+                f"{ddir}/files",
+            ])
+
+    for d in cand_dirs:
+        if not os.path.isdir(d):
+            if "/Delta/Internals" in d and os.path.isdir(os.path.dirname(d)):
+                try:
+                    os.makedirs(d, exist_ok=True)
+                except Exception:
+                    continue
+            else:
+                continue
+        for fname in ("key.txt", "Key.txt", "noka_key.txt"):
+            fp = os.path.join(d, fname)
+            try:
+                with open(fp, "w", encoding="utf-8") as wf:
+                    wf.write(key_str.strip())
+                os.chmod(fp, 0o666)
+                written += 1
+            except Exception:
+                pass
+    return written
+
+
+def auto_enter_and_confirm_key_in_tab(cfg, pkg, key_str, log_fn=None):
+    """
+    Brings `pkg` to foreground, enters `key_str` into the key field, and taps
+    Verify / Confirm automatically (supports both Android View & ImGui overlays).
+    """
+    def _log(msg):
+        if log_fn:
+            log_fn(msg)
+
+    if not pkg or not key_str or not is_package_actually_installed(pkg):
+        return False
+
+    set_android_clipboard(key_str)
+    _log(f"[AutoKey] Entering & confirming key in {pkg}...")
+    run_cmd(["monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=6)
+    time.sleep(2.2)
+
+    nodes = dump_ui_nodes()
+
+    # Case 1: Executor exposes standard Android Views (Paste button / EditText / Verify button)
+    paste_btn = find_node_matching(nodes, ["paste key", "paste"])
+    if paste_btn:
+        run_cmd(["input", "tap", str(paste_btn["cx"]), str(paste_btn["cy"])], timeout=3)
+        time.sleep(0.8)
+    else:
+        edit_box = find_node_matching(nodes, ["edittext", "enter key", "key here", "paste key"])
+        if edit_box:
+            run_cmd(["input", "tap", str(edit_box["cx"]), str(edit_box["cy"])], timeout=3)
+            time.sleep(0.5)
+            run_cmd(["input", "keyevent", "279"], timeout=3)  # KEYCODE_PASTE
+            time.sleep(0.4)
+            run_cmd(["input", "text", key_str], timeout=4)
+            time.sleep(0.5)
+            run_cmd(["input", "keyevent", "66"], timeout=3)   # KEYCODE_ENTER
+        else:
+            # Case 2: ImGui / OpenGL overlay -> use configured % coords or default Noka dialog layout
+            in_xy = parse_pct_coords(cfg.get("tap_input_box_pct", ""))
+            cf_xy = parse_pct_coords(cfg.get("tap_confirm_pct", ""))
+            if not in_xy or not cf_xy:
+                w, h = get_screen_size()
+                in_xy = in_xy or (int(w * 0.50), int(h * 0.48))
+                cf_xy = cf_xy or (int(w * 0.58), int(h * 0.58))
+
+            run_cmd(["input", "tap", str(in_xy[0]), str(in_xy[1])], timeout=3)
+            time.sleep(0.5)
+            run_cmd(["input", "keyevent", "279"], timeout=3)  # KEYCODE_PASTE
+            time.sleep(0.4)
+            run_cmd(["input", "text", key_str], timeout=4)
+            time.sleep(0.5)
+            run_cmd(["input", "keyevent", "66"], timeout=3)   # KEYCODE_ENTER
+            time.sleep(0.4)
+            run_cmd(["input", "tap", str(cf_xy[0]), str(cf_xy[1])], timeout=3)
+            return True
+
+    # Tap Verify / Confirm / Continue button if found in UI nodes
+    confirm_btn = find_node_matching(
+        nodes,
+        ["verify", "confirm", "xác nhận", "submit", "continue", "check key", "redeem", "unlock"]
+    )
+    if confirm_btn:
+        time.sleep(0.4)
+        run_cmd(["input", "tap", str(confirm_btn["cx"]), str(confirm_btn["cy"])], timeout=3)
+    return True
+
+
+def run_full_auto_key_cycle(cfg, pkg_list, target_pkg=None, log_fn=None):
+    """
+    End-to-end zero-touch Auto-Key workflow:
+      1. Captures live dynamic `https://auth.platorelay.com/a?d=...` URL for this device.
+      2. Solves Platorelay checkpoints & Turnstile automatically to get `KEY_...` &
+         authorize the Unified Machine HWID for 24h.
+      3. Saves key to config + executor files + clipboard, and enters/confirms in tabs.
+    """
+    def _log(msg):
+        if log_fn:
+            log_fn(msg)
+
+    primary_pkg = target_pkg or (pkg_list[0] if pkg_list else None)
+    url = capture_platorelay_url_from_system(cfg, primary_pkg, log_fn=_log)
+    if not url:
+        url = (cfg.get("last_platorelay_url") or "").strip()
+    if not url:
+        _log("[AutoKey] Could not capture Platorelay URL yet (will retry automatically).")
+        return ""
+
+    cfg["last_platorelay_url"] = url
+    atomic_write_json(CONFIG_PATH, cfg)
+    _log(f"[AutoKey] Dynamic URL captured: {url[:48]}...")
+
+    key_str = solve_platorelay_url_auto(cfg, url, log_fn=_log)
+    if not key_str:
+        _log("[AutoKey] Platorelay solve timed out; will retry on next cycle.")
+        return ""
+
+    cfg["cached_delta_key"] = key_str
+    cfg["cached_key_ts"] = int(time.time())
+    atomic_write_json(CONFIG_PATH, cfg)
+
+    w_cnt = write_key_to_executor_files(key_str, pkg_list)
+    set_android_clipboard(key_str)
+    _log(f"[AutoKey] Key ready ({key_str[:12]}...) -> saved to {w_cnt} file(s) & clipboard.")
+
+    for p in (pkg_list or []):
+        auto_enter_and_confirm_key_in_tab(cfg, p, key_str, log_fn=_log)
+        time.sleep(1.5)
+
+    return key_str
+
+
+# ==============================================================================
 # AUTOEXECUTE SELF-HEALING AUDITOR & MULTI-PATH LUA DEPLOYER
 # ==============================================================================
 STORAGE_ROOTS = [
@@ -1148,7 +1694,6 @@ _CACHED_BRIDGE_TS = 0.0
 
 
 def _discover_autoexecute_dirs(known_pkgs=None):
-    """Finds EVERY possible executor Autoexecute/autoexec folder on shared & app-private storage."""
     found = []
 
     def _add(path):
@@ -1207,7 +1752,6 @@ def _discover_autoexecute_dirs(known_pkgs=None):
 
 
 def verify_and_repair_autoexecute(cfg, known_pkgs=None, force_rewrite=False):
-    """Audits all executor Autoexecute folders and repairs missing/outdated Lua scripts."""
     scripts_map = build_lua_scripts_map(cfg)
     target_dirs = _discover_autoexecute_dirs(known_pkgs)
     dirs_checked = 0
@@ -1294,7 +1838,6 @@ def verify_and_repair_autoexecute(cfg, known_pkgs=None, force_rewrite=False):
 
 
 def read_all_heartbeats(known_pkgs=None):
-    """Targeted O(1) heartbeat reader across shared & app-private Workspace/oc_bridge."""
     global _CACHED_BRIDGE_ROOTS, _CACHED_BRIDGE_TS
     now = time.time()
 
@@ -1472,7 +2015,6 @@ def is_package_actually_installed(pkg, live_installed_set=None):
 
 
 def get_installed_roblox_packages():
-    """Detects official Roblox and ALL live installed cloned Roblox APKs (ignores uninstalled leftovers)."""
     ensure_system_path()
     pkgs = set()
     pkg_apk_map = {}
@@ -1686,7 +2228,6 @@ def _wait_until_pkg_alive(pkg, timeout_sec=5.0):
 
 
 def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, unified_hwid=True):
-    """Launches a single Roblox clone cleanly using ONE intent + 5s PID poll."""
     ensure_system_path()
     if not is_package_actually_installed(pkg):
         return False
@@ -1895,7 +2436,15 @@ def print_header(cfg, cpu_pct=None, ram_pct=None, sys_ram=None, sys_cpu=None):
     print(ASCII_BANNER)
     hwid_disp = get_or_init_machine_hwid(cfg) if cfg.get("unified_hwid", True) else "Per-Clone (OFF)"
     face_id_on = bool(cfg.get("change_acc_face_id")) and not bool(cfg.get("unified_hwid", True))
+    key_cached = cfg.get("cached_delta_key", "")
+    key_age_h = (time.time() - int(cfg.get("cached_key_ts", 0))) / 3600.0 if key_cached else 999
+    key_stat = (
+        f"{C_CYAN}{key_cached[:11]}.. ({24.0 - key_age_h:.1f}h left){C_RESET}"
+        if (key_cached and key_age_h < 23.5)
+        else (f"{C_YELLOW}Auto-Standby{C_RESET}" if cfg.get("auto_get_key", True) else f"{C_RED}OFF{C_RESET}")
+    )
     print(f"{C_GREEN}Unified Machine HWID: {C_CYAN}{hwid_disp}{C_RESET}")
+    print(f"{C_GREEN}Auto Key (Platorelay): {key_stat}")
     print(f"{C_GREEN}Change accounts: {C_YELLOW if cfg.get('change_accounts') else C_RED}{'Enable' if cfg.get('change_accounts') else 'Disable'}{C_RESET}")
     print(f"{C_GREEN}Change accounts custom: {C_YELLOW if cfg.get('change_accounts_custom') else C_RED}{'Enable' if cfg.get('change_accounts_custom') else 'Disable'}{C_RESET}")
     print(f"{C_GREEN}Change acc face id: {C_YELLOW if face_id_on else C_RED}{'Enable' if face_id_on else 'Disable'}{C_RESET}")
@@ -1912,7 +2461,7 @@ def print_header(cfg, cpu_pct=None, ram_pct=None, sys_ram=None, sys_cpu=None):
 def print_menu(cfg):
     clear_screen()
     print_header(cfg)
-    print(f"              {C_YELLOW}⚡ Xuantam Rejoin v5.1 Menu{C_RESET}")
+    print(f"              {C_YELLOW}⚡ Xuantam Rejoin v5.2 Menu{C_RESET}")
     W1, W2 = 4, 48
     top = f"┌{'─'*W1}┬{'─'*W2}┐"
     mid = f"├{'─'*W1}┼{'─'*W2}┤"
@@ -1943,18 +2492,19 @@ def print_menu(cfg):
     row(9, "Fix login cookie (copy from existing package)")
     row(10, "Export cookies from packages")
     print(mid)
-    sec("— System & Unified HWID —")
+    sec("— Auto-Key & System —")
     row(11, "Set / Sync Unified Machine HWID (1 HWID all tabs)")
-    row(12, "Download APK from GoFile")
+    row(12, "🔑 Auto Get Key & Confirm Now (Platorelay)", C_CYAN)
+    row(13, "Download APK from GoFile")
     print(mid)
-    row(13, "⚙ Configuration", C_YELLOW)
-    row(14, "Exit", C_RED)
+    row(14, "⚙ Configuration", C_YELLOW)
+    row(15, "Exit", C_RED)
     print(bot)
-    print(f"{C_DIM}Default: PS99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | Crash-Safe Headless + Unified HWID ON{C_RESET}")
+    print(f"{C_DIM}Default: PS99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | Crash-Safe + Auto-Key + Unified HWID{C_RESET}")
 
 
 # ==============================================================================
-# AUTO REJOIN ENGINE (CRASH-SAFE HEADLESS + OOM SHIELD + UNIFIED HWID)
+# AUTO REJOIN ENGINE (CRASH-SAFE HEADLESS + OOM SHIELD + ZERO-TOUCH AUTO-KEY)
 # ==============================================================================
 def _make_initial_tab_state(now, idx, stagger):
     return {
@@ -1970,6 +2520,7 @@ def _make_initial_tab_state(now, idx, stagger):
         "launch_fail_count": 0,
         "crash_timestamps": [],
         "no_hb_warned": False,
+        "key_injected_this_boot": False,
     }
 
 
@@ -2001,7 +2552,14 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     if cfg.get("auto_deploy_lua", True):
         dirs_ok, rep_init, ok_init = verify_and_repair_autoexecute(cfg, pkg_list, force_rewrite=True)
 
-    print(f"{C_WHITE}Starting Anti-Lag / Anti-Crash Rejoin | Unified HWID: {machine_hwid}...{C_RESET}")
+    # Pre-seed valid cached key (< 23.5h old) into executor files & clipboard
+    cached_k = cfg.get("cached_delta_key", "")
+    cached_ts = int(cfg.get("cached_key_ts", 0))
+    if cached_k and (time.time() - cached_ts) < 84600:
+        write_key_to_executor_files(cached_k, pkg_list)
+        set_android_clipboard(cached_k)
+
+    print(f"{C_WHITE}Starting Anti-Lag / Anti-Crash / Auto-Key Rejoin | HWID: {machine_hwid}...{C_RESET}")
     time.sleep(0.5)
 
     mon = SystemMonitor()
@@ -2021,7 +2579,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
     logs = [
         f"[HWID] Unified Machine HWID: {machine_hwid} (SSAID synced: {hwid_synced_cnt})",
-        f"[Guard] Crash-Safe Headless (10/6 FPS) + OOM (-800) + ZRAM active.",
+        f"[Guard] Crash-Safe (10/6 FPS) + Auto-Key ({'ON' if cfg.get('auto_get_key', True) else 'OFF'}) active.",
         f"Hold Delta Mode: {cfg.get('hold_delta_mode', 'auto')}"
     ]
     if cfg.get("auto_deploy_lua", True):
@@ -2052,6 +2610,8 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     loop_sleep = max(3, int(cfg.get("loop_interval_sec", 5)))
     sync_interval = max(10, int(cfg.get("sync_interval_sec", 15)))
     autoexec_audit_sec = max(8, int(cfg.get("autoexec_audit_sec", 15)))
+    key_detect_delay = max(20, int(cfg.get("key_detect_delay_sec", 35)))
+    key_cooldown = max(45, int(cfg.get("key_cooldown_sec", 90)))
     ram_pause = float(cfg.get("ram_pause_threshold", 91.0))
     ram_kill = float(cfg.get("ram_kill_threshold", 96.5))
     cpu_pause = float(cfg.get("cpu_pause_threshold", 85.0))
@@ -2060,13 +2620,14 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     last_sync_at = now
     last_autoexec_audit_at = now
     last_cache_drop_at = 0.0
+    last_auto_key_attempt = 0.0
 
     try:
         while running:
             now = time.time()
 
             # ------------------------------------------------------------------
-            # 0A. CONTINUOUS AUTOEXECUTE AUDITOR (Auto-reimports missing Lua)
+            # 0A. CONTINUOUS AUTOEXECUTE AUDITOR
             # ------------------------------------------------------------------
             if cfg.get("auto_deploy_lua", True) and (now - last_autoexec_audit_at) >= autoexec_audit_sec:
                 last_autoexec_audit_at = now
@@ -2075,7 +2636,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                     add_log(f"[Autoexec] Missing Lua detected -> auto-reimported {rep_cnt} file(s) into {d_cnt} dir(s)!")
 
             # ------------------------------------------------------------------
-            # 0B. CONTINUOUS PACKAGE SYNC (Purges uninstalled apps, adds clones)
+            # 0B. CONTINUOUS PACKAGE SYNC
             # ------------------------------------------------------------------
             if (now - last_sync_at) >= sync_interval:
                 last_sync_at = now
@@ -2105,7 +2666,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
             hb_by_uid, hb_by_user = read_all_heartbeats(pkg_list)
 
             # ------------------------------------------------------------------
-            # 0C. SAFE CACHE RELIEF ONLY (Never kills already-running tabs!)
+            # 0C. SAFE CACHE RELIEF ONLY
             # ------------------------------------------------------------------
             if mon.sys_ram_pct >= ram_kill and (now - last_cache_drop_at) > 35:
                 relieve_system_memory()
@@ -2156,13 +2717,14 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                     st["last_force_kill"] = now
                     st["launched_at"] = 0.0
                     st["no_hb_warned"] = False
+                    st["key_injected_this_boot"] = False
                     st["next_launch_at"] = now + crash_cooldown_sec
                     st["status"] = f"Scheduled restart ({crash_cooldown_sec}s)..."
                     st["color"] = C_YELLOW
                     any_tab_booting = True
                     continue
 
-                # B. Process NOT running (waiting in queue OR exited/crashed)
+                # B. Process NOT running
                 if not pid:
                     if st["was_running"]:
                         st["was_running"] = False
@@ -2170,6 +2732,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         st["last_seen_hb_ts"] = 0
                         st["launched_at"] = 0.0
                         st["no_hb_warned"] = False
+                        st["key_injected_this_boot"] = False
                         st["crash_timestamps"] = [t for t in st["crash_timestamps"] if (now - t) < 180]
                         st["crash_timestamps"].append(now)
                         crashes_recent = len(st["crash_timestamps"])
@@ -2230,6 +2793,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 st["last_force_kill"] = now_after
                                 st["launch_fail_count"] = 0
                                 st["no_hb_warned"] = False
+                                st["key_injected_this_boot"] = False
                                 for other_p in pkg_list:
                                     if other_p != p and other_p not in pids:
                                         if state[other_p]["next_launch_at"] < now_after + stagger:
@@ -2244,7 +2808,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 add_log(f"[Warn] {p} failed to open (skipping {backoff}s, other tabs unaffected).")
                     continue
 
-                # C. Process IS running -> Monitor session lifecycle & fresh heartbeat
+                # C. Process IS running -> Monitor session lifecycle, Auto-Key & heartbeat
                 st["was_running"] = True
                 if st["launched_at"] == 0.0:
                     st["launched_at"] = now
@@ -2289,6 +2853,37 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         st["status"] = "Loading world..."
                         st["color"] = C_YELLOW
                 else:
+                    # ----------------------------------------------------------
+                    # ZERO-TOUCH AUTO-KEY TRIGGER (If Noka is paused at Key UI)
+                    # ----------------------------------------------------------
+                    if (
+                        cfg.get("auto_get_key", True)
+                        and not st["session_hb_seen"]
+                        and uptime >= key_detect_delay
+                        and (now - last_auto_key_attempt) >= key_cooldown
+                    ):
+                        # First check if a fresh key (<23.5h) is already cached and just needs confirm
+                        cur_k = cfg.get("cached_delta_key", "")
+                        cur_k_ts = int(cfg.get("cached_key_ts", 0))
+                        if cur_k and (now - cur_k_ts) < 84600 and not st["key_injected_this_boot"]:
+                            st["key_injected_this_boot"] = True
+                            last_auto_key_attempt = now
+                            st["status"] = "Auto-confirming cached key..."
+                            st["color"] = C_CYAN
+                            write_key_to_executor_files(cur_k, pkg_list)
+                            auto_enter_and_confirm_key_in_tab(cfg, p, cur_k, log_fn=add_log)
+                            continue
+                        elif (not cur_k or (now - cur_k_ts) >= 84600):
+                            last_auto_key_attempt = now
+                            st["key_injected_this_boot"] = True
+                            st["status"] = "Auto-getting Platorelay key..."
+                            st["color"] = C_CYAN
+                            solved_k = run_full_auto_key_cycle(cfg, pkg_list, target_pkg=p, log_fn=add_log)
+                            if solved_k:
+                                st["status"] = "Key confirmed -> Loading..."
+                                st["color"] = C_GREEN
+                                continue
+
                     if st["session_hb_seen"] and hb_age > hb_timeout:
                         if any_tab_booting:
                             st["status"] = "Frozen - Waiting turn..."
@@ -2370,7 +2965,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
 
 # ==============================================================================
-# INTERACTIVE MENU HANDLERS (OPTIONS 3 TO 13)
+# INTERACTIVE MENU HANDLERS (OPTIONS 3 TO 14)
 # ==============================================================================
 def option_select_packages_and_link(cfg, pkg_map):
     clear_screen()
@@ -2676,9 +3271,61 @@ def option_set_android_id(cfg):
 
     print(f"{C_GREEN}[✓] Unified Machine HWID locked to: {norm}{C_RESET}")
     print(f"{C_GREEN}[✓] Synced {synced_cnt} clone SSAID entries + {rep + ok} Lua files across {d_cnt} executor dir(s).{C_RESET}")
-    if synced_cnt > 0:
-        print(f"{C_YELLOW}[Note] If clones were already booted before this sync, reboot once so Android reloads SSAID cache.{C_RESET}")
     input("Press Enter to return...")
+
+
+def option_auto_get_key_now(cfg, pkg_map):
+    clear_screen()
+    print_header(cfg)
+    pkgs = sorted(pkg_map.keys()) if pkg_map else get_installed_roblox_packages()
+    print(f"\n{C_CYAN}🔑 Auto Get Key & Confirm (Platorelay / Noka){C_RESET}")
+    print(f"{C_DIM}Target clones: {', '.join(pkgs) if pkgs else 'None'}{C_RESET}")
+    print(f"{C_DIM}Solver mode  : {cfg.get('key_solver_mode', 'browser_auto')} | Provider: {cfg.get('captcha_provider', 'none')}{C_RESET}")
+    print(f"\n{C_WHITE}[1]{C_RESET} Run Auto-Get-Key & Auto-Confirm right now (auto-captures dynamic URL)")
+    print(f"{C_WHITE}[2]{C_RESET} Paste a Platorelay URL manually & solve/confirm it")
+    print(f"{C_WHITE}[3]{C_RESET} Calibrate ImGui tap coordinates (Get Key / Input Box / Confirm %)")
+    print(f"{C_WHITE}[0]{C_RESET} Back")
+    sub = input(f"\n{C_WHITE}Select option: {C_RESET}").strip()
+
+    if sub == "1":
+        k = run_full_auto_key_cycle(cfg, pkgs, log_fn=lambda m: print(f"  {C_CYAN}{m}{C_RESET}"))
+        if k:
+            print(f"\n{C_GREEN}[✓] Success! Key '{k}' saved & confirmed across all clones (valid 24h).{C_RESET}")
+        else:
+            print(f"\n{C_YELLOW}[!] Could not finish automatically. Make sure Noka is open at the key gate or check option [3].{C_RESET}")
+        input("Press Enter to return...")
+    elif sub == "2":
+        u = input(f"{C_WHITE}Paste https://auth.platorelay.com/a?d=... URL: {C_RESET}").strip()
+        if u:
+            cfg["last_platorelay_url"] = u
+            atomic_write_json(CONFIG_PATH, cfg)
+            k = solve_platorelay_url_auto(cfg, u, log_fn=lambda m: print(f"  {C_CYAN}{m}{C_RESET}"))
+            if k:
+                cfg["cached_delta_key"] = k
+                cfg["cached_key_ts"] = int(time.time())
+                atomic_write_json(CONFIG_PATH, cfg)
+                write_key_to_executor_files(k, pkgs)
+                set_android_clipboard(k)
+                for p in pkgs:
+                    auto_enter_and_confirm_key_in_tab(cfg, p, k, log_fn=lambda m: print(f"  {C_CYAN}{m}{C_RESET}"))
+                print(f"\n{C_GREEN}[✓] Key '{k}' entered & confirmed!{C_RESET}")
+            else:
+                print(f"\n{C_RED}[✗] Failed to solve Platorelay URL.{C_RESET}")
+        input("Press Enter to return...")
+    elif sub == "3":
+        print(f"{C_DIM}Enter screen percentages (e.g. '42,58') or leave blank to keep auto-detection:{C_RESET}")
+        g_xy = input(f"  Get Key button X%,Y% [{cfg.get('tap_get_key_pct','')}]: ").strip()
+        i_xy = input(f"  Key Input box X%,Y%  [{cfg.get('tap_input_box_pct','')}]: ").strip()
+        c_xy = input(f"  Confirm button X%,Y% [{cfg.get('tap_confirm_pct','')}]: ").strip()
+        if g_xy:
+            cfg["tap_get_key_pct"] = g_xy
+        if i_xy:
+            cfg["tap_input_box_pct"] = i_xy
+        if c_xy:
+            cfg["tap_confirm_pct"] = c_xy
+        atomic_write_json(CONFIG_PATH, cfg)
+        print(f"{C_GREEN}[✓] Coordinates saved.{C_RESET}")
+        input("Press Enter to return...")
 
 
 def option_download_apk(cfg):
@@ -2726,6 +3373,11 @@ def option_configuration(cfg):
             ("default_place_id", "Default Place ID (Pet Sim 99)", str),
             ("unified_hwid", "Unified Single Machine HWID (All Tabs)", bool),
             ("machine_hwid", "Machine HWID (16-char hex)", str),
+            ("auto_get_key", "Auto-Get & Auto-Confirm Key (Platorelay)", bool),
+            ("key_solver_mode", "Key Solver (browser_auto / api_headless)", str),
+            ("captcha_provider", "Captcha Provider (none/capsolver/2captcha)", str),
+            ("captcha_api_key", "Captcha API Key (optional)", str),
+            ("key_detect_delay_sec", "Trigger Auto-Key after boot delay (sec)", int),
             ("boot_settle_sec", "Boot settle lock per tab (sec)", int),
             ("stagger_delay_sec", "Stagger delay between tabs (sec)", int),
             ("cpu_pause_threshold", "CPU pause NEW launch threshold (%)", float),
@@ -2747,7 +3399,10 @@ def option_configuration(cfg):
             ("mask_usernames", "Mask Usernames (***name)", bool),
         ]
         for idx, (k, label, _) in enumerate(items, 1):
-            print(f"  {C_PURPLE}[{idx:2d}]{C_RESET} {label:<42}: {C_CYAN}{cfg.get(k)}{C_RESET}")
+            val_disp = cfg.get(k)
+            if k == "captcha_api_key" and val_disp:
+                val_disp = str(val_disp)[:6] + "***"
+            print(f"  {C_PURPLE}[{idx:2d}]{C_RESET} {label:<42}: {C_CYAN}{val_disp}{C_RESET}")
         print(f"  {C_PURPLE}[ 0]{C_RESET} Back to Menu")
 
         sel = input(f"\n{C_WHITE}Select setting to edit: {C_RESET}").strip()
@@ -2831,10 +3486,12 @@ def main():
         elif choice == "11":
             option_set_android_id(cfg)
         elif choice == "12":
-            option_download_apk(cfg)
+            option_auto_get_key_now(cfg, pkg_map)
         elif choice == "13":
-            cfg = option_configuration(cfg)
+            option_download_apk(cfg)
         elif choice == "14":
+            cfg = option_configuration(cfg)
+        elif choice == "15":
             print(f"{C_GREEN}Exited XUANTAM REJOIN.{C_RESET}")
             break
 
