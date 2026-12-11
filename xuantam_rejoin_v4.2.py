@@ -2,39 +2,44 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  XUANTAM REJOIN v5.2 - Anti-Lag & Anti-Crash Multi-Account Roblox Auto-Rejoin
-  Platform   : Android / Redfinger / CloudEmulator (Termux + Root)
+  XUANTAM REJOIN v4.2 - Ultra-Lightweight Multi-Account Roblox Auto-Rejoin
+  Platform   : Android / Redfinger Cloud Phone (Termux + Root)
   Default    : Pet Simulator 99 (Place ID: 8737899170)
   Telemetry  : 100% Local File Bridge Only (Zero External Server Uploads)
-  Updates v5.2:
-    - Replaced Option 15 with Auto RS HWID Eblans (Discord Luarmor Interaction):
-      * Prompts for Discord Account Token + pre-configured Eblans Reset HWID
-        message link (https://discord.com/channels/1453032030328721438/1539179968737706024/1541511232480219288).
-      * Automatically clicks Reset HWID once on Auto-Rejoin startup and
-        automatically on game crash / disconnect / freeze with anti-spam rate
-        limiting so multi-tab bursts never spam Discord.
+  Fixes v4.2 :
+    1. Noka Premium & In-App Clone Detection (Noka PREMIUM 1..8+):
+       - Parses /data/system/packages.xml & packages.list + /data/app/ + su 2000 pm.
+       - Inspects base.apk & split_*.apk (libroblox.so, ExtraContent, and binary
+         AndroidManifest.xml UTF-16LE/UTF-8 strings) so clones installed inside
+         the Noka app (without downloading .apk to /Download) are 100% detected
+         while ignoring the Noka installer app itself.
+       - Adds Noka / NokaDelta / app-private Autoexecute & oc_bridge paths.
+    2. Anti-Crash Rejoin & 10-Tab Stability:
+       - Eliminates duplicate intent flooding on slow zygote forks (polls /proc
+         up to 8s after am start instead of firing fallback intents at 1.5s).
+       - Safe FastFlags + deferred Set3dRenderingEnabled(false) after IsLoaded().
+       - Smart Boot-Settle Gate + page cache relief before next tab launch.
+    3. Menu Option 15 - Auto Reset HWID (Discord Luarmor Panel).
 ================================================================================
 """
 
 import os
 import re
 import sys
-import ssl
 import time
 import json
 import glob
+import uuid
 import base64
 import shutil
 import signal
 import random
-import hashlib
 import sqlite3
 import zipfile
 import threading
 import subprocess
 import urllib.error
 import urllib.request
-import xml.etree.ElementTree as ET
 
 # ==============================================================================
 # CONSTANTS & DEFAULT CONFIGURATION (PET SIMULATOR 99 PRE-SET)
@@ -42,7 +47,10 @@ import xml.etree.ElementTree as ET
 APP_TITLE = "XUANTAM"
 PS99_PLACE_ID = "8737899170"
 PS99_UNIVERSE_ID = 3317771874
-DEFAULT_EBLANS_MSG_URL = "https://discord.com/channels/1453032030328721438/1539179968737706024/1541511232480219288"
+
+DEFAULT_DISCORD_HWID_URL = (
+    "https://discord.com/channels/1453032030328721438/1539179968737706024/1541511232480219288"
+)
 
 BASE_DIR = "/storage/emulated/0/Download/xuantam_rejoin"
 if not os.path.exists("/storage/emulated/0/Download"):
@@ -57,41 +65,32 @@ DEFAULT_CONFIG = {
     "default_place_id": PS99_PLACE_ID,
     "active_launch_uri": f"roblox://placeId={PS99_PLACE_ID}",
     "active_label": f"Pet Sim 99 ({PS99_PLACE_ID})",
-    "unified_hwid": True,             # Share 1 real HWID across clones
-    "hwid_mode": "host",              # "host" = keep & export this device's real HWID
-    "machine_hwid": "",               # 16-char hex for Android SSAID sync
-    "real_machine_hwid": "",          # Full native gethwid() captured from this device's executor
-    "real_client_id": "",             # Full native RbxAnalyticsService:GetClientId() captured from this device
-    "synced_hwid": "",                # Optional synced HWID
-    "synced_client_id": "",           # Optional synced ClientId
-    "eblans_auto_rs": True,           # Auto Reset HWID via Discord Eblans panel on boot & crash/kick
-    "eblans_token": "",               # Discord account token for auto Reset HWID
-    "eblans_msg_url": DEFAULT_EBLANS_MSG_URL,
-    "eblans_rs_cooldown_sec": 15,     # Anti-spam minimum seconds between auto Reset HWID calls
-    "eblans_app_id": "",              # Cached Luarmor bot application_id
-    "eblans_custom_id": "",           # Cached Reset HWID button custom_id
     "check_executor_method": "auto",
     "change_accounts": False,
     "change_accounts_custom": False,
-    "change_acc_face_id": False,      # Locked False when unified_hwid is enabled
+    "change_acc_face_id": False,        # False by default so changing android_id mid-session doesn't break other tabs
     "change_acc_captcha_lock": True,
     "check_ui_time": 180,
-    "boot_grace_sec": 135,            # Grace period for Roblox + Executor to boot before heartbeat checks
-    "boot_settle_sec": 45,            # Keep launch lock active 45s so Tab 2 never crashes Tab 1
+    "boot_grace_sec": 130,            # Grace period for Roblox + Delta to boot before heartbeat checks
+    "boot_settle_sec": 50,            # Max wait for a booting tab to settle before launching next tab (10-tab safe)
     "crash_cooldown_sec": 18,         # Cooldown after a tab exits before relaunching
+    "auto_clear_cache_on_crash": True,# Clear shader/WebView cache when a tab crashes to prevent crash loops
     "auto_block": False,
     "hold_delta_mode": "auto",        # auto | always | off
-    "stagger_delay_sec": 45,          # Stagger interval between launches (safe for multi-tab)
-    "loop_interval_sec": 5,           # Monitor sleep interval (5s keeps CPU ~0.15%)
+    "stagger_delay_sec": 35,          # Minimum stagger interval between launches (prevents RAM/CPU spike)
+    "loop_interval_sec": 5,           # Monitor sleep interval (5s keeps CPU around ~0.13%)
     "sync_interval_sec": 15,          # Continuous package rescan interval (auto-purge deleted APKs)
-    "autoexec_audit_sec": 15,         # Continuous Autoexecute verification & auto-reimport interval
+    "autoexec_audit_sec": 12,         # Continuous Autoexecute verification & auto-reimport interval
     "auto_sync_packages": True,       # Auto-remove uninstalled APKs & auto-add newly installed clones
-    "ram_pause_threshold": 91.0,      # Pause NEW tab launches if system RAM >= 91%
-    "ram_kill_threshold": 96.5,       # High safety ceiling for cache relief only (never kills tabs)
-    "cpu_pause_threshold": 85.0,      # Pause NEW tab launch while system CPU >= 85%
-    "heartbeat_timeout_sec": 115,     # Restart frozen tab ONLY after session heartbeat stops > 115s
-    "auto_deploy_lua": True,          # Auto-inject Crash-Safe Headless + Local Bridge + HWID Lua
+    "ram_pause_threshold": 90.0,      # Pause NEW tab launches if system RAM >= 90% (never kills running tabs)
+    "ram_kill_threshold": 96.0,       # High safety ceiling for cache relief only (never kills running tabs)
+    "heartbeat_timeout_sec": 105,     # Restart frozen tab ONLY after session heartbeat stops > 105s
+    "auto_deploy_lua": True,          # Auto-inject Headless RAM/CPU + Local Bridge Lua into Delta
     "mask_usernames": True,           # True = ***hps1 style as in UI, False = full username
+    "auto_reset_hwid": False,         # Option 15: Auto click Discord Reset HWID on rejoin & crash recovery
+    "discord_token": "",              # Option 15: Discord account token
+    "discord_hwid_url": DEFAULT_DISCORD_HWID_URL,
+    "hwid_reset_cooldown_sec": 60,    # Minimum gap between Discord HWID reset requests
     "blocked_accounts": [],
     "used_cookies": []
 }
@@ -117,14 +116,15 @@ ASCII_BANNER = f"""{C_BOLD}{C_BLUE}
  ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚═╝     ╚═╝{C_RESET}"""
 
 # ==============================================================================
-# EMBEDDED LUA AUTOEXECUTE SUITE (CRASH-SAFE HEADLESS + UNIFIED HWID + BRIDGE)
+# EMBEDDED LUA AUTOEXECUTE SUITE (CRASH-SAFE LOW-RAM PS99 HEADLESS + BRIDGE)
 # ==============================================================================
 LUA_HEADLESS_RAM = r"""--!optimize 2
--- Managed by XUANTAM REJOIN v5.2: Crash-Safe Headless (10 FPS Boot / 6 FPS Idle + Zero Swapchain Thrash)
-local HEADLESS_CFG_SIG = "xuantam_v96_safe_10_6"
+-- Managed by XUANTAM REJOIN v4.2: Crash-Safe Multi-Tab Headless (Zero-Thrash RAM + 5 FPS Idle)
+local HEADLESS_CFG_SIG = "xuantam_v91_safe_10tab_8_5"
 if getgenv and getgenv().__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and getgenv().__XUANTAM_HEADLESS_ACTIVE then return end
 local HEADLESS_RUN_ID = 0
 if getgenv then
+    getgenv().__XUANTAM_DISABLED_RCONNS = {}
     getgenv().__XUANTAM_HEADLESS_RAM = true
     getgenv().__XUANTAM_HEADLESS_ACTIVE = true
     getgenv().__XUANTAM_HEADLESS_SIG = HEADLESS_CFG_SIG
@@ -137,12 +137,18 @@ if getgenv then
         g.__XUANTAM_HEADLESS_DONE = false
         g.__XUANTAM_HEADLESS_SIG = nil
         g.__XUANTAM_HEADLESS_RUN = (tonumber(g.__XUANTAM_HEADLESS_RUN) or 0) + 1
-        for _, k in ipairs({ "__XUANTAM_HEADLESS_CONN", "__XUANTAM_HEADLESS_GUI_CONN" }) do
+        for _, k in ipairs({ "__XUANTAM_HEADLESS_CONN", "__XUANTAM_HEADLESS_REP_CONN", "__XUANTAM_HEADLESS_FX_NET_CONN" }) do
             local c = g[k]
             if c then pcall(function() c:Disconnect() end) end
             g[k] = nil
         end
         pcall(function() game:GetService("RunService"):Set3dRenderingEnabled(true) end)
+        pcall(function()
+            local pl = game:GetService("Players").LocalPlayer
+            local pg = pl and pl:FindFirstChildOfClass("PlayerGui")
+            local bd = pg and pg:FindFirstChild("XuantamNo3dBackdrop")
+            if bd then bd:Destroy() end
+        end)
         local raw = g.__XUANTAM_ORIG_SETFPSCAP
         g.__XUANTAM_FPS_WRAPPER = nil
         g.__XUANTAM_FPS_WRAPPED = false
@@ -160,14 +166,15 @@ local function isCurrentRun()
     return g.__XUANTAM_HEADLESS_ACTIVE == true and g.__XUANTAM_HEADLESS_RUN == HEADLESS_RUN_ID
 end
 
+local DISABLE_3D_RENDER = true
 local TARGET_FPS_CAP = 10
-local IDLE_FPS_CAP = 6
+local IDLE_FPS_CAP = 5
 local GOVERNOR_BOOT_CLOCK = os.clock()
-local fpsBoostUntil = GOVERNOR_BOOT_CLOCK + 90
+local fpsBoostUntil = GOVERNOR_BOOT_CLOCK + 140
 
 local function currentFpsCap()
     local nowC = os.clock()
-    if nowC < fpsBoostUntil or (nowC - GOVERNOR_BOOT_CLOCK) < 60 then
+    if IDLE_FPS_CAP >= TARGET_FPS_CAP or nowC < fpsBoostUntil or (nowC - GOVERNOR_BOOT_CLOCK) < 90 then
         return TARGET_FPS_CAP
     end
     local okWait, holdBoot = pcall(function()
@@ -175,7 +182,7 @@ local function currentFpsCap()
         local lib = rs and rs:FindFirstChild("Library")
         if lib and (lib:FindFirstChild("Variables") or (lib:FindFirstChild("Client") and lib.Client:FindFirstChild("Variables"))) then
             local pl = game:GetService("Players").LocalPlayer
-            if pl and pl:GetAttribute("__LOADED") ~= true and (nowC - GOVERNOR_BOOT_CLOCK) < 130 then
+            if pl and pl:GetAttribute("__LOADED") ~= true and (nowC - GOVERNOR_BOOT_CLOCK) < 170 then
                 return true
             end
         end
@@ -187,38 +194,96 @@ local function currentFpsCap()
     return IDLE_FPS_CAP
 end
 
--- Safe rendering/lighting/grass FastFlags ONLY (no C++ allocator/Vulkan pool flags that cause native SIGSEGV)
-local SAFE_FAST_FLAGS = {
-    {"DFFlagDebugPauseVoxelizer", "DebugPauseVoxelizer", "true"},
+-- Safe FastFlags only: avoids swapchain/surface resize crashes when switching between 10 tabs
+local FAST_FLAGS = {
+    {"DFIntTextureCompositorActiveJobs", "TextureCompositorActiveJobs", "1"},
+    {"DFIntPerformanceControlTextureQualityBestUtility", "PerformanceControlTextureQualityBestUtility", "-1"},
     {"DFIntCSGLevelOfDetailSwitchingDistance", "CSGLevelOfDetailSwitchingDistance", "0"},
     {"FFlagDebugSkyGray", "DebugSkyGray", "true"},
     {"DFIntDebugFRMQualityLevelOverride", "DebugFRMQualityLevelOverride", "1"},
     {"FIntFRMMinGrassDistance", "FRMMinGrassDistance", "0"},
     {"FIntFRMMaxGrassDistance", "FRMMaxGrassDistance", "0"},
+    {"DFIntTaskSchedulerTargetFps", "TaskSchedulerTargetFps", "10"},
     {"FIntRenderLocalLightUpdatesMax", "RenderLocalLightUpdatesMax", "0"},
     {"FIntRenderLocalLightUpdatesMin", "RenderLocalLightUpdatesMin", "0"},
+    {"DFIntHttpCacheCleanMinFilesRequired", "HttpCacheCleanMinFilesRequired", "1"},
+    {"DFIntHttpCacheCleanMaxFilesToKeep", "HttpCacheCleanMaxFilesToKeep", "1"},
+    {"DFIntHttpCacheCleanScheduleAfterMs", "HttpCacheCleanScheduleAfterMs", "20000"},
     {"FIntRenderMaxShadowAtlasUsageBeforeDownscale", "RenderMaxShadowAtlasUsageBeforeDownscale", "0"},
     {"FIntDebugForceMSAASamples", "DebugForceMSAASamples", "0"},
     {"FIntTerrainOTAMaxTextureSize", "TerrainOTAMaxTextureSize", "4"},
-    {"FIntDebugTextureManagerSkipMips", "DebugTextureManagerSkipMips", "4"},
+    {"DFIntTextureCompositorLowResFactor", "TextureCompositorLowResFactor", "4"},
+    {"FFlagTextureCompositorEagerRebake", "TextureCompositorEagerRebake", "false"},
+    {"FIntDebugTextureManagerSkipMips", "DebugTextureManagerSkipMips", "8"},
+    {"DFIntDebugLimitMinTextureResolutionWhenSkipMips", "DebugLimitMinTextureResolutionWhenSkipMips", "8"},
+    {"DFIntAssetPreloading", "AssetPreloading", "0"},
+    {"DFIntNumAssetsMaxToPreload", "NumAssetsMaxToPreload", "0"},
+    {"DFIntMaxMissedWorldStepsRemembered", "MaxMissedWorldStepsRemembered", "1"},
+    {"DFFlagDisableDPIScale", "DisableDPIScale", "true"},
+    {"FIntRenderMeshOptimizeVertexBuffer", "RenderMeshOptimizeVertexBuffer", "1"},
     {"FFlagVideoCaptureServiceEnabled", "VideoCaptureServiceEnabled", "false"},
-    {"FIntGraphicsOptimizationModeFRMFrameRateTarget", "GraphicsOptimizationModeFRMFrameRateTarget", "6"},
+    {"FIntGraphicsOptimizationModeFRMFrameRateTarget", "GraphicsOptimizationModeFRMFrameRateTarget", "1"},
+    {"DFIntGraphicsOptimizationModePerformanceScalePercent", "GraphicsOptimizationModePerformanceScalePercent", "10"},
     {"FFlagFastGPULightCulling3", "FastGPULightCulling3", "true"},
+    {"FFlagEnableInGameMenuChrome", "EnableInGameMenuChrome", "false"},
     {"FFlagEnableBubbleChatFromChatService", "EnableBubbleChatFromChatService", "false"},
     {"DFIntRenderClampRoughnessMax", "RenderClampRoughnessMax", "0"},
+    {"DFIntPerformanceControlSoundCacheFixedHeadroomMB", "PerformanceControlSoundCacheFixedHeadroomMB", "1"},
+    {"FIntVulkanAllocatorMaxPooledAllocationKB", "VulkanAllocatorMaxPooledAllocationKB", "32"},
+    {"FIntLuauGcGoal", "LuauGcGoal", "105"},
+    {"FIntLuauGcGoalStartup", "LuauGcGoalStartup", "130"},
+    {"FIntLuauGcStartupWorkingSetMb", "LuauGcStartupWorkingSetMb", "24"},
+    {"DFIntLuauGcStepMul", "LuauGcStepMul", "300"},
+    {"DFIntLuauGcStepSizeKb", "LuauGcStepSizeKb", "16"},
+    {"FIntDefaultMeshCacheSizeMB", "DefaultMeshCacheSizeMB", "2"},
+    {"DFIntNetworkStreamingGCMaxMicroSecondLimit", "NetworkStreamingGCMaxMicroSecondLimit", "8000"},
+    {"DFIntNetworkStreamingGCUrgentMaxMicroSecondLimit", "NetworkStreamingGCUrgentMaxMicroSecondLimit", "12000"},
+    {"DFIntStreamJobNOUVolumeCap", "StreamJobNOUVolumeCap", "1000"},
+    {"DFIntMaxClientSimulationRadius", "MaxClientSimulationRadius", "120"},
     {"FFlagAdServiceEnabled", "AdServiceEnabled", "false"},
+    {"FFlagAnimationClipMemCacheEnabled", "AnimationClipMemCacheEnabled", "false"},
     {"FFlagRenderNoLowFrmBloom", "RenderNoLowFrmBloom", "true"},
-    {"DFIntRenderTextureMipBias", "RenderTextureMipBias", "3"},
+    {"FFlagRenderReleaseDeviceCacheOnGarbageCollect", "RenderReleaseDeviceCacheOnGarbageCollect", "true"},
+    {"DFIntUITextureHighMaxTotalTextureMemoryMB", "UITextureHighMaxTotalTextureMemoryMB", "8"},
+    {"DFIntUITextureLowMaxTotalTextureMemoryMB", "UITextureLowMaxTotalTextureMemoryMB", "4"},
+    {"DFIntRenderTextureTargetPercentUsageOfRam", "RenderTextureTargetPercentUsageOfRam", "8"},
+    {"DFIntRenderTextureMipBias", "RenderTextureMipBias", "4"},
     {"FFlagRenderParticlesCapNonVisibleEmission", "RenderParticlesCapNonVisibleEmission", "true"},
-    {"DFIntMaxAudibleSoundChannels", "MaxAudibleSoundChannels", "1"},
+    {"DFIntMaxAudibleSoundChannels", "MaxAudibleSoundChannels", "2"},
+    {"FIntSoundCacheMinBudgetMB", "SoundCacheMinBudgetMB", "1"},
+    {"FIntAnimationClipCacheBytes", "AnimationClipCacheBytes", "2097152"},
+    {"DFIntTerrainGpuMeshMemoryTargetMib", "TerrainGpuMeshMemoryTargetMib", "2"},
+    {"DFFlagStreamingUnsubscribedTerrainGCEveryStep", "StreamingUnsubscribedTerrainGCEveryStep", "true"},
+    {"DFIntMemCacheMaxCapacityMB", "MemCacheMaxCapacityMB", "2"},
+    {"FFlagHttpCacheForcedAssetEviction", "HttpCacheForcedAssetEviction", "true"},
+    {"FFlagFixTextureCompositorFramebufferManagement2", "FixTextureCompositorFramebufferManagement2", "true"},
+    {"DFIntMaxCompressedStreamsMemory", "MaxCompressedStreamsMemory", "16777216"},
+    {"DFIntPhysicsStepLimitMaxFPS", "PhysicsStepLimitMaxFPS", "25"},
+    {"DFIntPhysicsStepLimitDutyPercent", "PhysicsStepLimitDutyPercent", "50"},
+    {"DFFlagRakNetCapSplitPacketAllocation", "RakNetCapSplitPacketAllocation", "true"},
+    {"DFFlagRakNetLimitReceiveQueue", "RakNetLimitReceiveQueue", "true"},
+    {"DFFlagRakNetEnsureAckSendLoopIsFinite", "RakNetEnsureAckSendLoopIsFinite", "true"},
+    {"DFFlagRakNetDetectRecvThreadOverload", "RakNetDetectRecvThreadOverload", "true"},
+    {"DFFlagPerformanceControlLowPowerTextureQualityEnabled", "PerformanceControlLowPowerTextureQualityEnabled", "true"},
+    {"DFIntPerformanceControlLowPowerTextureQualityPercent", "PerformanceControlLowPowerTextureQualityPercent", "20"},
     {"DFFlagDebugMuteVoiceOutputThroughFmod", "DebugMuteVoiceOutputThroughFmod", "true"},
 }
 
-local function applySafeFastFlagsOnce()
+local function applyFastFlags()
     if not setfflag then return end
-    for _, item in ipairs(SAFE_FAST_FLAGS) do
+    for _, item in ipairs(FAST_FLAGS) do
         pcall(setfflag, item[2], item[3])
         pcall(setfflag, item[1], item[3])
+    end
+end
+
+local function reapplyDynamicFastFlags()
+    if not setfflag then return end
+    for _, item in ipairs(FAST_FLAGS) do
+        if item[1]:sub(1, 1) == "D" then
+            pcall(setfflag, item[2], item[3])
+            pcall(setfflag, item[1], item[3])
+        end
     end
 end
 
@@ -253,7 +318,7 @@ local function enforceFpsGovernor()
     end
 end
 
-local function applyEngineCaps()
+local function applyEngineCaps(allowDisable3D)
     enforceFpsGovernor()
     pcall(function()
         settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
@@ -266,13 +331,21 @@ local function applyEngineCaps()
         pcall(function() ugs.ReducedMotion = true end)
         pcall(function() ugs.VignetteEnabled = false end)
     end)
+    if allowDisable3D then
+        pcall(function()
+            local rs = game:GetService("RunService")
+            rs:Set3dRenderingEnabled(not DISABLE_3D_RENDER)
+        end)
+    end
     pcall(function()
         local ws = game:GetService("Workspace")
         local lt = game:GetService("Lighting")
         if sethiddenproperty then
             pcall(sethiddenproperty, lt, "Technology", Enum.Technology.Compatibility)
             pcall(sethiddenproperty, lt, "PrioritizeLightingQuality", false)
+            pcall(sethiddenproperty, ws, "PhysicsSteppingMethod", Enum.PhysicsSteppingMethod.Adaptive)
             pcall(sethiddenproperty, ws, "InterpolationThrottling", Enum.InterpolationThrottlingMode.Enabled)
+            pcall(sethiddenproperty, ws, "MeshPartHeadsAndAccessories", Enum.MeshPartHeadsAndAccessories.Disabled)
             pcall(sethiddenproperty, ws, "ClientAnimatorThrottling", Enum.ClientAnimatorThrottlingMode.Enabled)
             pcall(sethiddenproperty, ws, "Retargeting", Enum.AnimatorRetargetingMode.Disabled)
         end
@@ -281,51 +354,41 @@ local function applyEngineCaps()
         lt.Brightness = 0
         pcall(function() lt.EnvironmentDiffuseScale = 0; lt.EnvironmentSpecularScale = 0 end)
         if ws.StreamingEnabled then
-            pcall(function() ws.StreamingMinRadius = 64; ws.StreamingTargetRadius = 112 end)
+            pcall(function() ws.StreamingMinRadius = 64; ws.StreamingTargetRadius = 128 end)
         end
+    end)
+    pcall(function()
+        local stg = game:GetService("StarterGui")
+        stg:SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
+        pcall(function() stg:SetCore("BadgesNotificationsActive", false) end)
+        pcall(function() stg:SetCore("PointsNotificationsActive", false) end)
     end)
 end
 
-applySafeFastFlagsOnce()
-applyEngineCaps()
-
 local PS99_RUNTIME_MUTE_GUIS = {
     ["GUIFX Holder"] = true, ["WelcomeBackFlyLayer"] = true, ["EggOpenAnimation"] = true,
-    ["ArrowHolder"] = true, ["RandomDrops"] = true, ["GoalsSide"] = true,
+    ["ArrowHolder"] = true, ["RandomDrops"] = true, ["GoalsSide"] = true, ["MainLeft"] = true,
     ["ProgressBars"] = true, ["Notifications"] = true, ["Tutorial"] = true, ["DummyGui"] = true,
     ["IslandChanged"] = true, ["RankUp"] = true, ["MasteryPerk"] = true, ["Rebirth"] = true,
-    ["_PETMODELS"] = true, ["ExclusiveShop"] = true, ["_MACHINES"] = true,
-    ["Guilds"] = true, ["Leagues"] = true, ["_INSTANCES"] = true,
-    ["_MISC"] = true, ["EventPass"] = true, ["PaidPowerup"] = true,
-    ["ExclusiveRaffle"] = true, ["FeastPass"] = true, ["WagerWindow"] = true,
-    ["BoothHistory"] = true, ["Message"] = true, ["BoothPrompt"] = true,
-    ["FreePet"] = true, ["PlayerProfile"] = true,
-    ["LoginStreak"] = true, ["InviteFriends"] = true, ["TradeHistory"] = true,
+    ["_PETMODELS"] = true, ["ExclusiveShop"] = true, ["Inventory"] = true, ["_MACHINES"] = true,
+    ["Guilds"] = true, ["Rank"] = true, ["Leagues"] = true, ["_INSTANCES"] = true,
+    ["_MISC"] = true, ["EventPass"] = true, ["InventorySelect"] = true, ["PaidPowerup"] = true,
+    ["TradeWindow"] = true, ["ExclusiveRaffle"] = true, ["FeastPass"] = true, ["WagerWindow"] = true,
+    ["Enchants"] = true, ["Mastery"] = true, ["Ultimates"] = true, ["TeleportMap"] = true,
+    ["BoothHistory"] = true, ["SecurityPin"] = true, ["Message"] = true, ["BoothPrompt"] = true,
+    ["FarmInventory"] = true, ["Box"] = true, ["FreePet"] = true, ["PlayerProfile"] = true,
+    ["LoginStreak"] = true, ["InviteFriends"] = true, ["TradeHistory"] = true, ["Settings"] = true,
     ["LuckyBlockDeal"] = true, ["FantasypackDeal"] = true, ["StarterpackDeal"] = true,
-    ["Changelog"] = true, ["RaidSummary"] = true, ["Keybinds"] = true,
-}
-
--- O(1) lookup tables so PS99 coin/orb spawns never trigger pcall storms
-local FX_DISABLE_CLASSES = {
-    ParticleEmitter = true,
-    Trail = true,
-    Beam = true,
-    Fire = true,
-    Smoke = true,
-    Sparkles = true,
-    Explosion = true,
-    Highlight = true,
-}
-
-local LIGHT_DISABLE_CLASSES = {
-    PointLight = true,
-    SpotLight = true,
-    SurfaceLight = true,
+    ["Changelog"] = true, ["RaidSummary"] = true, ["Keybinds"] = true, ["Goal"] = true,
 }
 
 task.spawn(function()
     if not game:IsLoaded() then game.Loaded:Wait() end
-    applyEngineCaps()
+    task.wait(2.5)
+    if not isCurrentRun() then return end
+
+    applyFastFlags()
+    applyEngineCaps(false)
 
     local Players = game:GetService("Players")
     local RunService = game:GetService("RunService")
@@ -340,6 +403,10 @@ task.spawn(function()
         Players.PlayerAdded:Wait()
         lp = Players.LocalPlayer
     end
+
+    task.wait(3.0)
+    if not isCurrentRun() then return end
+    applyEngineCaps(true)
 
     pcall(function()
         lp.Idled:Connect(function()
@@ -362,34 +429,62 @@ task.spawn(function()
 
     pcall(function()
         local pg = lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 5)
+        if pg and not pg:FindFirstChild("XuantamNo3dBackdrop") then
+            local sg = Instance.new("ScreenGui")
+            sg.Name = "XuantamNo3dBackdrop"
+            sg.DisplayOrder = -2147483648
+            sg.IgnoreGuiInset = true
+            sg.ResetOnSpawn = false
+            local fr = Instance.new("Frame")
+            fr.Size = UDim2.fromScale(1, 1)
+            fr.BorderSizePixel = 0
+            fr.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
+            fr.Parent = sg
+            sg.Parent = pg
+        end
         if pg then
             for _, sg in ipairs(pg:GetChildren()) do
                 if sg:IsA("ScreenGui") and PS99_RUNTIME_MUTE_GUIS[sg.Name] then
                     pcall(function() sg.Enabled = false end)
                 end
             end
-            local gconn = pg.ChildAdded:Connect(function(sg)
+            pg.ChildAdded:Connect(function(sg)
                 if isCurrentRun() and sg:IsA("ScreenGui") and PS99_RUNTIME_MUTE_GUIS[sg.Name] then
                     pcall(function() sg.Enabled = false end)
                 end
             end)
-            if getgenv then getgenv().__XUANTAM_HEADLESS_GUI_CONN = gconn end
         end
     end)
 
-    local function stripInstOnce(inst)
+    local function stripInst(inst)
+        if not inst then return end
         local cls = inst.ClassName
-        if FX_DISABLE_CLASSES[cls] or LIGHT_DISABLE_CLASSES[cls] then
-            inst.Enabled = false
+        if cls == "ParticleEmitter" or cls == "Trail" or cls == "Beam" or cls == "Fire" or cls == "Smoke" or cls == "Sparkles" then
+            pcall(function() inst.Enabled = false end)
+        elseif cls == "PointLight" or cls == "SpotLight" or cls == "SurfaceLight" or cls == "Highlight" then
+            pcall(function() inst.Enabled = false end)
+        elseif cls == "BillboardGui" or cls == "SurfaceGui" then
+            pcall(function() inst.Enabled = false end)
         elseif cls == "Decal" or cls == "Texture" then
-            inst.Transparency = 1
+            pcall(function() inst.Transparency = 1; inst.Texture = "" end)
         elseif cls == "Sound" then
-            inst.Volume = 0
-            if inst.Looped then inst.Looped = false; inst:Stop() end
-        elseif cls == "MeshPart" or cls == "Part" or cls == "WedgePart" then
-            inst.Material = Enum.Material.SmoothPlastic
-            inst.CastShadow = false
-            inst.Reflectance = 0
+            pcall(function()
+                inst.Volume = 0
+                if inst.Looped then inst.Looped = false; inst:Stop(); inst.SoundId = "" end
+            end)
+        elseif cls == "MeshPart" then
+            pcall(function()
+                inst.Material = Enum.Material.SmoothPlastic
+                inst.CastShadow = false
+                inst.Reflectance = 0
+                inst.TextureID = ""
+            end)
+        elseif cls == "Part" or cls == "WedgePart" or cls == "CornerWedgePart" then
+            pcall(function()
+                inst.Material = Enum.Material.SmoothPlastic
+                inst.CastShadow = false
+                inst.Reflectance = 0
+            end)
         end
     end
 
@@ -408,31 +503,23 @@ task.spawn(function()
         SoundService.AmbientReverb = Enum.ReverbType.NoReverb
     end)
 
-    -- Throttled one-time cleanup pass on initial map parts (yields frequently to avoid frame hitch)
     task.spawn(function()
         local okD, desc = pcall(function() return Workspace:GetDescendants() end)
         if okD and desc then
             local t0 = os.clock()
             for i, inst in ipairs(desc) do
                 if not isCurrentRun() then break end
-                pcall(stripInstOnce, inst)
-                if (i % 32) == 0 and (os.clock() - t0) >= 0.002 then
+                stripInst(inst)
+                if (i % 64) == 0 and (os.clock() - t0) >= 0.002 then
                     task.wait()
                     t0 = os.clock()
                 end
             end
         end
-        -- Disable 3D rendering ONCE after initial cleanup (never hammer in a loop)
-        pcall(function() RunService:Set3dRenderingEnabled(false) end)
-        pcall(collectgarbage, "step", 500)
     end)
 
-    -- Ultra-cheap O(1) filter on newly spawned objects (ignores normal parts/orbs with zero pcall)
     local conn = Workspace.DescendantAdded:Connect(function(inst)
-        local cls = inst.ClassName
-        if FX_DISABLE_CLASSES[cls] or LIGHT_DISABLE_CLASSES[cls] then
-            inst.Enabled = false
-        end
+        if isCurrentRun() then stripInst(inst) end
     end)
     if getgenv then getgenv().__XUANTAM_HEADLESS_CONN = conn end
     if getgenv then getgenv().__XUANTAM_HEADLESS_DONE = true end
@@ -443,15 +530,21 @@ task.spawn(function()
         if not isCurrentRun() then break end
         tickCount = tickCount + 1
         enforceFpsGovernor()
+        if DISABLE_3D_RENDER then
+            pcall(function() RunService:Set3dRenderingEnabled(false) end)
+        end
         if (tickCount % 2) == 0 then
-            pcall(collectgarbage, "step", 250)
+            pcall(collectgarbage, "step", 200)
+        end
+        if (tickCount % 20) == 0 then
+            reapplyDynamicFastFlags()
         end
     end
 end)
 """
 
-LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.2: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
-local BRIDGE_VER = 17
+LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v4.2: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
+local BRIDGE_VER = 15
 if getgenv and getgenv().__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then
     getgenv().__XUANTAM_CONSOLE_BRIDGE = true
@@ -557,9 +650,6 @@ task.spawn(function()
         local payload = {
             user_id = uid,
             username = lp.Name,
-            hwid = (getgenv and getgenv().__XUANTAM_MACHINE_HWID) or "",
-            native_hwid = (getgenv and getgenv().__XUANTAM_NATIVE_HWID) or "",
-            native_client_id = (getgenv and getgenv().__XUANTAM_NATIVE_CLIENT_ID) or "",
             game_id = game.GameId,
             place_id = game.PlaceId,
             job_id = game.JobId,
@@ -589,7 +679,7 @@ task.spawn(function()
 end)
 """
 
-LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v5.2: High-Contrast Account Name Overlay
+LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v4.2: High-Contrast Account Name Overlay
 if getgenv and getgenv().__XUANTAM_TAB_OVERLAY then return end
 if getgenv then getgenv().__XUANTAM_TAB_OVERLAY = true end
 
@@ -633,499 +723,259 @@ task.spawn(function()
 end)
 """
 
-LUA_UNIFIED_HWID_TEMPLATE = r"""-- [XUANTAM_HWID_GUARD_START]
--- Managed by XUANTAM REJOIN v5.2: Zero-Race 5-Layer HWID + ClientId + HTTP Fingerprint Sync
-do
-    local HWID_MODE = "__HWID_MODE__"
-    local TARGET_HWID = "__TARGET_HWID__"
-    local TARGET_CID = "__TARGET_CLIENT_ID__"
+LUA_SCRIPTS_MAP = {
+    "xuantam_headless_ram.lua": LUA_HEADLESS_RAM,
+    "xuantam_console_bridge.lua": LUA_CONSOLE_BRIDGE,
+    "xuantam_tabname.lua": LUA_TABNAME,
+}
 
-    local g = (getgenv and getgenv()) or _G
-    if not g.__XUANTAM_HWID_INIT_DONE then
-        g.__XUANTAM_HWID_INIT_DONE = true
-
-        local nativeHwid = ""
-        local hwidFnNames = {
-            "gethwid", "get_hwid", "GetHWID", "get_hw_id",
-            "getdeviceid", "GetDeviceId", "get_device_id",
-            "getfingerprint", "GetFingerprint", "get_fingerprint"
-        }
-        for _, fnName in ipairs(hwidFnNames) do
-            local fn = g[fnName] or _G[fnName]
-            if type(fn) == "function" then
-                local ok, res = pcall(fn)
-                if ok and type(res) == "string" and #res >= 8 then
-                    nativeHwid = res
-                    break
-                end
-            end
-        end
-
-        local nativeClientId = ""
-        local okRbx, rbx = pcall(function() return game:GetService("RbxAnalyticsService") end)
-        if okRbx and rbx then
-            local okCid, cid = pcall(function() return rbx:GetClientId() end)
-            if okCid and type(cid) == "string" and #cid >= 8 then
-                nativeClientId = cid
-            end
-        end
-
-        g.__XUANTAM_NATIVE_HWID = nativeHwid
-        g.__XUANTAM_NATIVE_CLIENT_ID = nativeClientId
-
-        local effectiveHwid = ""
-        local effectiveCid = ""
-        if HWID_MODE == "synced" and TARGET_HWID ~= "" and TARGET_HWID ~= "__TARGET_HWID__" then
-            effectiveHwid = TARGET_HWID
-            if TARGET_CID ~= "" and TARGET_CID ~= "__TARGET_CLIENT_ID__" then
-                effectiveCid = TARGET_CID
-            else
-                local hex = string.gsub(string.lower(effectiveHwid), "[^0-9a-f]", "")
-                if #hex == 0 then hex = "0123456789abcdef0123456789abcdef" end
-                while #hex < 32 do hex = hex .. hex end
-                effectiveCid = string.sub(hex, 1, 8) .. "-" .. string.sub(hex, 9, 12) .. "-4" .. string.sub(hex, 14, 16) .. "-a" .. string.sub(hex, 18, 20) .. "-" .. string.sub(hex, 21, 32)
-            end
-        else
-            effectiveHwid = (TARGET_HWID ~= "" and TARGET_HWID ~= "__TARGET_HWID__") and TARGET_HWID or nativeHwid
-            effectiveCid = (TARGET_CID ~= "" and TARGET_CID ~= "__TARGET_CLIENT_ID__") and TARGET_CID or nativeClientId
-        end
-
-        g.__XUANTAM_MACHINE_HWID = effectiveHwid ~= "" and effectiveHwid or nativeHwid
-        g.__XUANTAM_MACHINE_UUID = effectiveCid ~= "" and effectiveCid or nativeClientId
-
-        local function wrapC(fn)
-            if newcclosure then
-                local ok, cc = pcall(newcclosure, fn)
-                if ok and type(cc) == "function" then return cc end
-            end
-            return fn
-        end
-
-        local function escPat(s)
-            return (string.gsub(s, "([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1"))
-        end
-
-        local function rewriteStr(str)
-            if type(str) ~= "string" or str == "" then return str end
-            local out = str
-            if effectiveHwid ~= "" and nativeHwid ~= "" and effectiveHwid ~= nativeHwid then
-                out = string.gsub(out, escPat(nativeHwid), effectiveHwid)
-                out = string.gsub(out, escPat(string.lower(nativeHwid)), effectiveHwid)
-                out = string.gsub(out, escPat(string.upper(nativeHwid)), effectiveHwid)
-            end
-            if effectiveCid ~= "" and nativeClientId ~= "" and effectiveCid ~= nativeClientId then
-                out = string.gsub(out, escPat(nativeClientId), effectiveCid)
-                out = string.gsub(out, escPat(string.lower(nativeClientId)), effectiveCid)
-                out = string.gsub(out, escPat(string.upper(nativeClientId)), effectiveCid)
-            end
-            return out
-        end
-
-        if effectiveHwid ~= "" then
-            local returnSyncedHwid = wrapC(function()
-                return effectiveHwid
-            end)
-            for _, fnName in ipairs(hwidFnNames) do
-                local orig = g[fnName] or _G[fnName]
-                if type(orig) == "function" and hookfunction then
-                    pcall(hookfunction, orig, returnSyncedHwid)
-                end
-                pcall(function() g[fnName] = returnSyncedHwid end)
-                pcall(function() _G[fnName] = returnSyncedHwid end)
-            end
-        end
-
-        local returnSyncedClientId = nil
-        if effectiveCid ~= "" and okRbx and rbx then
-            returnSyncedClientId = wrapC(function()
-                return effectiveCid
-            end)
-            if hookfunction and type(rbx.GetClientId) == "function" then
-                pcall(hookfunction, rbx.GetClientId, returnSyncedClientId)
-            end
-        end
-
-        if HWID_MODE == "synced" and effectiveHwid ~= "" then
-            local fpHeaderKeys = {
-                "Noka-Fingerprint", "Delta-Fingerprint", "Exploit-Guid", "Fingerprint",
-                "Sw-Fingerprint", "Codex-Fingerprint", "Flux-Fingerprint",
-                "Arceus-Fingerprint", "Hydrogen-Fingerprint", "X-Hwid"
-            }
-            local function patchRequestTable(req)
-                if type(req) ~= "table" then return req end
-                if type(req.Url) == "string" then
-                    req.Url = rewriteStr(req.Url)
-                end
-                if type(req.Body) == "string" then
-                    req.Body = rewriteStr(req.Body)
-                end
-                local hdrs = type(req.Headers) == "table" and req.Headers or {}
-                local newHdrs = {}
-                for k, v in pairs(hdrs) do
-                    local lk = string.lower(tostring(k))
-                    if string.find(lk, "fingerprint", 1, true) or string.find(lk, "hwid", 1, true) or string.find(lk, "guid", 1, true) then
-                        newHdrs[k] = effectiveHwid
-                    elseif type(v) == "string" then
-                        newHdrs[k] = rewriteStr(v)
-                    else
-                        newHdrs[k] = v
-                    end
-                end
-                for _, hk in ipairs(fpHeaderKeys) do
-                    newHdrs[hk] = effectiveHwid
-                end
-                req.Headers = newHdrs
-                return req
-            end
-
-            local function hookHttpFn(holder, key)
-                if type(holder) ~= "table" then return end
-                local orig = holder[key]
-                if type(orig) ~= "function" then return end
-                if hookfunction then
-                    local oldFn
-                    oldFn = hookfunction(orig, wrapC(function(req, ...)
-                        return oldFn(patchRequestTable(req), ...)
-                    end))
-                else
-                    holder[key] = wrapC(function(req, ...)
-                        return orig(patchRequestTable(req), ...)
-                    end)
-                end
-            end
-
-            for _, fnKey in ipairs({"request", "http_request"}) do
-                hookHttpFn(g, fnKey)
-                if _G ~= g then hookHttpFn(_G, fnKey) end
-            end
-            if type(g.syn) == "table" then hookHttpFn(g.syn, "request") end
-            if type(_G.syn) == "table" and _G.syn ~= g.syn then hookHttpFn(_G.syn, "request") end
-            if type(g.http) == "table" then hookHttpFn(g.http, "request") end
-            if type(_G.http) == "table" and _G.http ~= g.http then hookHttpFn(_G.http, "request") end
-        end
-
-        if hookmetamethod and getnamecallmethod and not g.__XUANTAM_MM_HWID_HOOKED then
-            g.__XUANTAM_MM_HWID_HOOKED = true
-            local oldNc
-            oldNc = hookmetamethod(game, "__namecall", wrapC(function(self, ...)
-                local m = getnamecallmethod()
-                if self == rbx and m == "GetClientId" and effectiveCid ~= "" then
-                    return effectiveCid
-                end
-                if self == game and (m == "HttpGet" or m == "HttpGetAsync") then
-                    local url, a2, a3 = ...
-                    if type(url) == "string" then
-                        return oldNc(self, rewriteStr(url), a2, a3)
-                    end
-                elseif self == game and (m == "HttpPost" or m == "HttpPostAsync") then
-                    local url, body, a3, a4, a5 = ...
-                    if type(url) == "string" or type(body) == "string" then
-                        return oldNc(self, rewriteStr(url), rewriteStr(body), a3, a4, a5)
-                    end
-                end
-                return oldNc(self, ...)
-            end))
-
-            if returnSyncedClientId then
-                local oldIdx
-                oldIdx = hookmetamethod(game, "__index", wrapC(function(self, k)
-                    if self == rbx and k == "GetClientId" then
-                        return returnSyncedClientId
-                    end
-                    return oldIdx(self, k)
-                end))
-            end
-        end
-
-        if writefile and nativeHwid ~= "" then
-            task.spawn(function()
-                pcall(function()
-                    if makefolder and not (isfolder and isfolder("oc_bridge")) then
-                        pcall(makefolder, "oc_bridge")
-                    end
-                    local hs = game:GetService("HttpService")
-                    local data = hs:JSONEncode({
-                        native_hwid = nativeHwid,
-                        native_client_id = nativeClientId,
-                        mode = HWID_MODE,
-                        ts = os.time()
-                    })
-                    writefile("oc_bridge/real_hwid.json", data)
-                end)
-            end)
-        end
-    end
-end
--- [XUANTAM_HWID_GUARD_END]
-"""
-
-GUARD_START_MARKER = "-- [XUANTAM_HWID_GUARD_START]"
-GUARD_END_MARKER = "-- [XUANTAM_HWID_GUARD_END]"
+# ==============================================================================
+# DISCORD LUARMOR AUTO RESET HWID ENGINE (OPTION 15)
+# ==============================================================================
+DISCORD_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
-def _lua_escape(s):
-    return (s or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", "").replace("\r", "")
-
-
-def build_hwid_guard_lua(cfg):
-    mode = cfg.get("hwid_mode", "host")
-    if mode == "synced" and cfg.get("synced_hwid"):
-        target_hwid = cfg.get("synced_hwid", "")
-        target_cid = cfg.get("synced_client_id", "")
-    else:
-        mode = "host"
-        target_hwid = cfg.get("real_machine_hwid", "")
-        target_cid = cfg.get("real_client_id", "")
-    return (
-        LUA_UNIFIED_HWID_TEMPLATE
-        .replace("__HWID_MODE__", _lua_escape(mode))
-        .replace("__TARGET_HWID__", _lua_escape(target_hwid))
-        .replace("__TARGET_CLIENT_ID__", _lua_escape(target_cid))
-    ).strip() + "\n"
-
-
-def _strip_existing_hwid_guard(text):
-    if GUARD_START_MARKER in text and GUARD_END_MARKER in text:
-        s_idx = text.index(GUARD_START_MARKER)
-        e_idx = text.index(GUARD_END_MARKER) + len(GUARD_END_MARKER)
-        after = text[e_idx:].lstrip("\r\n")
-        before = text[:s_idx].rstrip("\r\n")
-        return (before + "\n" + after).lstrip("\r\n") if before else after
-    return text
-
-
-def build_lua_scripts_map(cfg):
-    scripts = {
-        "xuantam_headless_ram.lua": LUA_HEADLESS_RAM,
-        "xuantam_console_bridge.lua": LUA_CONSOLE_BRIDGE,
-        "xuantam_tabname.lua": LUA_TABNAME,
+def _build_super_properties():
+    props = {
+        "os": "Windows",
+        "browser": "Chrome",
+        "device": "",
+        "system_locale": "en-US",
+        "browser_user_agent": DISCORD_USER_AGENT,
+        "browser_version": "131.0.0.0",
+        "os_version": "10",
+        "referrer": "",
+        "referring_domain": "",
+        "referrer_current": "",
+        "referring_domain_current": "",
+        "release_channel": "stable",
+        "client_build_number": 346892,
+        "client_event_source": None,
     }
-    if cfg.get("unified_hwid", True):
-        scripts["00_xuantam_unified_hwid.lua"] = build_hwid_guard_lua(cfg)
-    return scripts
+    return base64.b64encode(json.dumps(props, separators=(",", ":")).encode("utf-8")).decode("ascii")
 
 
-# ==============================================================================
-# AUTO RS HWID EBLANS (DISCORD LUARMOR INTERACTION ENGINE)
-# ==============================================================================
-_EBLANS_LOCK = threading.Lock()
-_EBLANS_LAST_RS_TS = 0.0
-_EBLANS_IN_FLIGHT = False
-
-_DISCORD_SUPER_PROPS = base64.b64encode(json.dumps({
-    "os": "Android",
-    "browser": "Chrome",
-    "device": "",
-    "system_locale": "vi-VN",
-    "browser_user_agent": "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
-    "browser_version": "131.0.0.0",
-    "os_version": "15",
-    "referrer": "",
-    "referring_domain": "",
-    "referrer_current": "",
-    "referring_domain_current": "",
-    "release_channel": "stable",
-    "client_build_number": 351284,
-    "client_event_source": None
-}, separators=(",", ":")).encode("utf-8")).decode("ascii")
+_SUPER_PROPS_B64 = _build_super_properties()
 
 
-def mask_discord_token(tok):
-    t = (tok or "").strip()
+def clean_discord_token(raw_token):
+    tok = (raw_token or "").strip().strip('"').strip("'")
+    if tok.lower().startswith("bearer "):
+        tok = tok[7:].strip()
+    return tok
+
+
+def mask_token(tok):
+    t = clean_discord_token(tok)
     if not t:
-        return "Chua nhap"
-    if len(t) <= 14:
-        return t[:4] + "***" + t[-3:]
-    return t[:10] + "..." + t[-6:]
+        return "Not Set"
+    if len(t) <= 12:
+        return "***" + t[-3:]
+    return t[:6] + "..." + t[-4:]
 
 
 def parse_discord_message_url(url):
-    m = re.search(r"discord(?:app)?\.com/channels/(\d+|@me)/(\d+)/(\d+)", (url or "").strip())
+    s = (url or "").strip()
+    m = re.search(
+        r"(?:discord(?:app)?\.com)/channels/(@me|\d{15,22})/(\d{15,22})/(\d{15,22})",
+        s,
+        re.I,
+    )
     if not m:
-        return "", "", ""
+        return None, None, None
     return m.group(1), m.group(2), m.group(3)
 
 
-def _discord_http_json(method, url, token, payload=None, timeout=8):
-    headers = {
-        "Authorization": token.strip().strip('"').strip("'"),
-        "User-Agent": "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+def _discord_headers(token, referer_url="https://discord.com/channels/@me"):
+    return {
+        "Authorization": clean_discord_token(token),
+        "Content-Type": "application/json",
         "Accept": "*/*",
-        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
-        "X-Super-Properties": _DISCORD_SUPER_PROPS,
+        "User-Agent": DISCORD_USER_AGENT,
+        "X-Super-Properties": _SUPER_PROPS_B64,
+        "X-Discord-Locale": "en-US",
         "Origin": "https://discord.com",
-        "Referer": "https://discord.com/channels/@me",
+        "Referer": referer_url,
     }
-    body_bytes = None
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
-        body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
-    req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
-    ctx = ssl._create_unverified_context()
+
+def _discord_http_json(method, url, token, payload=None, referer_url="https://discord.com/channels/@me", timeout=12):
+    body = None
+    if payload is not None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers=_discord_headers(token, referer_url=referer_url),
+        method=method,
+    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = resp.getcode()
             raw = resp.read().decode("utf-8", errors="ignore")
-            data = json.loads(raw) if raw else None
+            data = json.loads(raw) if raw.strip() else {}
             return status, data, ""
     except urllib.error.HTTPError as e:
-        err_body = ""
+        raw = ""
         try:
-            err_body = e.read().decode("utf-8", errors="ignore")[:180]
+            raw = e.read().decode("utf-8", errors="ignore")
         except Exception:
             pass
-        return e.code, None, err_body or str(e.reason)
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            data = {"raw": raw[:200]}
+        return e.code, data, str(e)
     except Exception as e:
-        return -1, None, str(e)
+        return 0, {}, str(e)
 
 
-def _find_reset_hwid_button(components):
-    """Recursively locates the Reset HWID button custom_id inside Discord message components."""
-    fallback_cid = ""
-    for comp in (components or []):
-        if not isinstance(comp, dict):
-            continue
-        ctype = comp.get("type")
-        if ctype == 2:  # Button
-            label = str(comp.get("label") or "").lower()
-            cid = str(comp.get("custom_id") or "")
-            if cid:
-                if "reset" in label and "hwid" in label:
-                    return cid
-                if "reset" in cid.lower() or "hwid" in cid.lower():
-                    fallback_cid = cid
-        sub = comp.get("components")
-        if isinstance(sub, list):
-            hit = _find_reset_hwid_button(sub)
-            if hit:
-                return hit
-    return fallback_cid
+def validate_discord_token(token):
+    tok = clean_discord_token(token)
+    if not tok:
+        return False, "Empty token"
+    code, data, err = _discord_http_json("GET", "https://discord.com/api/v9/users/@me", tok)
+    if code == 200 and isinstance(data, dict) and data.get("id"):
+        uname = data.get("username", "unknown")
+        uid = data.get("id", "")
+        return True, f"{uname} (ID: {uid})"
+    msg = data.get("message", err) if isinstance(data, dict) else err
+    return False, f"HTTP {code}: {msg}"
 
 
-def execute_eblans_reset_hwid_once(cfg):
-    """Sends a Discord button interaction click on the Eblans Luarmor Reset HWID panel."""
-    token = (cfg.get("eblans_token") or "").strip()
-    if not token:
-        return False, "Chua cai Token Discord (Muc 15)"
+def find_reset_hwid_button(message_obj):
+    if not isinstance(message_obj, dict):
+        return None, None
+    fallback_btn = None
+    for row in message_obj.get("components", []) or []:
+        for comp in row.get("components", []) or []:
+            if comp.get("type") != 2:
+                continue
+            cid = comp.get("custom_id")
+            if not cid:
+                continue
+            lbl = str(comp.get("label") or "").strip()
+            low_lbl = lbl.lower()
+            low_cid = str(cid).lower()
+            if "reset hwid" in low_lbl or "reset_hwid" in low_cid or "resethwid" in low_cid:
+                return cid, lbl or "Reset HWID"
+            if fallback_btn is None and ("hwid" in low_lbl or "hwid" in low_cid):
+                fallback_btn = (cid, lbl or "HWID")
+    return fallback_btn if fallback_btn else (None, None)
 
-    msg_url = (cfg.get("eblans_msg_url") or DEFAULT_EBLANS_MSG_URL).strip()
-    guild_id, channel_id, message_id = parse_discord_message_url(msg_url)
-    if not (channel_id and message_id):
-        return False, "Link tin nhan Discord khong hop le"
 
-    app_id = str(cfg.get("eblans_app_id") or "").strip()
-    custom_id = str(cfg.get("eblans_custom_id") or "").strip()
+def trigger_discord_hwid_reset(token, message_url):
+    tok = clean_discord_token(token)
+    if not tok:
+        return False, "Discord token not set (configure in Menu 15)."
 
-    # Fetch message metadata if button IDs are not cached yet
-    if not (app_id and custom_id):
-        fetch_url = f"https://discord.com/api/v9/channels/{channel_id}/messages?around={message_id}&limit=5"
-        st, msgs, err = _discord_http_json("GET", fetch_url, token, timeout=8)
-        if st == 401:
-            return False, "Token Discord het han hoac sai (401)"
-        if st == 403:
-            return False, "Acc Discord khong co quyen xem kenh nay (403)"
-        if st != 200 or not isinstance(msgs, list):
-            return False, f"Khong doc duoc tin nhan ({st}: {err[:60]})"
+    guild_id, channel_id, message_id = parse_discord_message_url(message_url)
+    if not channel_id or not message_id:
+        return False, f"Invalid Discord message URL: {message_url}"
 
-        target_msg = None
-        for m in msgs:
-            if isinstance(m, dict) and str(m.get("id")) == str(message_id):
-                target_msg = m
-                break
-        if not target_msg:
-            return False, "Khong tim thay tin nhan Reset HWID trong kenh"
+    referer = f"https://discord.com/channels/{guild_id}/{channel_id}"
+    fetch_url = f"https://discord.com/api/v9/channels/{channel_id}/messages?around={message_id}&limit=5"
+    code, msgs, err = _discord_http_json("GET", fetch_url, tok, referer_url=referer)
+    if code != 200 or not isinstance(msgs, list):
+        detail = msgs.get("message", err) if isinstance(msgs, dict) else err
+        return False, f"Fetch message failed (HTTP {code}: {detail})"
 
-        app_id = str(target_msg.get("application_id") or target_msg.get("author", {}).get("id") or "").strip()
-        custom_id = _find_reset_hwid_button(target_msg.get("components", []))
-        if not (app_id and custom_id):
-            return False, "Khong tim thay nut Reset HWID tren bang Luarmor"
+    target_msg = None
+    for m in msgs:
+        if isinstance(m, dict) and str(m.get("id")) == str(message_id):
+            target_msg = m
+            break
+    if not target_msg:
+        return False, f"Message {message_id} not found in channel {channel_id} (check server access)."
 
-        cfg["eblans_app_id"] = app_id
-        cfg["eblans_custom_id"] = custom_id
-        atomic_write_json(CONFIG_PATH, cfg)
+    app_id = str(
+        target_msg.get("application_id")
+        or (target_msg.get("author") or {}).get("id")
+        or ""
+    )
+    if not app_id:
+        return False, "Could not resolve application_id from target message."
 
-    # Dispatch Discord Button Interaction (type 3)
-    nonce = str((int(time.time() * 1000) - 1420070400000) << 22)
-    session_id = hashlib.md5(f"{token}:{os.getpid()}".encode("utf-8")).hexdigest()
+    custom_id, btn_label = find_reset_hwid_button(target_msg)
+    if not custom_id:
+        return False, f"No 'Reset HWID' button found on message {message_id}."
+
+    nonce = str(((int(time.time() * 1000) - 1420070400000) << 22) | random.randint(0, 0x3FFFFF))
     payload = {
         "type": 3,
         "nonce": nonce,
-        "channel_id": channel_id,
-        "message_flags": 0,
-        "message_id": message_id,
+        "guild_id": None if guild_id == "@me" else str(guild_id),
+        "channel_id": str(channel_id),
+        "message_flags": int(target_msg.get("flags", 0)),
+        "message_id": str(message_id),
         "application_id": app_id,
-        "session_id": session_id,
+        "session_id": uuid.uuid4().hex,
         "data": {
             "component_type": 2,
-            "custom_id": custom_id
-        }
+            "custom_id": custom_id,
+        },
     }
-    if guild_id and guild_id != "@me":
-        payload["guild_id"] = guild_id
-
-    st_post, _, err_post = _discord_http_json(
+    post_code, post_data, post_err = _discord_http_json(
         "POST",
         "https://discord.com/api/v9/interactions",
-        token,
+        tok,
         payload=payload,
-        timeout=8
+        referer_url=referer,
     )
-    if st_post in (200, 204):
-        return True, "Da an Reset HWID Eblans thanh cong!"
-
-    # Clear cached button IDs if Discord rejected stale component metadata and retry once
-    if st_post in (400, 404) and (cfg.get("eblans_app_id") or cfg.get("eblans_custom_id")):
-        cfg["eblans_app_id"] = ""
-        cfg["eblans_custom_id"] = ""
-        atomic_write_json(CONFIG_PATH, cfg)
-        return execute_eblans_reset_hwid_once(cfg)
-
-    return False, f"Loi bam nut Discord ({st_post}: {err_post[:60]})"
+    if post_code in (200, 204):
+        return True, f"Clicked '{btn_label}' OK (HTTP {post_code})"
+    if post_code == 429 and isinstance(post_data, dict):
+        wait_s = post_data.get("retry_after", "?")
+        return False, f"Discord rate-limited (429), retry after {wait_s}s"
+    detail = post_data.get("message", post_err) if isinstance(post_data, dict) else post_err
+    return False, f"Interaction failed (HTTP {post_code}: {detail})"
 
 
-def trigger_eblans_reset_hwid(cfg, reason="auto", force=False, log_fn=None, blocking=False):
-    """
-    Rate-limited, non-spammy wrapper for Eblans Auto Reset HWID.
-    Coalesces multi-tab crash bursts into a single Discord API request.
-    """
-    global _EBLANS_LAST_RS_TS, _EBLANS_IN_FLIGHT
+class HwidResetWorker:
+    """Non-blocking background worker so Discord HWID resets never stall the monitor loop."""
 
-    if not force and not cfg.get("eblans_auto_rs", True):
-        return False, "Auto RS HWID dang tat"
-    if not (cfg.get("eblans_token") or "").strip():
-        return False, "Chua nhap Token Discord"
+    def __init__(self, cfg, log_cb):
+        self.cfg = cfg
+        self.log_cb = log_cb
+        self._lock = threading.Lock()
+        self._pending_reason = ""
+        self._last_attempt_at = 0.0
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
 
-    cooldown = max(5, int(cfg.get("eblans_rs_cooldown_sec", 15)))
-    now = time.time()
+    def request_reset(self, reason):
+        if not self.cfg.get("auto_reset_hwid"):
+            return
+        if not clean_discord_token(self.cfg.get("discord_token", "")):
+            return
+        with self._lock:
+            self._pending_reason = reason
 
-    with _EBLANS_LOCK:
-        if _EBLANS_IN_FLIGHT:
-            return False, "Dang gui lenh RS HWID..."
-        if not force and (now - _EBLANS_LAST_RS_TS) < cooldown:
-            rem = int(cooldown - (now - _EBLANS_LAST_RS_TS))
-            return False, f"Chong spam RS (cho {rem}s)"
-        _EBLANS_LAST_RS_TS = now
-        _EBLANS_IN_FLIGHT = True
+    def stop(self):
+        self._running = False
 
-    def _worker():
-        global _EBLANS_IN_FLIGHT
-        try:
-            ok, msg = execute_eblans_reset_hwid_once(cfg)
-            if log_fn:
-                tag = "[Eblans RS ✓]" if ok else "[Eblans RS !]"
-                log_fn(f"{tag} ({reason}) {msg}")
-            return ok, msg
-        finally:
-            with _EBLANS_LOCK:
-                _EBLANS_IN_FLIGHT = False
-
-    if blocking:
-        return _worker()
-
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    return True, "Dang tu dong RS HWID Eblans..."
+    def _loop(self):
+        while self._running:
+            reason = ""
+            now = time.time()
+            cooldown = max(15, int(self.cfg.get("hwid_reset_cooldown_sec", 60)))
+            with self._lock:
+                if self._pending_reason and (now - self._last_attempt_at) >= cooldown:
+                    reason = self._pending_reason
+                    self._pending_reason = ""
+                    self._last_attempt_at = now
+            if reason:
+                ok, msg = trigger_discord_hwid_reset(
+                    self.cfg.get("discord_token", ""),
+                    self.cfg.get("discord_hwid_url", DEFAULT_DISCORD_HWID_URL),
+                )
+                prefix = "[HWID ✓]" if ok else "[HWID !]"
+                self.log_cb(f"{prefix} ({reason}) {msg}")
+            time.sleep(1.0)
 
 
 # ==============================================================================
@@ -1135,12 +985,10 @@ class SystemMonitor:
     def __init__(self):
         self._prev_proc_ticks = None
         self._prev_sys_ticks = None
-        self._prev_sys_idle = None
         self._ncpu = max(1, os.cpu_count() or 1)
         self._last_cpu = 0.13
-        self._last_ram = 0.1
+        self._last_ram = 1.2
         self.sys_ram_pct = 50.0
-        self.sys_cpu_pct = 25.0
 
     def get_cpu_ram(self):
         try:
@@ -1152,22 +1000,16 @@ class SystemMonitor:
             with open("/proc/stat", "r") as f:
                 c_line = f.readline()
             if c_line.startswith("cpu "):
-                fields = [float(x) for x in c_line.split()[1:8]]
-                sys_ticks = sum(fields)
-                idle_ticks = fields[3] + (fields[4] if len(fields) > 4 else 0.0)
+                sys_ticks = sum(float(x) for x in c_line.split()[1:8])
                 if self._prev_proc_ticks is not None and self._prev_sys_ticks is not None:
                     d_proc = proc_ticks - self._prev_proc_ticks
                     d_sys = sys_ticks - self._prev_sys_ticks
-                    d_idle = idle_ticks - (self._prev_sys_idle or idle_ticks)
                     if d_sys > 0:
                         per_core = d_sys / float(self._ncpu)
                         usage = max(0.01, min(100.0, (d_proc / max(1.0, per_core)) * 100.0))
                         self._last_cpu = round(usage, 2)
-                        sys_busy = max(0.0, min(100.0, ((d_sys - d_idle) / d_sys) * 100.0))
-                        self.sys_cpu_pct = round(sys_busy, 1)
                 self._prev_proc_ticks = proc_ticks
                 self._prev_sys_ticks = sys_ticks
-                self._prev_sys_idle = idle_ticks
         except Exception:
             pass
 
@@ -1200,12 +1042,8 @@ class SystemMonitor:
 
 
 # ==============================================================================
-# ATOMIC FILE, UNIFIED MACHINE HWID & ANTI-LAG / ANTI-CRASH TUNING
+# ATOMIC FILE, ROOT OOM SHIELD & SYSTEM HELPERS
 # ==============================================================================
-_PKG_UID_CACHE = {}
-_PROTECTED_PIDS = set()
-
-
 def ensure_dirs():
     try:
         os.makedirs(BASE_DIR, exist_ok=True)
@@ -1237,8 +1075,6 @@ def load_json(path, default):
         if isinstance(default, dict) and isinstance(data, dict):
             merged = dict(default)
             merged.update(data)
-            if merged.get("unified_hwid", True):
-                merged["change_acc_face_id"] = False
             return merged
         return data
     except Exception:
@@ -1267,247 +1103,8 @@ def is_root():
         return False
 
 
-def normalize_hwid_hex(raw_val):
-    cleaned = re.sub(r"[^0-9a-fA-F]", "", (raw_val or "").strip()).lower()
-    if len(cleaned) >= 16:
-        return cleaned[:16]
-    return ""
-
-
-def get_or_init_machine_hwid(cfg):
-    """Returns ONE stable 16-char hex HWID persisted in config.json for the entire device."""
-    existing = normalize_hwid_hex(cfg.get("machine_hwid", ""))
-    if existing:
-        if cfg.get("machine_hwid") != existing:
-            cfg["machine_hwid"] = existing
-            atomic_write_json(CONFIG_PATH, cfg)
-        return existing
-
-    _, cur_aid, _ = run_cmd(["settings", "get", "secure", "android_id"], timeout=4)
-    cand = normalize_hwid_hex(cur_aid)
-    if not cand or cand == "0000000000000000":
-        seed_parts = []
-        for prop in ("ro.serialno", "ro.boot.serialno", "ro.product.model", "ro.build.fingerprint"):
-            _, pv, _ = run_cmd(["getprop", prop], timeout=3)
-            if pv:
-                seed_parts.append(pv)
-        if seed_parts:
-            cand = hashlib.sha256("|".join(seed_parts).encode("utf-8")).hexdigest()[:16]
-        else:
-            cand = "".join(random.choices("0123456789abcdef", k=16))
-
-    cfg["machine_hwid"] = cand
-    atomic_write_json(CONFIG_PATH, cfg)
-    return cand
-
-
-def normalize_full_hwid(raw_val):
-    s = re.sub(r"\s+", "", (raw_val or "").strip())
-    if 8 <= len(s) <= 256:
-        return s
-    return ""
-
-
-def get_all_bridge_roots(known_pkgs=None):
-    roots = []
-    for sroot in STORAGE_ROOTS:
-        for ex in EXECUTOR_NAMES:
-            cand = os.path.join(sroot, ex, "Workspace", "oc_bridge")
-            if cand not in roots:
-                roots.append(cand)
-        for extra in glob.glob(f"{sroot}/*/Workspace/oc_bridge") + glob.glob(f"{sroot}/*/workspace/oc_bridge"):
-            if extra not in roots:
-                roots.append(extra)
-    pkgs = known_pkgs if known_pkgs is not None else get_installed_roblox_packages()
-    for p in pkgs:
-        ddir = get_pkg_data_dir(p)
-        for pkg_ws in glob.glob(f"{ddir}/files/*/Workspace/oc_bridge") + glob.glob(f"{ddir}/files/*/workspace/oc_bridge"):
-            if pkg_ws not in roots:
-                roots.append(pkg_ws)
-        for sroot in STORAGE_ROOTS:
-            for ext_ws in glob.glob(f"{sroot}/Android/data/{p}/files/*/Workspace/oc_bridge"):
-                if ext_ws not in roots:
-                    roots.append(ext_ws)
-    return roots
-
-
-def read_captured_real_hwid(cfg, known_pkgs=None):
-    """Reads true native gethwid() & GetClientId() captured by 00_xuantam_unified_hwid.lua."""
-    best_ts = -1
-    best_hwid = ""
-    best_cid = ""
-
-    for root in get_all_bridge_roots(known_pkgs):
-        if not os.path.isdir(root):
-            continue
-        rh_file = os.path.join(root, "real_hwid.json")
-        if os.path.isfile(rh_file):
-            try:
-                with open(rh_file, "r", encoding="utf-8") as f:
-                    obj = json.load(f)
-                if isinstance(obj, dict):
-                    nh = normalize_full_hwid(obj.get("native_hwid", ""))
-                    nc = re.sub(r"\s+", "", str(obj.get("native_client_id", "")).strip())
-                    ts = int(obj.get("ts", 0))
-                    if nh and ts >= best_ts:
-                        best_ts = ts
-                        best_hwid = nh
-                        best_cid = nc
-            except Exception:
-                pass
-        try:
-            for sub in os.listdir(root):
-                hb_file = os.path.join(root, sub, "heartbeat.json")
-                if not os.path.isfile(hb_file):
-                    continue
-                try:
-                    with open(hb_file, "r", encoding="utf-8") as f:
-                        obj = json.load(f)
-                    if isinstance(obj, dict):
-                        nh = normalize_full_hwid(obj.get("native_hwid", ""))
-                        nc = re.sub(r"\s+", "", str(obj.get("native_client_id", "")).strip())
-                        ts = int(obj.get("ts", 0))
-                        if nh and ts >= best_ts:
-                            best_ts = ts
-                            best_hwid = nh
-                            best_cid = nc
-                except Exception:
-                    continue
-        except Exception:
-            continue
-
-    changed = False
-    if best_hwid and cfg.get("real_machine_hwid") != best_hwid:
-        cfg["real_machine_hwid"] = best_hwid
-        changed = True
-    if best_cid and cfg.get("real_client_id") != best_cid:
-        cfg["real_client_id"] = best_cid
-        changed = True
-    if changed:
-        atomic_write_json(CONFIG_PATH, cfg)
-
-    return cfg.get("real_machine_hwid", ""), cfg.get("real_client_id", "")
-
-
-def _rewrite_ssaid_xml_text(xml_text, target_pkgs, hwid_16):
-    try:
-        root = ET.fromstring(xml_text)
-    except Exception:
-        return xml_text, 0
-
-    updated = 0
-    seen_pkgs = set()
-    max_id = 0
-
-    for elem in root.findall("setting"):
-        sid = elem.get("id", "")
-        if sid.isdigit():
-            max_id = max(max_id, int(sid))
-        pkg = elem.get("package", "")
-        if pkg in target_pkgs:
-            seen_pkgs.add(pkg)
-            if elem.get("value") != hwid_16 or elem.get("defaultValue") != hwid_16:
-                elem.set("value", hwid_16)
-                elem.set("defaultValue", hwid_16)
-                updated += 1
-
-    for pkg in sorted(target_pkgs):
-        if pkg not in seen_pkgs:
-            max_id += 1
-            new_el = ET.SubElement(root, "setting")
-            new_el.set("id", str(max_id))
-            new_el.set("name", "userkey")
-            new_el.set("value", hwid_16)
-            new_el.set("package", pkg)
-            new_el.set("defaultValue", hwid_16)
-            new_el.set("defaultSysSet", "false")
-            new_el.set("tag", "null")
-            updated += 1
-
-    if updated == 0:
-        return xml_text, 0
-
-    out_xml = '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\' ?>\n' + ET.tostring(root, encoding="unicode")
-    return out_xml, updated
-
-
-def sync_unified_android_id(cfg, pkgs=None):
-    """Synchronizes ONE unified machine HWID across global android_id & per-package SSAID."""
-    hwid_16 = get_or_init_machine_hwid(cfg)
-    if not is_root():
-        return hwid_16, 0
-
-    run_cmd(["settings", "put", "secure", "android_id", hwid_16], timeout=4)
-
-    target_pkgs = set(pkgs or get_installed_roblox_packages())
-    total_updated = 0
-
-    ssaid_files = sorted(glob.glob("/data/system/users/*/settings_ssaid.xml"))
-    if not ssaid_files and os.path.isfile("/data/system/users/0/settings_ssaid.xml"):
-        ssaid_files = ["/data/system/users/0/settings_ssaid.xml"]
-
-    for sfile in ssaid_files:
-        try:
-            with open(sfile, "rb") as f:
-                raw = f.read()
-            if not raw:
-                continue
-
-            bak_file = sfile + ".xuantam_bak"
-            if not os.path.exists(bak_file):
-                try:
-                    shutil.copy2(sfile, bak_file)
-                except Exception:
-                    pass
-
-            is_abx = raw.startswith(b"ABX\x00")
-            if is_abx:
-                if not (os.path.exists("/system/bin/abx2xml") and os.path.exists("/system/bin/xml2abx")):
-                    continue
-                tmp_xml = os.path.join(BASE_DIR, "tmp_ssaid.xml")
-                tmp_abx = os.path.join(BASE_DIR, "tmp_ssaid.abx")
-                rc1, _, _ = run_cmd(["/system/bin/abx2xml", sfile, tmp_xml], timeout=6)
-                if rc1 != 0 or not os.path.isfile(tmp_xml):
-                    continue
-                with open(tmp_xml, "r", encoding="utf-8", errors="ignore") as rf:
-                    xml_str = rf.read()
-                new_xml, cnt = _rewrite_ssaid_xml_text(xml_str, target_pkgs, hwid_16)
-                if cnt > 0:
-                    with open(tmp_xml, "w", encoding="utf-8") as wf:
-                        wf.write(new_xml)
-                    rc2, _, _ = run_cmd(["/system/bin/xml2abx", tmp_xml, tmp_abx], timeout=6)
-                    if rc2 == 0 and os.path.isfile(tmp_abx):
-                        os.replace(tmp_abx, sfile)
-                        os.chown(sfile, 1000, 1000)
-                        os.chmod(sfile, 0o600)
-                        run_cmd(["restorecon", sfile], timeout=4)
-                        total_updated += cnt
-                for tf in (tmp_xml, tmp_abx):
-                    if os.path.exists(tf):
-                        try:
-                            os.remove(tf)
-                        except Exception:
-                            pass
-            else:
-                xml_str = raw.decode("utf-8", errors="ignore")
-                new_xml, cnt = _rewrite_ssaid_xml_text(xml_str, target_pkgs, hwid_16)
-                if cnt > 0:
-                    tmp_out = sfile + ".tmp"
-                    with open(tmp_out, "w", encoding="utf-8") as wf:
-                        wf.write(new_xml)
-                    os.replace(tmp_out, sfile)
-                    os.chown(sfile, 1000, 1000)
-                    os.chmod(sfile, 0o600)
-                    run_cmd(["restorecon", sfile], timeout=4)
-                    total_updated += cnt
-        except Exception:
-            continue
-
-    return hwid_16, total_updated
-
-
 def protect_termux_from_oom():
-    """Prevents Android LMKD & Phantom Process Killer from crashing Termux & tunes VM/UI responsiveness."""
+    """Prevents Android LMKD & Phantom Process Killer from crashing Termux & this tool."""
     if not is_root():
         return
     for pid_str in [str(os.getpid()), str(os.getppid())]:
@@ -1533,22 +1130,6 @@ def protect_termux_from_oom():
 
     run_cmd(["settings", "put", "global", "settings_enable_monitor_phantom_procs", "false"], timeout=4)
     run_cmd(["device_config", "put", "activity_manager", "max_phantom_processes", "2147483647"], timeout=4)
-    run_cmd(["device_config", "put", "activity_manager", "max_cached_processes", "64"], timeout=4)
-    run_cmd(["settings", "put", "global", "activity_manager_constants", "max_cached_processes=64"], timeout=4)
-
-    run_cmd(["settings", "put", "global", "window_animation_scale", "0"], timeout=3)
-    run_cmd(["settings", "put", "global", "transition_animation_scale", "0"], timeout=3)
-    run_cmd(["settings", "put", "global", "animator_duration_scale", "0"], timeout=3)
-    for vm_path, vm_val in (
-        ("/proc/sys/vm/swappiness", "100"),
-        ("/proc/sys/vm/vfs_cache_pressure", "200"),
-    ):
-        try:
-            if os.path.exists(vm_path):
-                with open(vm_path, "w") as f:
-                    f.write(vm_val)
-        except Exception:
-            pass
 
     try:
         with open("/sys/power/wake_lock", "w") as f:
@@ -1557,78 +1138,20 @@ def protect_termux_from_oom():
         pass
 
 
-def tune_android_for_multi_tab(pkgs):
-    if not is_root() or not pkgs:
+def shield_running_roblox_pids(pids_dict):
+    """Lowers oom_score_adj on already-running Roblox tabs so Android LMKD doesn't kill Tab 1 when Tab 8 launches."""
+    if not is_root() or not pids_dict:
         return
-    for p in pkgs:
-        run_cmd(["dumpsys", "deviceidle", "whitelist", f"+{p}"], timeout=4)
-        run_cmd(["cmd", "appops", "set", p, "RUN_IN_BACKGROUND", "allow"], timeout=4)
-        run_cmd(["cmd", "appops", "set", p, "RUN_ANY_IN_BACKGROUND", "allow"], timeout=4)
-
-
-def scan_and_protect_roblox_pids(known_pkgs=None):
-    global _PROTECTED_PIDS
-    running = {}
-    known_list = list(known_pkgs) if known_pkgs else []
-    known_set = set(known_list)
-    uid_to_pkg = {}
-    for p in known_list:
-        uid, _ = get_pkg_uid_gid(p)
-        if uid is not None and uid >= 10000:
-            uid_to_pkg[uid] = p
-
-    can_write_oom = is_root()
-    live_pid_ints = set()
-
-    try:
-        for pid_str in os.listdir("/proc"):
-            if not pid_str.isdigit():
-                continue
-            pid_int = int(pid_str)
-            live_pid_ints.add(pid_int)
-            matched_pkg = None
-            is_main_proc = False
-
-            try:
-                with open(f"/proc/{pid_str}/cmdline", "rb") as f:
-                    raw = f.read().replace(b"\x00", b"").decode("utf-8", errors="ignore").strip()
-                if raw:
-                    base_pkg = raw.split(":")[0]
-                    low = base_pkg.lower()
-                    if base_pkg in known_set or any(k in low for k in ("roblox", "rblx", "robiox", "noka")):
-                        matched_pkg = base_pkg
-                        is_main_proc = (":" not in raw)
-
-                if not matched_pkg and uid_to_pkg:
-                    st = os.stat(f"/proc/{pid_str}")
-                    matched_pkg = uid_to_pkg.get(st.st_uid)
-
-                if matched_pkg:
-                    if is_main_proc or matched_pkg not in running:
-                        running[matched_pkg] = pid_int
-                    if can_write_oom and pid_int not in _PROTECTED_PIDS:
-                        try:
-                            with open(f"/proc/{pid_str}/oom_score_adj", "w") as f:
-                                f.write("-800")
-                            _PROTECTED_PIDS.add(pid_int)
-                        except Exception:
-                            pass
-            except Exception:
-                continue
-    except Exception:
-        pass
-
-    if _PROTECTED_PIDS:
-        _PROTECTED_PIDS.intersection_update(live_pid_ints)
-
-    return running
-
-
-def get_running_pids(known_pkgs=None):
-    return scan_and_protect_roblox_pids(known_pkgs)
+    for _, pid in pids_dict.items():
+        try:
+            with open(f"/proc/{pid}/oom_score_adj", "w") as f:
+                f.write("-300")
+        except Exception:
+            pass
 
 
 def relieve_system_memory():
+    """Safely drops Linux page/dentry caches under high RAM pressure without killing apps."""
     if not is_root():
         return
     try:
@@ -1637,6 +1160,24 @@ def relieve_system_memory():
             f.write("1")
     except Exception:
         pass
+
+
+def clear_package_transient_cache(pkg):
+    """Clears volatile shader/GPU/WebView caches of a crashed package so it doesn't crash-loop on relaunch."""
+    data_dir = get_pkg_data_dir(pkg)
+    for sub in [
+        "cache",
+        "code_cache",
+        "app_webview/Default/GPUCache",
+        "app_webview/Default/Code Cache",
+        "app_webview/Default/DawnCache",
+    ]:
+        cpath = f"{data_dir}/{sub}"
+        if os.path.isdir(cpath):
+            try:
+                shutil.rmtree(cpath, ignore_errors=True)
+            except Exception:
+                pass
 
 
 def clear_screen():
@@ -1655,7 +1196,7 @@ def mask_name(name, enabled=True):
 
 
 # ==============================================================================
-# AUTOEXECUTE SELF-HEALING AUDITOR & MULTI-PATH LUA DEPLOYER
+# AUTOEXECUTE SELF-HEALING AUDITOR & MULTI-PATH LUA DEPLOYER (DELTA + NOKA)
 # ==============================================================================
 STORAGE_ROOTS = [
     "/storage/emulated/0",
@@ -1664,7 +1205,8 @@ STORAGE_ROOTS = [
 ]
 
 EXECUTOR_NAMES = [
-    "Delta", "delta", "Noka", "noka", "Codex", "codex", "Fluxus", "fluxus",
+    "Delta", "delta", "Noka", "noka", "NokaDelta", "Noka Delta", "NokaPremium",
+    "Codex", "codex", "Fluxus", "fluxus",
     "Arceus X", "ArceusX", "Hydrogen", "Krnl", "VegaX", "Ronix", "Cryptic"
 ]
 
@@ -1675,6 +1217,7 @@ _CACHED_BRIDGE_TS = 0.0
 
 
 def _discover_autoexecute_dirs(known_pkgs=None):
+    """Finds EVERY possible executor Autoexecute/autoexec folder on shared & app-private storage (Delta + Noka)."""
     found = []
 
     def _add(path):
@@ -1719,25 +1262,27 @@ def _discover_autoexecute_dirs(known_pkgs=None):
                 f"{ddir}/files/*/Autoexecute",
                 f"{ddir}/files/*/autoexec",
                 f"{ddir}/files/Delta/Autoexecute",
+                f"{ddir}/files/Noka/Autoexecute",
                 f"{ddir}/app_delta/Autoexecute",
             ):
                 for hit in glob.glob(pat):
                     _add(hit)
+            for ex_sub in ("Delta", "Noka"):
+                if os.path.isdir(f"{ddir}/files/{ex_sub}"):
+                    _add(f"{ddir}/files/{ex_sub}/Autoexecute")
             for sroot in STORAGE_ROOTS:
                 ext_pkg = f"{sroot}/Android/data/{p}/files"
                 if os.path.isdir(ext_pkg):
                     for hit in glob.glob(f"{ext_pkg}/*/Autoexecute") + glob.glob(f"{ext_pkg}/*/autoexec"):
                         _add(hit)
+                    for ex_sub in ("Delta", "Noka"):
+                        if os.path.isdir(f"{ext_pkg}/{ex_sub}"):
+                            _add(f"{ext_pkg}/{ex_sub}/Autoexecute")
 
     return found
 
 
-def verify_and_repair_autoexecute(cfg, known_pkgs=None, force_rewrite=False):
-    scripts_map = build_lua_scripts_map(cfg)
-    managed_names = set(scripts_map.keys()) | {"00_xuantam_unified_hwid.lua", "xuantam_unified_hwid.lua"}
-    unified_on = bool(cfg.get("unified_hwid", True))
-    guard_header = build_hwid_guard_lua(cfg) if unified_on else ""
-
+def verify_and_repair_autoexecute(known_pkgs=None, force_rewrite=False):
     target_dirs = _discover_autoexecute_dirs(known_pkgs)
     dirs_checked = 0
     files_repaired = 0
@@ -1773,28 +1318,7 @@ def verify_and_repair_autoexecute(cfg, known_pkgs=None, force_rewrite=False):
             continue
         dirs_checked += 1
 
-        legacy_hwid_lua = os.path.join(d, "xuantam_unified_hwid.lua")
-        if os.path.isfile(legacy_hwid_lua):
-            try:
-                os.remove(legacy_hwid_lua)
-            except Exception:
-                pass
-        if not unified_on:
-            old_hwid_lua = os.path.join(d, "00_xuantam_unified_hwid.lua")
-            if os.path.isfile(old_hwid_lua):
-                try:
-                    os.remove(old_hwid_lua)
-                except Exception:
-                    pass
-
-        ordered_items = []
-        if "00_xuantam_unified_hwid.lua" in scripts_map:
-            ordered_items.append(("00_xuantam_unified_hwid.lua", scripts_map["00_xuantam_unified_hwid.lua"]))
-        for fname, content in scripts_map.items():
-            if fname != "00_xuantam_unified_hwid.lua":
-                ordered_items.append((fname, content))
-
-        for fname, content in ordered_items:
+        for fname, content in LUA_SCRIPTS_MAP.items():
             fpath = os.path.join(d, fname)
             need_write = force_rewrite
             if not need_write:
@@ -1832,41 +1356,16 @@ def verify_and_repair_autoexecute(cfg, known_pkgs=None, force_rewrite=False):
             else:
                 files_ok += 1
 
-        try:
-            for entry in os.listdir(d):
-                if entry in managed_names or entry.endswith(".tmp"):
-                    continue
-                if not entry.lower().endswith((".lua", ".txt")):
-                    continue
-                upath = os.path.join(d, entry)
-                if not os.path.isfile(upath):
-                    continue
-                try:
-                    with open(upath, "r", encoding="utf-8", errors="ignore") as rf:
-                        orig_txt = rf.read()
-                    clean_body = _strip_existing_hwid_guard(orig_txt)
-                    desired_txt = (guard_header + "\n" + clean_body) if unified_on else clean_body
-                    if orig_txt != desired_txt:
-                        tmp_u = upath + ".tmp"
-                        with open(tmp_u, "w", encoding="utf-8") as wf:
-                            wf.write(desired_txt)
-                        os.replace(tmp_u, upath)
-                        if media_uid is not None and media_gid is not None:
-                            try:
-                                os.chown(upath, media_uid, media_gid)
-                                os.chmod(upath, 0o666)
-                            except Exception:
-                                pass
-                        files_repaired += 1
-                except Exception:
-                    continue
-        except Exception:
-            pass
-
     return dirs_checked, files_repaired, files_ok
 
 
+def deploy_lua_scripts(known_pkgs=None):
+    _, repaired, ok = verify_and_repair_autoexecute(known_pkgs=known_pkgs, force_rewrite=True)
+    return repaired + ok
+
+
 def read_all_heartbeats(known_pkgs=None):
+    """Targeted O(1) heartbeat reader across shared & app-private Workspace/oc_bridge (Delta + Noka)."""
     global _CACHED_BRIDGE_ROOTS, _CACHED_BRIDGE_TS
     now = time.time()
 
@@ -1926,10 +1425,10 @@ def read_all_heartbeats(known_pkgs=None):
 
 
 # ==============================================================================
-# ANDROID PACKAGE, PROCESS, COOKIE & ACCOUNT HELPERS
+# ANDROID PACKAGE, PROCESS, COOKIE & ACCOUNT HELPERS (NOKA PREMIUM + CLONES)
 # ==============================================================================
 KNOWN_EXECUTOR_CLONE_HINTS = (
-    "roblox", "rblx", "robiox", "delta", "noka", "codex", "fluxus", "arceus",
+    "roblox", "rblx", "robiox", "delta", "codex", "fluxus", "arceus",
     "krnl", "hydrogen", "vegax", "trigon", "evon", "cryptic", "ronix",
     "alysse", "appleware"
 )
@@ -1938,6 +1437,25 @@ SYSTEM_PKG_PREFIXES = (
     "com.android.", "com.google.", "android", "com.redfinger.",
     "com.termux", "com.qualcomm.", "com.sec.", "com.miui.",
     "com.huawei.", "com.oppo.", "com.vivo.", "org.lineageos."
+)
+
+# Binary AndroidManifest.xml UTF-16LE and UTF-8 signatures unique to Roblox client APKs
+_ROBLOX_MANIFEST_SIGS = (
+    b"com.roblox.client",
+    b"ActivityProtocolLaunch",
+    "com.roblox.client".encode("utf-16le"),
+    "ActivityProtocolLaunch".encode("utf-16le"),
+)
+
+_ENGINE_SO_HINTS = (
+    "libroblox.so",
+    "libdelta",
+    "libcodex",
+    "libfluxus",
+    "libarceus",
+    "libhydrogen",
+    "libronix",
+    "libcryptic",
 )
 
 
@@ -1971,7 +1489,52 @@ def get_pkg_user_id(pkg):
     return "0"
 
 
+def _read_packages_xml_codepaths():
+    """Parses /data/system/packages.xml (if plaintext XML) to map pkg -> codePath directly."""
+    mapping = {}
+    xml_path = "/data/system/packages.xml"
+    if not os.path.isfile(xml_path):
+        return mapping
+    try:
+        with open(xml_path, "rb") as f:
+            head = f.read(16)
+            if head.startswith(b"ABX"):  # Android 12+ binary XML
+                return mapping
+            f.seek(0)
+            txt = f.read().decode("utf-8", errors="ignore")
+        for m in re.finditer(r'<package\b([^>]+)>', txt):
+            attrs = m.group(1)
+            mn = re.search(r'\bname="([^"]+)"', attrs)
+            mc = re.search(r'\bcodePath="([^"]+)"', attrs)
+            if mn and mc:
+                mapping[mn.group(1)] = mc.group(1)
+    except Exception:
+        pass
+    return mapping
+
+
+def _index_data_app_dirs():
+    """Scans /data/app/ (both Android 10 flat and Android 11+ /data/app/~~hash/pkg-hash) to map pkg -> dir."""
+    idx = {}
+    for pattern in ("/data/app/*", "/data/app/*/*"):
+        for d in glob.glob(pattern):
+            if not os.path.isdir(d):
+                continue
+            bname = os.path.basename(d)
+            if bname.startswith("~~") or bname.startswith("vmdl"):
+                continue
+            pkg_part = bname.split("-", 1)[0].strip()
+            if "." in pkg_part and pkg_part not in idx:
+                idx[pkg_part] = d
+    return idx
+
+
 def _apk_has_roblox_engine(apk_or_dir):
+    """
+    Inspects base.apk, split_*.apk, lib/*/, assets/ExtraContent, and AndroidManifest.xml
+    so in-app Noka clones (Noka PREMIUM 1..8) are detected even when split APKs or
+    custom package names are used, while excluding the Noka installer app itself.
+    """
     if not apk_or_dir:
         return False
     check_dirs = []
@@ -1983,25 +1546,42 @@ def _apk_has_roblox_engine(apk_or_dir):
         check_dirs.append(apk_or_dir)
 
     for d in check_dirs:
-        for lib_hit in glob.glob(os.path.join(d, "lib", "*", "libroblox.so")):
-            if os.path.exists(lib_hit):
+        for lib_hit in glob.glob(os.path.join(d, "lib", "*", "*.so")):
+            low_so = os.path.basename(lib_hit).lower()
+            if any(h in low_so for h in _ENGINE_SO_HINTS):
                 return True
-        for zf in glob.glob(os.path.join(d, "*.apk")):
+        for zf in sorted(glob.glob(os.path.join(d, "*.apk"))):
             if zf not in apk_files:
                 apk_files.append(zf)
 
-    for zpath in apk_files[:4]:
+    for zpath in apk_files[:6]:
         try:
             with zipfile.ZipFile(zpath, "r") as zf:
-                for entry in zf.namelist():
-                    if entry.endswith("libroblox.so") or "com/roblox/client" in entry:
+                names = zf.namelist()
+                for entry in names:
+                    low_e = entry.lower()
+                    if any(h in low_e for h in _ENGINE_SO_HINTS):
                         return True
+                    if (
+                        entry.startswith("assets/ExtraContent/")
+                        or entry.startswith("assets/PlatformContent/")
+                        or entry.startswith("assets/content/fonts/")
+                    ):
+                        return True
+                if "AndroidManifest.xml" in names:
+                    try:
+                        with zf.open("AndroidManifest.xml") as mf:
+                            manifest_bytes = mf.read(131072)
+                        if any(sig in manifest_bytes for sig in _ROBLOX_MANIFEST_SIGS):
+                            return True
+                    except Exception:
+                        pass
         except Exception:
             continue
     return False
 
 
-def _is_roblox_clone_pkg(pkg, apk_path=""):
+def _is_roblox_clone_pkg(pkg, apk_path="", app_dir_index=None):
     low = pkg.lower()
     if low.startswith(SYSTEM_PKG_PREFIXES):
         return False
@@ -2009,12 +1589,19 @@ def _is_roblox_clone_pkg(pkg, apk_path=""):
         return True
 
     data_dir = get_pkg_data_dir(pkg)
-    for lib_hit in glob.glob(f"{data_dir}/lib/*/libroblox.so"):
-        if os.path.exists(lib_hit):
+    for lib_hit in glob.glob(f"{data_dir}/lib/*/*.so"):
+        if any(h in os.path.basename(lib_hit).lower() for h in _ENGINE_SO_HINTS):
             return True
+
+    if os.path.isfile(f"{data_dir}/shared_prefs/com.roblox.client_preferences.xml") or os.path.isdir(f"{data_dir}/files/rbx"):
+        return True
 
     if apk_path and _apk_has_roblox_engine(apk_path):
         return True
+
+    if app_dir_index and pkg in app_dir_index:
+        if _apk_has_roblox_engine(app_dir_index[pkg]):
+            return True
 
     for app_hit in (
         glob.glob(f"/data/app/*{pkg}*")
@@ -2038,15 +1625,24 @@ def is_package_actually_installed(pkg, live_installed_set=None):
             return False
         except Exception:
             pass
-    pm_bin = "/system/bin/pm" if os.path.exists("/system/bin/pm") else "pm"
-    rc, out, _ = run_cmd([pm_bin, "path", pkg], timeout=5)
-    return rc == 0 and "package:" in out
+    for cmd in (
+        ["/system/bin/pm", "path", pkg],
+        ["su", "2000", "-c", f"pm path {pkg}"],
+    ):
+        rc, out, _ = run_cmd(cmd, timeout=5)
+        if rc == 0 and "package:" in out:
+            return True
+    return False
 
 
 def get_installed_roblox_packages():
+    """Detects official Roblox and ALL live installed clones (including Noka PREMIUM 1..8+ installed inside Noka)."""
     ensure_system_path()
     pkgs = set()
-    pkg_apk_map = {}
+    pkg_apk_map = _read_packages_xml_codepaths()
+    app_dir_index = _index_data_app_dirs()
+    for k, v in app_dir_index.items():
+        pkg_apk_map.setdefault(k, v)
     registered_pkgs = set()
 
     pkg_list_file = "/data/system/packages.list"
@@ -2060,15 +1656,15 @@ def get_installed_roblox_packages():
                         p_name = parts[0].strip()
                         d_path = parts[3].strip()
                         registered_pkgs.add(p_name)
-                        apk_guess = ""
+                        apk_guess = pkg_apk_map.get(p_name, "")
                         for tok in parts[4:]:
                             if tok.startswith("/data/app/") or tok.endswith(".apk"):
                                 apk_guess = tok
                                 break
-                        if p_name:
+                        if p_name and apk_guess:
                             pkg_apk_map[p_name] = apk_guess
                         if d_path and os.path.isdir(d_path):
-                            if _is_roblox_clone_pkg(p_name, apk_guess):
+                            if _is_roblox_clone_pkg(p_name, apk_guess, app_dir_index):
                                 pkgs.add(p_name)
         except Exception:
             has_pkg_list = False
@@ -2086,7 +1682,7 @@ def get_installed_roblox_packages():
                 for entry in os.listdir(root):
                     if has_pkg_list and entry not in registered_pkgs:
                         continue
-                    if entry not in pkgs and _is_roblox_clone_pkg(entry, pkg_apk_map.get(entry, "")):
+                    if entry not in pkgs and _is_roblox_clone_pkg(entry, pkg_apk_map.get(entry, ""), app_dir_index):
                         pkgs.add(entry)
         except Exception:
             pass
@@ -2094,9 +1690,11 @@ def get_installed_roblox_packages():
     if not pkgs:
         pm_cmds = [
             ["/system/bin/pm", "list", "packages", "-f"],
+            ["su", "2000", "-c", "pm list packages -f"],
             ["pm", "list", "packages", "-f"],
             ["/system/bin/cmd", "package", "list", "packages", "-f"],
             ["/system/bin/pm", "list", "packages", "--user", "all", "-f"],
+            ["su", "2000", "-c", "pm list packages --user all -f"],
         ]
         for cmd in pm_cmds:
             rc, out, _ = run_cmd(cmd, timeout=10)
@@ -2113,7 +1711,7 @@ def get_installed_roblox_packages():
                     if "=" in body:
                         apk_path, pkg_name = body.rsplit("=", 1)
                     pkg_name = pkg_name.strip()
-                    if pkg_name and pkg_name not in pkgs and _is_roblox_clone_pkg(pkg_name, apk_path):
+                    if pkg_name and pkg_name not in pkgs and _is_roblox_clone_pkg(pkg_name, apk_path, app_dir_index):
                         pkgs.add(pkg_name)
                 if found_any_line and pkgs:
                     break
@@ -2131,7 +1729,6 @@ def sync_package_map(cfg, pkg_map, allow_auto_add=True):
     for p in list(pkg_map.keys()):
         if p not in live_set:
             del pkg_map[p]
-            _PKG_UID_CACHE.pop(p, None)
             removed.append(p)
             changed = True
 
@@ -2158,6 +1755,43 @@ def sync_package_map(cfg, pkg_map, allow_auto_add=True):
     return pkg_map, removed, added
 
 
+def get_running_pids(known_pkgs=None):
+    """Detects live Roblox processes safely without confusing Android WebView/service helpers."""
+    running = {}
+    known_set = set(known_pkgs) if known_pkgs else set()
+    try:
+        for pid_str in os.listdir("/proc"):
+            if not pid_str.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid_str}/cmdline", "rb") as f:
+                    raw = f.read().replace(b"\x00", b"").decode("utf-8", errors="ignore").strip()
+                if not raw:
+                    continue
+                base_pkg = raw.split(":")[0]
+                low = base_pkg.lower()
+                if base_pkg in known_set or any(k in low for k in ("roblox", "rblx", "robiox")):
+                    if ":" not in raw:
+                        running[base_pkg] = int(pid_str)
+                    elif base_pkg not in running:
+                        running[base_pkg] = int(pid_str)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return running
+
+
+def _wait_for_pkg_pid(pkg, timeout_sec=8.0):
+    """Polls /proc for up to timeout_sec so slow zygote forks don't get flooded with duplicate intents."""
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if pkg in get_running_pids([pkg]):
+            return True
+        time.sleep(0.5)
+    return pkg in get_running_pids([pkg])
+
+
 def extract_account_info(pkg):
     username = "Unknown"
     user_id = ""
@@ -2171,7 +1805,7 @@ def extract_account_info(pkg):
             with open(path, "r", encoding="utf-8", errors="ignore") as f:
                 txt = f.read(65536)
             if not user_id:
-                m_id = re.search(r'(?:UserId|userId|user_id|userid|RobloxUserId)["\'>:=\s]+(\d{5,15})', txt)
+                m_id = re.search(r'(?:UserId|userId|user_id)["\'>:=\s]+(\d{5,15})', txt)
                 if m_id:
                     user_id = m_id.group(1)
             if username == "Unknown":
@@ -2186,14 +1820,9 @@ def extract_account_info(pkg):
 
 
 def get_pkg_uid_gid(pkg):
-    cached = _PKG_UID_CACHE.get(pkg)
-    if cached is not None:
-        return cached
     try:
         st = os.stat(get_pkg_data_dir(pkg))
-        res = (st.st_uid, st.st_gid)
-        _PKG_UID_CACHE[pkg] = res
-        return res
+        return st.st_uid, st.st_gid
     except Exception:
         return None, None
 
@@ -2211,15 +1840,14 @@ def fix_pkg_permissions(pkg, target_path):
 
 def parse_server_target(raw_input, default_place_id=PS99_PLACE_ID):
     s = (raw_input or "").strip()
-    pid_fallback = default_place_id or PS99_PLACE_ID
     if not s:
-        return pid_fallback, f"roblox://placeId={pid_fallback}", f"Pet Sim 99 ({pid_fallback})"
+        return default_place_id, f"roblox://placeId={default_place_id}", f"Pet Sim 99 ({default_place_id})"
 
     if s.isdigit():
         return s, f"roblox://placeId={s}", f"PlaceID ({s})"
 
     m_place = re.search(r'/games/(\d+)', s) or re.search(r'placeId=(\d+)', s, re.I)
-    place_id = m_place.group(1) if m_place else pid_fallback
+    place_id = m_place.group(1) if m_place else default_place_id
 
     m_code = re.search(r'(?:privateServerLinkCode|linkCode)=([A-Za-z0-9_-]+)', s, re.I)
     if m_code:
@@ -2232,7 +1860,7 @@ def parse_server_target(raw_input, default_place_id=PS99_PLACE_ID):
     if s.startswith("roblox://"):
         return place_id, s, s[:28]
 
-    return pid_fallback, f"roblox://placeId={pid_fallback}", f"Pet Sim 99 ({pid_fallback})"
+    return default_place_id, f"roblox://placeId={default_place_id}", f"Pet Sim 99 ({default_place_id})"
 
 
 def _resolve_launcher_component(pkg, user_id="0"):
@@ -2246,36 +1874,22 @@ def _resolve_launcher_component(pkg, user_id="0"):
     return ""
 
 
-def _wait_until_pkg_alive(pkg, timeout_sec=5.0):
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        pids = scan_and_protect_roblox_pids([pkg])
-        if pkg in pids:
-            return True
-        time.sleep(0.5)
-    return False
-
-
-def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, unified_hwid=True):
+def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False):
     ensure_system_path()
     if not is_package_actually_installed(pkg):
         return False
 
-    data_dir = get_pkg_data_dir(pkg)
+    if pkg in get_running_pids([pkg]):
+        return True
+
     user_id = get_pkg_user_id(pkg)
 
-    if change_face_id and not unified_hwid:
+    if change_face_id:
         new_aid = "".join(random.choices("0123456789abcdef", k=16))
         run_cmd(["settings", "put", "secure", "android_id", new_aid], timeout=5)
 
-    if bypass and pkg not in scan_and_protect_roblox_pids([pkg]):
-        for sub in ["cache", "code_cache", "app_webview/Default/GPUCache", "app_webview/Default/Code Cache"]:
-            cpath = f"{data_dir}/{sub}"
-            if os.path.isdir(cpath):
-                try:
-                    shutil.rmtree(cpath, ignore_errors=True)
-                except Exception:
-                    pass
+    if bypass:
+        clear_package_transient_cache(pkg)
 
     am_bin = "/system/bin/am" if os.path.exists("/system/bin/am") else "am"
     cmd1 = [
@@ -2284,12 +1898,12 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, u
         "-p", pkg,
         "-a", "android.intent.action.VIEW",
         "-d", launch_uri,
-        "--activity-single-top"
+        "-f", "0x10000000"
     ]
     rc, out, err = run_cmd(cmd1, timeout=10)
     combined = (out + " " + err).lower()
     if rc == 0 and "error:" not in combined and "unable to resolve" not in combined:
-        if _wait_until_pkg_alive(pkg, timeout_sec=5.0):
+        if _wait_for_pkg_pid(pkg, timeout_sec=8.0):
             return True
 
     for act in (
@@ -2297,18 +1911,24 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, u
         f"{pkg}/com.roblox.client.startup.ActivitySplash",
         f"{pkg}/com.roblox.client.ActivityNativeMain",
     ):
+        if pkg in get_running_pids([pkg]):
+            return True
         cmd2 = [
             am_bin, "start",
             "--user", user_id,
             "-n", act,
             "-a", "android.intent.action.VIEW",
-            "-d", launch_uri
+            "-d", launch_uri,
+            "-f", "0x10000000"
         ]
         rc2, out2, err2 = run_cmd(cmd2, timeout=8)
         comb2 = (out2 + " " + err2).lower()
         if rc2 == 0 and "error:" not in comb2 and "does not exist" not in comb2:
-            if _wait_until_pkg_alive(pkg, timeout_sec=5.0):
+            if _wait_for_pkg_pid(pkg, timeout_sec=6.0):
                 return True
+
+    if pkg in get_running_pids([pkg]):
+        return True
 
     comp = _resolve_launcher_component(pkg, user_id)
     if comp:
@@ -2316,11 +1936,10 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, u
     else:
         monkey_bin = "/system/bin/monkey" if os.path.exists("/system/bin/monkey") else "monkey"
         run_cmd([monkey_bin, "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8)
-
-    if _wait_until_pkg_alive(pkg, timeout_sec=4.5):
+    if _wait_for_pkg_pid(pkg, timeout_sec=5.0):
         run_cmd(cmd1, timeout=8)
         return True
-    return False
+    return pkg in get_running_pids([pkg])
 
 
 def force_stop_package(pkg):
@@ -2461,41 +2080,25 @@ def pull_next_unused_cookie(cfg):
 # ==============================================================================
 # TERMINAL UI RENDERING
 # ==============================================================================
-def print_header(cfg, cpu_pct=None, ram_pct=None, sys_ram=None, sys_cpu=None):
+def print_header(cfg, cpu_pct=None, ram_pct=None):
     print(ASCII_BANNER)
-    def _short_hw(s):
-        if not s:
-            return "Chua doc (Mo 1 tab)"
-        return f"{s[:10]}...{s[-6:]} ({len(s)}c)" if len(s) > 20 else s
-
-    if not cfg.get("unified_hwid", True):
-        hwid_disp = "Per-Clone (OFF)"
-    elif cfg.get("hwid_mode") == "synced" and cfg.get("synced_hwid"):
-        hwid_disp = f"SYNCED -> {_short_hw(cfg.get('synced_hwid'))}"
-    else:
-        hwid_disp = f"HOST -> {_short_hw(cfg.get('real_machine_hwid'))}"
-    face_id_on = bool(cfg.get("change_acc_face_id")) and not bool(cfg.get("unified_hwid", True))
-    eblans_on = bool(cfg.get("eblans_auto_rs", True)) and bool((cfg.get("eblans_token") or "").strip())
-    eblans_disp = f"Enable ({mask_discord_token(cfg.get('eblans_token'))})" if eblans_on else ("Chua co Token" if cfg.get("eblans_auto_rs", True) else "Disable")
-    print(f"{C_GREEN}Unified HWID Status : {C_CYAN}{hwid_disp}{C_RESET}")
-    print(f"{C_GREEN}Auto RS HWID Eblans : {C_YELLOW if eblans_on else C_RED}{eblans_disp}{C_RESET}")
+    print(f"{C_GREEN}Check executor method{C_RESET}")
     print(f"{C_GREEN}Change accounts: {C_YELLOW if cfg.get('change_accounts') else C_RED}{'Enable' if cfg.get('change_accounts') else 'Disable'}{C_RESET}")
     print(f"{C_GREEN}Change accounts custom: {C_YELLOW if cfg.get('change_accounts_custom') else C_RED}{'Enable' if cfg.get('change_accounts_custom') else 'Disable'}{C_RESET}")
-    print(f"{C_GREEN}Change acc face id: {C_YELLOW if face_id_on else C_RED}{'Enable' if face_id_on else 'Disable'}{C_RESET}")
+    print(f"{C_GREEN}Change acc face id: {C_YELLOW if cfg.get('change_acc_face_id') else C_RED}{'Enable' if cfg.get('change_acc_face_id') else 'Disable'}{C_RESET}")
     print(f"{C_GREEN}Change acc captcha lock: {C_YELLOW if cfg.get('change_acc_captcha_lock') else C_RED}{'Enable' if cfg.get('change_acc_captcha_lock') else 'Disable'}{C_RESET}")
     print(f"{C_GREEN}Check UI time: {C_WHITE}{cfg.get('check_ui_time', 180)}{C_RESET}")
     print(f"{C_GREEN}Auto block: {C_YELLOW if cfg.get('auto_block') else C_RED}{'Enable' if cfg.get('auto_block') else 'Disable'}{C_RESET}")
+    hwid_on = bool(cfg.get("auto_reset_hwid") and clean_discord_token(cfg.get("discord_token", "")))
+    print(f"{C_GREEN}Auto Reset HWID: {C_YELLOW if hwid_on else C_RED}{'Enable' if hwid_on else 'Disable'}{C_RESET}")
     if cpu_pct is not None and ram_pct is not None:
-        extra = ""
-        if sys_ram is not None and sys_cpu is not None:
-            extra = f" | SysCPU: {C_WHITE}{sys_cpu:.1f}%{C_DIM} | SysRAM: {C_WHITE}{sys_ram:.1f}%"
-        print(f"{C_DIM}          CPU: {C_WHITE}{cpu_pct:.2f}%{C_DIM} | RAM: {C_WHITE}{ram_pct:.1f}%{extra}{C_RESET}")
+        print(f"{C_DIM}          CPU: {C_WHITE}{cpu_pct:.2f}%{C_DIM} | RAM: {C_WHITE}{ram_pct:.1f}%{C_RESET}")
 
 
 def print_menu(cfg):
     clear_screen()
     print_header(cfg)
-    print(f"              {C_YELLOW}⚡ Xuantam Rejoin v5.2 Menu{C_RESET}")
+    print(f"              {C_YELLOW}⚡ Xuantam Rejoin Menu{C_RESET}")
     W1, W2 = 4, 48
     top = f"┌{'─'*W1}┬{'─'*W2}┐"
     mid = f"├{'─'*W1}┼{'─'*W2}┤"
@@ -2526,19 +2129,19 @@ def print_menu(cfg):
     row(9, "Fix login cookie (copy from existing package)")
     row(10, "Export cookies from packages")
     print(mid)
-    sec("— System & Unified HWID —")
-    row(11, "Set / Sync Unified Machine HWID (1 HWID all tabs)")
+    sec("— System —")
+    row(11, "Set Android ID")
     row(12, "Download APK from GoFile")
     print(mid)
     row(13, "⚙ Configuration", C_YELLOW)
     row(14, "Exit", C_RED)
-    row(15, "Auto RS HWID Eblans (Token & Discord Auto-RS)", C_CYAN)
+    row(15, "🔑 Auto Reset HWID (Discord + Token)", C_CYAN)
     print(bot)
-    print(f"{C_DIM}Default: PS99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | Crash-Safe Headless + Auto RS Eblans{C_RESET}")
+    print(f"{C_DIM}Default Game: Pet Simulator 99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | Noka + 10-Tab Guard ON{C_RESET}")
 
 
 # ==============================================================================
-# AUTO REJOIN ENGINE (CRASH-SAFE HEADLESS + OOM SHIELD + AUTO RS EBLANS)
+# AUTO REJOIN ENGINE (ZERO-COLLISION + 10-TAB BOOT SETTLE + AUTO HWID RESET)
 # ==============================================================================
 def _make_initial_tab_state(now, idx, stagger):
     return {
@@ -2549,6 +2152,7 @@ def _make_initial_tab_state(now, idx, stagger):
         "last_force_kill": now,
         "was_running": False,
         "session_hb_seen": False,
+        "session_world_ready": False,
         "last_seen_hb_ts": 0,
         "timeout_strikes": 0,
         "launch_fail_count": 0,
@@ -2572,35 +2176,20 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     except Exception:
         force_kill_min = 0
 
-    pkg_list = sorted(pkg_map.keys())
-    tune_android_for_multi_tab(pkg_list)
-
-    hwid_synced_cnt = 0
-    machine_hwid = get_or_init_machine_hwid(cfg)
-    if cfg.get("unified_hwid", True):
-        cfg["change_acc_face_id"] = False
-        machine_hwid, hwid_synced_cnt = sync_unified_android_id(cfg, pkg_list)
-
     dirs_ok, rep_init, ok_init = 0, 0, 0
     if cfg.get("auto_deploy_lua", True):
-        dirs_ok, rep_init, ok_init = verify_and_repair_autoexecute(cfg, pkg_list, force_rewrite=True)
+        dirs_ok, rep_init, ok_init = verify_and_repair_autoexecute(list(pkg_map.keys()), force_rewrite=True)
 
-    # Auto Reset HWID Eblans 1 time right when starting Auto Rejoin
-    startup_rs_log = ""
-    if cfg.get("eblans_auto_rs", True) and (cfg.get("eblans_token") or "").strip():
-        print(f"{C_CYAN}[*] Dang tu dong bam Reset HWID Eblans lan dau truoc khi mo game...{C_RESET}")
-        ok_rs, msg_rs = trigger_eblans_reset_hwid(cfg, reason="startup", force=False, blocking=True)
-        startup_rs_log = f"[Eblans RS {'✓' if ok_rs else '!'}] (startup) {msg_rs}"
-
-    print(f"{C_WHITE}Starting Anti-Lag / Anti-Crash Rejoin | Unified HWID: {machine_hwid}...{C_RESET}")
+    print(f"{C_WHITE}Opening all packages to refresh login files...{C_RESET}")
     time.sleep(0.5)
 
     mon = SystemMonitor()
     mon.get_cpu_ram()
 
+    pkg_list = sorted(pkg_map.keys())
     state = {}
     now = time.time()
-    stagger = max(15, int(cfg.get("stagger_delay_sec", 45)))
+    stagger = max(12, int(cfg.get("stagger_delay_sec", 35)))
 
     for idx, p in enumerate(pkg_list):
         uname, uid = extract_account_info(p)
@@ -2611,12 +2200,11 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
         state[p] = _make_initial_tab_state(now, idx, stagger)
 
     logs = [
-        f"[HWID] Unified Machine HWID: {machine_hwid} (SSAID synced: {hwid_synced_cnt})",
-        f"[Guard] Crash-Safe Headless (10/6 FPS) + OOM (-800) + ZRAM active.",
+        "Pre-checking captcha for all accounts...",
+        "Starting captcha thread...",
+        "[captcha] No valid solver URLs configured - third-party sending disabled.",
         f"Hold Delta Mode: {cfg.get('hold_delta_mode', 'auto')}"
     ]
-    if startup_rs_log:
-        logs.append(startup_rs_log)
     if cfg.get("auto_deploy_lua", True):
         logs.append(f"[Autoexec] Verified {dirs_ok} folder(s) ({rep_init + ok_init} Lua files ready).")
     if removed_init:
@@ -2624,10 +2212,16 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     if added_init:
         logs.append(f"[Sync] Auto-detected package(s): {', '.join(added_init)}")
 
+    log_lock = threading.Lock()
     def add_log(msg):
-        logs.append(msg)
-        if len(logs) > 12:
-            logs.pop(0)
+        with log_lock:
+            logs.append(msg)
+            if len(logs) > 12:
+                logs.pop(0)
+
+    hwid_worker = HwidResetWorker(cfg, add_log)
+    if cfg.get("auto_reset_hwid") and clean_discord_token(cfg.get("discord_token", "")):
+        hwid_worker.request_reset("Initial Rejoin Start")
 
     running = True
     def _sig_handler(sig, frame):
@@ -2638,16 +2232,15 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     old_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
 
     check_ui_time = max(90, int(cfg.get("check_ui_time", 180)))
-    boot_grace_sec = max(60, int(cfg.get("boot_grace_sec", 135)))
-    boot_settle_sec = max(25, int(cfg.get("boot_settle_sec", 45)))
+    boot_grace_sec = max(60, int(cfg.get("boot_grace_sec", 130)))
+    boot_settle_sec = max(25, int(cfg.get("boot_settle_sec", 50)))
     crash_cooldown_sec = max(10, int(cfg.get("crash_cooldown_sec", 18)))
-    hb_timeout = max(60, int(cfg.get("heartbeat_timeout_sec", 115)))
+    hb_timeout = max(55, int(cfg.get("heartbeat_timeout_sec", 105)))
     loop_sleep = max(3, int(cfg.get("loop_interval_sec", 5)))
     sync_interval = max(10, int(cfg.get("sync_interval_sec", 15)))
-    autoexec_audit_sec = max(8, int(cfg.get("autoexec_audit_sec", 15)))
-    ram_pause = float(cfg.get("ram_pause_threshold", 91.0))
-    ram_kill = float(cfg.get("ram_kill_threshold", 96.5))
-    cpu_pause = float(cfg.get("cpu_pause_threshold", 85.0))
+    autoexec_audit_sec = max(8, int(cfg.get("autoexec_audit_sec", 12)))
+    ram_pause = float(cfg.get("ram_pause_threshold", 90.0))
+    ram_kill = float(cfg.get("ram_kill_threshold", 96.0))
     blocked_set = set(cfg.get("blocked_accounts", []))
 
     last_sync_at = now
@@ -2658,18 +2251,12 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
         while running:
             now = time.time()
 
-            # ------------------------------------------------------------------
-            # 0A. CONTINUOUS AUTOEXECUTE AUDITOR (Auto-reimports missing Lua)
-            # ------------------------------------------------------------------
             if cfg.get("auto_deploy_lua", True) and (now - last_autoexec_audit_at) >= autoexec_audit_sec:
                 last_autoexec_audit_at = now
-                d_cnt, rep_cnt, _ = verify_and_repair_autoexecute(cfg, pkg_list, force_rewrite=False)
+                d_cnt, rep_cnt, _ = verify_and_repair_autoexecute(pkg_list, force_rewrite=False)
                 if rep_cnt > 0:
                     add_log(f"[Autoexec] Missing Lua detected -> auto-reimported {rep_cnt} file(s) into {d_cnt} dir(s)!")
 
-            # ------------------------------------------------------------------
-            # 0B. CONTINUOUS PACKAGE SYNC (Purges uninstalled apps, adds clones)
-            # ------------------------------------------------------------------
             if (now - last_sync_at) >= sync_interval:
                 last_sync_at = now
                 pkg_map, rem_pkgs, add_pkgs = sync_package_map(cfg, pkg_map, allow_auto_add=True)
@@ -2683,42 +2270,30 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                     if uid:
                         pkg_map[ap]["user_id"] = uid
                     state[ap] = _make_initial_tab_state(now, 0, stagger)
-                    tune_android_for_multi_tab([ap])
-                    if cfg.get("unified_hwid", True):
-                        sync_unified_android_id(cfg, [ap])
                     if cfg.get("auto_deploy_lua", True):
-                        verify_and_repair_autoexecute(cfg, [ap], force_rewrite=True)
+                        verify_and_repair_autoexecute([ap], force_rewrite=True)
                     add_log(f"[Sync] Auto-added new Roblox app: {ap}")
                 pkg_list = sorted(pkg_map.keys())
                 if not pkg_list:
                     add_log("[Sync] Waiting for Roblox packages to be installed...")
 
             cpu_pct, ram_pct = mon.get_cpu_ram()
-            pids = scan_and_protect_roblox_pids(pkg_list)
+            pids = get_running_pids(pkg_list)
+            shield_running_roblox_pids(pids)
             hb_by_uid, hb_by_user = read_all_heartbeats(pkg_list)
-            if not cfg.get("real_machine_hwid"):
-                prev_rh = cfg.get("real_machine_hwid", "")
-                new_rh, _ = read_captured_real_hwid(cfg, pkg_list)
-                if new_rh and new_rh != prev_rh:
-                    verify_and_repair_autoexecute(cfg, pkg_list, force_rewrite=True)
-                    add_log(f"[HWID] Captured real device HWID: {new_rh[:12]}... ({len(new_rh)} chars)")
 
-            # ------------------------------------------------------------------
-            # 0C. SAFE CACHE RELIEF ONLY (Never kills already-running tabs!)
-            # ------------------------------------------------------------------
             if mon.sys_ram_pct >= ram_kill and (now - last_cache_drop_at) > 35:
                 relieve_system_memory()
                 last_cache_drop_at = now
 
             any_tab_booting = any(
-                (p in pids) and ((now - state[p]["launched_at"]) < boot_settle_sec)
+                (p in pids)
+                and (not state[p]["session_world_ready"])
+                and ((now - state[p]["launched_at"]) < boot_settle_sec)
                 for p in pkg_list
             )
             launched_this_tick = False
 
-            # ------------------------------------------------------------------
-            # 1. PER-PACKAGE STATE MACHINE
-            # ------------------------------------------------------------------
             for p in pkg_list:
                 info = pkg_map[p]
                 st = state[p]
@@ -2746,11 +2321,11 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
                 pid = pids.get(p)
 
-                # A. Scheduled force-kill interval check
                 if force_kill_min > 0 and pid and (not any_tab_booting) and (now - st["last_force_kill"]) >= (force_kill_min * 60):
                     force_stop_package(p)
                     st["was_running"] = False
                     st["session_hb_seen"] = False
+                    st["session_world_ready"] = False
                     st["last_seen_hb_ts"] = 0
                     st["last_force_kill"] = now
                     st["launched_at"] = 0.0
@@ -2761,44 +2336,47 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                     any_tab_booting = True
                     continue
 
-                # B. Process NOT running (waiting in queue OR exited/crashed)
                 if not pid:
                     if st["was_running"]:
                         st["was_running"] = False
                         st["session_hb_seen"] = False
+                        st["session_world_ready"] = False
                         st["last_seen_hb_ts"] = 0
                         st["launched_at"] = 0.0
                         st["no_hb_warned"] = False
-                        st["crash_timestamps"] = [t for t in st["crash_timestamps"] if (now - t) < 180]
+                        st["crash_timestamps"] = [t for t in st["crash_timestamps"] if (now - t) < 240]
                         st["crash_timestamps"].append(now)
                         crashes_recent = len(st["crash_timestamps"])
-                        cooldown = crash_cooldown_sec if crashes_recent < 3 else min(75, crash_cooldown_sec * crashes_recent)
+                        cooldown = crash_cooldown_sec if crashes_recent < 2 else min(75, crash_cooldown_sec * crashes_recent)
                         st["next_launch_at"] = now + cooldown
-                        st["status"] = f"Exited - Cooldown ({cooldown}s)..."
+                        st["status"] = f"Crashed - Cooldown ({cooldown}s)..."
                         st["color"] = C_YELLOW
-                        add_log(f"[Recover] {p} exited -> waiting {cooldown}s before clean rejoin.")
-                        trigger_eblans_reset_hwid(cfg, reason=f"crash:{p}", force=False, log_fn=add_log, blocking=False)
+                        if cfg.get("auto_clear_cache_on_crash", True) and crashes_recent >= 2:
+                            clear_package_transient_cache(p)
+                            add_log(f"[Recover] {p} crashed x{crashes_recent} -> cleared cache, wait {cooldown}s.")
+                        else:
+                            add_log(f"[Recover] {p} crashed/exited -> waiting {cooldown}s before clean rejoin.")
+                        hwid_worker.request_reset(f"Crash recovery: {p}")
                         continue
 
                     if now < st["next_launch_at"]:
                         rem = int(st["next_launch_at"] - now)
                         if st["launch_fail_count"] > 0:
                             st["status"] = f"Launch failed - Retry ({rem}s)..."
+                        elif st["crash_timestamps"]:
+                            st["status"] = f"Crashed - Cooldown ({rem}s)..."
                         else:
                             st["status"] = f"Waiting turn to launch ({rem}s)..."
                         st["color"] = C_YELLOW
                     else:
                         if launched_this_tick or any_tab_booting:
-                            st["status"] = "Queue holding (Tab booting)..."
+                            st["status"] = "Queue holding (settling active tab)..."
                             st["color"] = C_YELLOW
                         elif mon.sys_ram_pct >= ram_pause:
-                            if (now - last_cache_drop_at) > 30:
+                            if (now - last_cache_drop_at) > 25:
                                 relieve_system_memory()
                                 last_cache_drop_at = now
                             st["status"] = f"SysRAM {mon.sys_ram_pct:.1f}% - Waiting..."
-                            st["color"] = C_YELLOW
-                        elif mon.sys_cpu_pct >= cpu_pause and len(pids) >= 2:
-                            st["status"] = f"SysCPU {mon.sys_cpu_pct:.0f}% - Waiting settle..."
                             st["color"] = C_YELLOW
                         else:
                             if not is_package_actually_installed(p):
@@ -2807,9 +2385,14 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 st["color"] = C_RED
                                 continue
 
-                            if cfg.get("auto_deploy_lua", True):
-                                verify_and_repair_autoexecute(cfg, [p], force_rewrite=False)
+                            if mon.sys_ram_pct >= 74.0 and (now - last_cache_drop_at) > 20:
+                                relieve_system_memory()
+                                last_cache_drop_at = now
 
+                            if cfg.get("auto_deploy_lua", True):
+                                verify_and_repair_autoexecute([p], force_rewrite=False)
+
+                            is_crash_rejoin = len(st["crash_timestamps"]) > 0
                             st["status"] = "Initializing"
                             st["color"] = C_YELLOW
                             launched_this_tick = True
@@ -2817,19 +2400,22 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 p,
                                 info.get("launch_uri", f"roblox://placeId={PS99_PLACE_ID}"),
                                 bypass=bypass,
-                                change_face_id=False if cfg.get("unified_hwid", True) else cfg.get("change_acc_face_id", False),
-                                unified_hwid=cfg.get("unified_hwid", True)
+                                change_face_id=cfg.get("change_acc_face_id", False)
                             )
                             now_after = time.time()
                             if launched_ok:
                                 any_tab_booting = True
                                 st["was_running"] = True
                                 st["session_hb_seen"] = False
+                                st["session_world_ready"] = False
                                 st["last_seen_hb_ts"] = 0
                                 st["launched_at"] = now_after
                                 st["last_force_kill"] = now_after
                                 st["launch_fail_count"] = 0
                                 st["no_hb_warned"] = False
+                                hwid_worker.request_reset(
+                                    f"Post-crash rejoin: {p}" if is_crash_rejoin else f"Rejoin launch: {p}"
+                                )
                                 for other_p in pkg_list:
                                     if other_p != p and other_p not in pids:
                                         if state[other_p]["next_launch_at"] < now_after + stagger:
@@ -2844,7 +2430,6 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 add_log(f"[Warn] {p} failed to open (skipping {backoff}s, other tabs unaffected).")
                     continue
 
-                # C. Process IS running -> Monitor session lifecycle & fresh heartbeat
                 st["was_running"] = True
                 if st["launched_at"] == 0.0:
                     st["launched_at"] = now
@@ -2874,16 +2459,18 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         force_stop_package(p)
                         st["was_running"] = False
                         st["session_hb_seen"] = False
+                        st["session_world_ready"] = False
                         st["last_seen_hb_ts"] = 0
                         st["launched_at"] = 0.0
                         st["next_launch_at"] = now + crash_cooldown_sec
                         st["status"] = f"Disconnected ({ecode}) - Cooldown..."
                         st["color"] = C_YELLOW
                         any_tab_booting = True
-                        trigger_eblans_reset_hwid(cfg, reason=f"dc:{ecode}", force=False, log_fn=add_log, blocking=False)
+                        hwid_worker.request_reset(f"Disconnect {ecode}: {p}")
                         continue
 
                     if hb.get("world_ready") or hb.get("game_loaded"):
+                        st["session_world_ready"] = True
                         st["status"] = "Joined"
                         st["color"] = C_GREEN
                     else:
@@ -2899,19 +2486,20 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         force_stop_package(p)
                         st["was_running"] = False
                         st["session_hb_seen"] = False
+                        st["session_world_ready"] = False
                         st["last_seen_hb_ts"] = 0
                         st["launched_at"] = 0.0
                         st["next_launch_at"] = now + crash_cooldown_sec
                         st["status"] = f"Frozen - Cooldown ({crash_cooldown_sec}s)..."
                         st["color"] = C_YELLOW
                         any_tab_booting = True
-                        trigger_eblans_reset_hwid(cfg, reason=f"freeze:{p}", force=False, log_fn=add_log, blocking=False)
+                        hwid_worker.request_reset(f"Frozen restart: {p}")
                     elif uptime <= max(boot_grace_sec, check_ui_time):
                         st["status"] = f"Initializing ({int(uptime)}s)..."
                         st["color"] = C_YELLOW
                     else:
                         if cfg.get("auto_deploy_lua", True):
-                            verify_and_repair_autoexecute(cfg, [p], force_rewrite=True)
+                            verify_and_repair_autoexecute([p], force_rewrite=True)
 
                         st["timeout_strikes"] += 1
                         if st["timeout_strikes"] == 1 and not any_tab_booting:
@@ -2920,12 +2508,14 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                             force_stop_package(p)
                             st["was_running"] = False
                             st["session_hb_seen"] = False
+                            st["session_world_ready"] = False
                             st["last_seen_hb_ts"] = 0
                             st["launched_at"] = 0.0
                             st["next_launch_at"] = now + crash_cooldown_sec
                             st["status"] = f"Re-importing Lua ({crash_cooldown_sec}s)..."
                             st["color"] = C_YELLOW
                             any_tab_booting = True
+                            hwid_worker.request_reset(f"Executor timeout rejoin: {p}")
                         else:
                             if not st["no_hb_warned"]:
                                 st["no_hb_warned"] = True
@@ -2933,11 +2523,8 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                             st["status"] = "Running (No Bridge HB)"
                             st["color"] = C_CYAN
 
-            # ------------------------------------------------------------------
-            # 2. RENDER MONITOR SCREEN
-            # ------------------------------------------------------------------
             clear_screen()
-            print_header(cfg, cpu_pct, ram_pct, mon.sys_ram_pct, mon.sys_cpu_pct)
+            print_header(cfg, cpu_pct, ram_pct)
 
             c1, c2, c3 = 18, 15, 34
             print(f"┌{'─'*c1}┬{'─'*c2}┬{'─'*c3}┐")
@@ -2952,10 +2539,11 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 s_disp = (st["status"][:c3-3] + "..") if len(st["status"]) > c3 - 2 else st["status"]
                 print(f"│ {C_CYAN}{p_disp:<{c1-1}}{C_RESET}│ {C_GREEN}{u_disp:<{c2-1}}{C_RESET}│ {st['color']}{s_disp:<{c3-1}}{C_RESET}│")
             print(f"└{'─'*c1}┴{'─'*c2}┴{'─'*c3}┘")
-            print(f"{C_DIM}Active Tabs: {len(pids)}/{len(pkg_list)} | Boot Lock: {'BUSY' if any_tab_booting else 'READY'}{C_RESET}")
 
-            for line in logs[-10:]:
-                color = C_YELLOW if ("did not load" in line or "captcha" in line or "[Warn]" in line or "[Eblans RS !]" in line) else C_CYAN
+            with log_lock:
+                recent_logs = list(logs[-10:])
+            for line in recent_logs:
+                color = C_YELLOW if ("did not load" in line or "captcha" in line or "[Warn]" in line or "[HWID !]" in line) else C_CYAN
                 print(f"{color}{line}{C_RESET}")
 
             for _ in range(loop_sleep * 2):
@@ -2964,6 +2552,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 time.sleep(0.5)
 
     finally:
+        hwid_worker.stop()
         signal.signal(signal.SIGINT, old_sigint)
         signal.signal(signal.SIGTERM, old_sigterm)
         atomic_write_json(PACKAGES_PATH, pkg_map)
@@ -3080,7 +2669,6 @@ def option_auto_select_all(cfg):
 def option_open_all_tabs(cfg, pkg_map):
     clear_screen()
     print_header(cfg)
-    protect_termux_from_oom()
     pkg_map, _, _ = sync_package_map(cfg, pkg_map, allow_auto_add=True)
     pkgs = sorted(pkg_map.keys()) if pkg_map else get_installed_roblox_packages()
     if not pkgs:
@@ -3088,33 +2676,22 @@ def option_open_all_tabs(cfg, pkg_map):
         input("Press Enter to return...")
         return
 
-    tune_android_for_multi_tab(pkgs)
-    if cfg.get("unified_hwid", True):
-        hwid, cnt = sync_unified_android_id(cfg, pkgs)
-        print(f"{C_CYAN}[HWID] Unified Machine HWID: {hwid} (synced {cnt} SSAID entries).{C_RESET}")
-
     if cfg.get("auto_deploy_lua", True):
-        d_cnt, rep, ok = verify_and_repair_autoexecute(cfg, pkgs, force_rewrite=True)
+        d_cnt, rep, ok = verify_and_repair_autoexecute(pkgs, force_rewrite=True)
         print(f"{C_CYAN}[Autoexec] Imported {rep + ok} Lua file(s) into {d_cnt} folder(s).{C_RESET}")
 
-    delay = max(15, int(cfg.get("stagger_delay_sec", 45)))
+    delay = max(5, int(cfg.get("stagger_delay_sec", 35)))
     default_pid = cfg.get("default_place_id", PS99_PLACE_ID)
-    print(f"\n{C_CYAN}Opening {len(pkgs)} tab(s) with {delay}s settle delay + OOM protection...{C_RESET}")
+    print(f"\n{C_CYAN}Opening {len(pkgs)} tab(s) with {delay}s stagger delay...{C_RESET}")
     for i, p in enumerate(pkgs, 1):
-        scan_and_protect_roblox_pids(pkgs)
+        relieve_system_memory()
         uri = pkg_map.get(p, {}).get("launch_uri", f"roblox://placeId={default_pid}")
         print(f"  [{i}/{len(pkgs)}] Opening {C_GREEN}{p}{C_RESET} -> {uri}")
-        ok = launch_roblox_package(
-            p,
-            uri,
-            bypass=False,
-            change_face_id=False if cfg.get("unified_hwid", True) else cfg.get("change_acc_face_id", False),
-            unified_hwid=cfg.get("unified_hwid", True)
-        )
+        ok = launch_roblox_package(p, uri, bypass=False, change_face_id=cfg.get("change_acc_face_id", False))
         if not ok:
             print(f"  {C_RED}[!] {p} failed to open - skipping without delay.{C_RESET}")
             continue
-        scan_and_protect_roblox_pids(pkgs)
+        shield_running_roblox_pids(get_running_pids(pkgs))
         if i < len(pkgs):
             time.sleep(delay)
     print(f"{C_GREEN}[✓] All Roblox tabs opened.{C_RESET}")
@@ -3247,39 +2824,16 @@ def option_export_cookies(cfg):
 def option_set_android_id(cfg):
     clear_screen()
     print_header(cfg)
-    cur_hwid = get_or_init_machine_hwid(cfg)
-    _, cur_global_aid, _ = run_cmd(["settings", "get", "secure", "android_id"], timeout=5)
-    print(f"\n{C_CYAN}Unified Machine HWID (All Clones): {C_WHITE}{cur_hwid}{C_RESET}")
-    print(f"{C_DIM}Global secure android_id         : {cur_global_aid}{C_RESET}")
-    print(f"{C_DIM}Unified HWID Mode                : {'ON' if cfg.get('unified_hwid', True) else 'OFF'}{C_RESET}")
-
-    val = input(
-        f"\n{C_WHITE}Enter 16-char hex HWID [Enter = keep & sync '{cur_hwid}', 'new' = random]: {C_RESET}"
-    ).strip()
-    if val.lower() == "new":
+    _, cur_id, _ = run_cmd(["settings", "get", "secure", "android_id"], timeout=5)
+    print(f"\n{C_CYAN}Current Android ID: {C_WHITE}{cur_id}{C_RESET}")
+    val = input(f"{C_WHITE}Enter new 16-char hex Android ID [Enter = Generate Random]: {C_RESET}").strip()
+    if not val:
         val = "".join(random.choices("0123456789abcdef", k=16))
-    elif not val:
-        val = cur_hwid
-
-    norm = normalize_hwid_hex(val)
-    if not norm:
-        print(f"{C_RED}[✗] Invalid HWID (must be at least 16 hex chars).{C_RESET}")
-        input("Press Enter to return...")
-        return
-
-    cfg["unified_hwid"] = True
-    cfg["machine_hwid"] = norm
-    cfg["change_acc_face_id"] = False
-    atomic_write_json(CONFIG_PATH, cfg)
-
-    pkgs = get_installed_roblox_packages()
-    _, synced_cnt = sync_unified_android_id(cfg, pkgs)
-    d_cnt, rep, ok = verify_and_repair_autoexecute(cfg, pkgs, force_rewrite=True)
-
-    print(f"{C_GREEN}[✓] Unified Machine HWID locked to: {norm}{C_RESET}")
-    print(f"{C_GREEN}[✓] Synced {synced_cnt} clone SSAID entries + {rep + ok} Lua files across {d_cnt} executor dir(s).{C_RESET}")
-    if synced_cnt > 0:
-        print(f"{C_YELLOW}[Note] If clones were already booted before this sync, reboot once so Android reloads SSAID cache.{C_RESET}")
+    rc, _, err = run_cmd(["settings", "put", "secure", "android_id", val], timeout=5)
+    if rc == 0:
+        print(f"{C_GREEN}[✓] Android ID updated to: {val}{C_RESET}")
+    else:
+        print(f"{C_RED}[✗] Failed: {err}{C_RESET}")
     input("Press Enter to return...")
 
 
@@ -3314,8 +2868,6 @@ def option_download_apk(cfg):
             print(f"  {C_GREEN if rc == 0 else C_RED}{out or err}{C_RESET}")
         except Exception as e:
             print(f"  {C_RED}[✗] Error: {e}{C_RESET}")
-    if cfg.get("unified_hwid", True):
-        sync_unified_android_id(cfg)
     input("Press Enter to return...")
 
 
@@ -3326,29 +2878,27 @@ def option_configuration(cfg):
         print(f"\n{C_YELLOW}⚙ Configuration{C_RESET}")
         items = [
             ("default_place_id", "Default Place ID (Pet Sim 99)", str),
-            ("eblans_auto_rs", "Auto RS HWID Eblans (Boot & Crash)", bool),
-            ("eblans_rs_cooldown_sec", "Eblans RS anti-spam cooldown (sec)", int),
-            ("unified_hwid", "Unified Single Machine HWID (All Tabs)", bool),
-            ("machine_hwid", "Machine HWID (16-char hex)", str),
-            ("boot_settle_sec", "Boot settle lock per tab (sec)", int),
-            ("stagger_delay_sec", "Stagger delay between tabs (sec)", int),
-            ("cpu_pause_threshold", "CPU pause NEW launch threshold (%)", float),
-            ("ram_pause_threshold", "RAM pause NEW launch threshold (%)", float),
-            ("ram_kill_threshold", "RAM cache-relief threshold (%)", float),
             ("check_ui_time", "Check UI time (sec)", int),
             ("boot_grace_sec", "Boot grace time before freeze check (sec)", int),
+            ("boot_settle_sec", "10-Tab boot settle wait per tab (sec)", int),
             ("crash_cooldown_sec", "Post-crash cooldown (sec)", int),
+            ("auto_clear_cache_on_crash", "Clear shader/WebView cache on crash", bool),
+            ("stagger_delay_sec", "Stagger delay between tabs (sec)", int),
             ("sync_interval_sec", "Auto-rescan packages interval (sec)", int),
             ("autoexec_audit_sec", "Autoexec verify & re-import interval (sec)", int),
             ("auto_sync_packages", "Auto-sync installed/deleted packages", bool),
+            ("ram_pause_threshold", "RAM pause NEW launch threshold (%)", float),
+            ("ram_kill_threshold", "RAM cache-relief threshold (%)", float),
             ("hold_delta_mode", "Hold Delta Mode (auto/always/off)", str),
             ("change_accounts", "Change accounts", bool),
             ("change_accounts_custom", "Change accounts custom", bool),
             ("change_acc_face_id", "Change acc face id", bool),
             ("change_acc_captcha_lock", "Change acc captcha lock", bool),
             ("auto_block", "Auto block", bool),
-            ("auto_deploy_lua", "Auto-deploy Crash-Safe Headless + HWID Lua", bool),
+            ("auto_deploy_lua", "Auto-deploy Headless RAM/CPU Lua", bool),
             ("mask_usernames", "Mask Usernames (***name)", bool),
+            ("auto_reset_hwid", "Auto Reset HWID on rejoin/crash", bool),
+            ("hwid_reset_cooldown_sec", "HWID Reset cooldown (sec)", int),
         ]
         for idx, (k, label, _) in enumerate(items, 1):
             print(f"  {C_PURPLE}[{idx:2d}]{C_RESET} {label:<42}: {C_CYAN}{cfg.get(k)}{C_RESET}")
@@ -3361,96 +2911,101 @@ def option_configuration(cfg):
             key, label, typ = items[int(sel) - 1]
             if typ is bool:
                 cfg[key] = not bool(cfg.get(key))
-                if cfg.get("unified_hwid", True):
-                    cfg["change_acc_face_id"] = False
             else:
                 val = input(f"Enter new value for {label}: ").strip()
                 if val:
                     try:
-                        if key == "machine_hwid":
-                            norm = normalize_hwid_hex(val)
-                            if norm:
-                                cfg[key] = norm
-                        else:
-                            cfg[key] = typ(val)
+                        cfg[key] = typ(val)
                     except Exception:
                         pass
             atomic_write_json(CONFIG_PATH, cfg)
-            if key in ("unified_hwid", "machine_hwid") and cfg.get("unified_hwid", True):
-                sync_unified_android_id(cfg)
-                verify_and_repair_autoexecute(cfg, force_rewrite=True)
     return cfg
 
 
-def option_auto_rs_hwid_eblans(cfg):
-    """Mục 15: Auto RS HWID Eblans (nhập Token acc + link tin nhắn Discord để tự động bấm Reset HWID)."""
-    clear_screen()
-    print_header(cfg)
-    cur_tok = (cfg.get("eblans_token") or "").strip()
-    cur_url = (cfg.get("eblans_msg_url") or DEFAULT_EBLANS_MSG_URL).strip()
-    auto_on = bool(cfg.get("eblans_auto_rs", True))
-    cd_sec = max(5, int(cfg.get("eblans_rs_cooldown_sec", 15)))
-
-    print(f"\n{C_YELLOW}═══ [15] AUTO RS HWID EBLANS (DISCORD LUARMOR) ═══{C_RESET}")
-    print(f"  {C_WHITE}Trạng thái Auto RS :{C_RESET} {C_GREEN + 'BẬT (Tự RS khi mở Rejoin & khi crash/văng game)' if auto_on else C_RED + 'TẮT'}{C_RESET}")
-    print(f"  {C_WHITE}Token acc hiện tại :{C_RESET} {C_CYAN}{mask_discord_token(cur_tok)}{C_RESET}")
-    print(f"  {C_WHITE}Link tin nhắn RS   :{C_RESET} {C_CYAN}{cur_url}{C_RESET}")
-    print(f"  {C_WHITE}Chống spam RS      :{C_RESET} {C_DIM}Tối thiểu {cd_sec}s / lần (tránh spam Discord khi nhiều tab văng cùng lúc){C_RESET}")
-    print(f"{C_DIM}────────────────────────────────────────────────────────────────{C_RESET}")
-
-    new_tok = input(f"{C_WHITE}Nhập Token acc Discord (Enter = giữ nguyên): {C_RESET}").strip().strip('"').strip("'")
-    print(f"{C_DIM}Link tin nhắn mặc định: {DEFAULT_EBLANS_MSG_URL}{C_RESET}")
-    new_url = input(f"{C_WHITE}Nhập Link tin nhắn RS HWID (Enter = dùng link trên): {C_RESET}").strip()
-
-    changed = False
-    if new_tok:
-        cfg["eblans_token"] = new_tok
-        cfg["eblans_app_id"] = ""
-        cfg["eblans_custom_id"] = ""
-        cfg["eblans_auto_rs"] = True
-        changed = True
-
-    target_url = new_url if new_url else (cur_url or DEFAULT_EBLANS_MSG_URL)
-    if target_url != cfg.get("eblans_msg_url"):
-        g_id, c_id, m_id = parse_discord_message_url(target_url)
-        if c_id and m_id:
-            cfg["eblans_msg_url"] = target_url
-            cfg["eblans_app_id"] = ""
-            cfg["eblans_custom_id"] = ""
-            changed = True
-        else:
-            print(f"{C_RED}[✗] Link tin nhắn không đúng định dạng Discord! Giữ lại link cũ.{C_RESET}")
-
-    if changed:
-        atomic_write_json(CONFIG_PATH, cfg)
-        print(f"{C_GREEN}[✓] Đã lưu cấu hình Auto RS HWID Eblans!{C_RESET}")
-
+def option_auto_reset_hwid(cfg):
+    """Option 15: Configure Discord Token, Luarmor Panel Message Link & Auto Reset HWID."""
     while True:
-        print(f"\n{C_WHITE}Tùy chọn nhanh:{C_RESET}")
-        print(f"  {C_PURPLE}[T]{C_RESET} Test bấm nút Reset HWID ngay bây giờ")
-        print(f"  {C_PURPLE}[B]{C_RESET} Bật / Tắt Auto RS HWID (Hiện tại: {'BẬT' if cfg.get('eblans_auto_rs', True) else 'TẮT'})")
-        print(f"  {C_PURPLE}[C]{C_RESET} Chỉnh thời gian chống spam RS (Hiện tại: {cfg.get('eblans_rs_cooldown_sec', 15)}s)")
-        print(f"  {C_PURPLE}[0]{C_RESET} Quay lại Menu chính")
+        clear_screen()
+        print_header(cfg)
+        tok = clean_discord_token(cfg.get("discord_token", ""))
+        url = cfg.get("discord_hwid_url", DEFAULT_DISCORD_HWID_URL)
+        enabled = bool(cfg.get("auto_reset_hwid"))
+        cd = int(cfg.get("hwid_reset_cooldown_sec", 60))
 
-        act = input(f"{C_WHITE}Chọn [T/B/C/0]: {C_RESET}").strip().lower()
-        if act == "0" or act == "":
+        print(f"\n{C_CYAN}🔑 Auto Reset HWID (Discord Luarmor Panel){C_RESET}")
+        print(f"  Auto Reset on Rejoin & Crash : {C_GREEN if enabled else C_RED}{'ENABLED' if enabled else 'DISABLED'}{C_RESET}")
+        print(f"  Discord Account Token        : {C_WHITE}{mask_token(tok)}{C_RESET}")
+        print(f"  Target Message Link          : {C_YELLOW}{url}{C_RESET}")
+        print(f"  Reset Cooldown (sec)         : {C_WHITE}{cd}s{C_RESET}\n")
+
+        print(f"  {C_PURPLE}[1]{C_RESET} Nhap / Doi Discord Token (tu dong kiem tra & bat Auto Reset)")
+        print(f"  {C_PURPLE}[2]{C_RESET} Bat / Tat Auto Reset HWID (hien tai: {'ON' if enabled else 'OFF'})")
+        print(f"  {C_PURPLE}[3]{C_RESET} Doi link tin nhan Discord [Enter = giu mac dinh]")
+        print(f"  {C_PURPLE}[4]{C_RESET} Test bam nut Reset HWID ngay bay gio")
+        print(f"  {C_PURPLE}[5]{C_RESET} Xoa Discord Token")
+        print(f"  {C_PURPLE}[0]{C_RESET} Quay lai Menu chinh")
+
+        sel = input(f"\n{C_WHITE}Chon muc (0-5): {C_RESET}").strip()
+        if sel == "0" or sel == "":
             break
-        elif act == "t":
-            print(f"{C_CYAN}[*] Đang gửi lệnh bấm Reset HWID lên Discord Eblans...{C_RESET}")
-            ok, msg = trigger_eblans_reset_hwid(cfg, reason="manual_test", force=True, blocking=True)
-            print(f"  {C_GREEN + '[✓] ' if ok else C_RED + '[✗] '}{msg}{C_RESET}")
-        elif act == "b":
-            cfg["eblans_auto_rs"] = not bool(cfg.get("eblans_auto_rs", True))
-            atomic_write_json(CONFIG_PATH, cfg)
-            print(f"  {C_GREEN}[✓] Auto RS HWID Eblans: {'BẬT' if cfg['eblans_auto_rs'] else 'TẮT'}{C_RESET}")
-        elif act == "c":
-            raw_cd = input(f"  {C_WHITE}Nhập số giây tối thiểu giữa 2 lần tự RS (khuyên dùng 15-30s): {C_RESET}").strip()
-            if raw_cd.isdigit() and int(raw_cd) >= 5:
-                cfg["eblans_rs_cooldown_sec"] = int(raw_cd)
+        elif sel == "1":
+            raw_tok = input(f"{C_WHITE}Nhap Discord Token cua acc: {C_RESET}").strip()
+            cleaned = clean_discord_token(raw_tok)
+            if not cleaned:
+                print(f"{C_RED}[✗] Token trong!{C_RESET}")
+                input("Press Enter...")
+                continue
+            print(f"{C_CYAN}Dang kiem tra token voi Discord...{C_RESET}")
+            ok, info = validate_discord_token(cleaned)
+            cfg["discord_token"] = cleaned
+            if ok:
+                cfg["auto_reset_hwid"] = True
                 atomic_write_json(CONFIG_PATH, cfg)
-                print(f"  {C_GREEN}[✓] Đã đặt chống spam RS = {cfg['eblans_rs_cooldown_sec']}s{C_RESET}")
+                print(f"{C_GREEN}[✓] Token hop le: {info} -> Da BAT Auto Reset HWID!{C_RESET}")
             else:
-                print(f"  {C_RED}[✗] Vui lòng nhập số >= 5 giây.{C_RESET}")
+                atomic_write_json(CONFIG_PATH, cfg)
+                print(f"{C_RED}[✗] Token loi ({info}). Da luu token nhung hay kiem tra lai!{C_RESET}")
+            input("Press Enter...")
+        elif sel == "2":
+            if not enabled and not tok:
+                print(f"{C_YELLOW}[!] Hay nhap Discord Token o muc [1] truoc.{C_RESET}")
+                input("Press Enter...")
+                continue
+            cfg["auto_reset_hwid"] = not enabled
+            atomic_write_json(CONFIG_PATH, cfg)
+            print(f"{C_GREEN}[✓] Auto Reset HWID: {'ENABLED' if cfg['auto_reset_hwid'] else 'DISABLED'}{C_RESET}")
+            time.sleep(0.8)
+        elif sel == "3":
+            new_url = input(
+                f"{C_WHITE}Dan link tin nhan Discord [Enter = {DEFAULT_DISCORD_HWID_URL}]: {C_RESET}"
+            ).strip()
+            if not new_url:
+                new_url = DEFAULT_DISCORD_HWID_URL
+            g_id, c_id, m_id = parse_discord_message_url(new_url)
+            if not c_id or not m_id:
+                print(f"{C_RED}[✗] Link tin nhan Discord khong hop le!{C_RESET}")
+            else:
+                cfg["discord_hwid_url"] = new_url
+                atomic_write_json(CONFIG_PATH, cfg)
+                print(f"{C_GREEN}[✓] Da luu link (Guild={g_id}, Channel={c_id}, Msg={m_id}){C_RESET}")
+            input("Press Enter...")
+        elif sel == "4":
+            if not tok:
+                print(f"{C_RED}[✗] Chua nhap Discord Token! Chon [1] de nhap truoc.{C_RESET}")
+                input("Press Enter...")
+                continue
+            print(f"{C_CYAN}Dang gui lenh bam nut Reset HWID...{C_RESET}")
+            ok, msg = trigger_discord_hwid_reset(tok, url)
+            print(f"{C_GREEN if ok else C_RED}[{'✓' if ok else '✗'}] {msg}{C_RESET}")
+            input("Press Enter...")
+        elif sel == "5":
+            cfg["discord_token"] = ""
+            cfg["auto_reset_hwid"] = False
+            atomic_write_json(CONFIG_PATH, cfg)
+            print(f"{C_YELLOW}[✓] Da xoa Discord Token va tat Auto Reset HWID.{C_RESET}")
+            time.sleep(0.8)
+
+    return cfg
 
 
 # ==============================================================================
@@ -3466,22 +3021,12 @@ def main():
         protect_termux_from_oom()
 
     cfg = load_json(CONFIG_PATH, DEFAULT_CONFIG)
-    if not cfg.get("eblans_msg_url"):
-        cfg["eblans_msg_url"] = DEFAULT_EBLANS_MSG_URL
-    if cfg.get("unified_hwid", True):
-        cfg["change_acc_face_id"] = False
-    get_or_init_machine_hwid(cfg)
-    read_captured_real_hwid(cfg)
     atomic_write_json(CONFIG_PATH, cfg)
-
     pkg_map = load_json(PACKAGES_PATH, {})
     pkg_map, _, _ = sync_package_map(cfg, pkg_map, allow_auto_add=False)
 
-    if cfg.get("unified_hwid", True):
-        sync_unified_android_id(cfg, list(pkg_map.keys()) if pkg_map else None)
-
     if cfg.get("auto_deploy_lua", True):
-        verify_and_repair_autoexecute(cfg, list(pkg_map.keys()), force_rewrite=False)
+        verify_and_repair_autoexecute(list(pkg_map.keys()), force_rewrite=False)
 
     while True:
         print_menu(cfg)
@@ -3516,7 +3061,7 @@ def main():
             print(f"{C_GREEN}Exited XUANTAM REJOIN.{C_RESET}")
             break
         elif choice == "15":
-            option_auto_rs_hwid_eblans(cfg)
+            cfg = option_auto_reset_hwid(cfg)
 
 
 if __name__ == "__main__":
