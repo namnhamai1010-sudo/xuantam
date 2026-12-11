@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  XUANTAM REJOIN v4.2 - Ultra-Lightweight Multi-Account Roblox Auto-Rejoin
+  XUANTAM REJOIN v4.3 - Ultra-Lightweight Multi-Account Roblox Auto-Rejoin
   Platform   : Android / Redfinger Cloud Phone (Termux + Root)
   Default    : Pet Simulator 99 (Place ID: 8737899170)
   Telemetry  : 100% Local File Bridge Only (Zero External Server Uploads)
@@ -73,6 +73,7 @@ DEFAULT_CONFIG = {
     "check_ui_time": 180,
     "boot_grace_sec": 130,            # Grace period for Roblox + Delta to boot before heartbeat checks
     "boot_settle_sec": 50,            # Max wait for a booting tab to settle before launching next tab (10-tab safe)
+    "noka_auth_wait_sec": 4,          # Wait after LAUNCHER open so Noka verifies real device HWID before deep-link
     "crash_cooldown_sec": 18,         # Cooldown after a tab exits before relaunching
     "auto_clear_cache_on_crash": True,# Clear shader/WebView cache when a tab crashes to prevent crash loops
     "auto_block": False,
@@ -119,7 +120,7 @@ ASCII_BANNER = f"""{C_BOLD}{C_BLUE}
 # EMBEDDED LUA AUTOEXECUTE SUITE (CRASH-SAFE LOW-RAM PS99 HEADLESS + BRIDGE)
 # ==============================================================================
 LUA_HEADLESS_RAM = r"""--!optimize 2
--- Managed by XUANTAM REJOIN v4.2: Crash-Safe Multi-Tab Headless (Zero-Thrash RAM + 5 FPS Idle)
+-- Managed by XUANTAM REJOIN v4.3: Crash-Safe Multi-Tab Headless (Zero-Thrash RAM + 5 FPS Idle)
 local HEADLESS_CFG_SIG = "xuantam_v91_safe_10tab_8_5"
 if getgenv and getgenv().__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and getgenv().__XUANTAM_HEADLESS_ACTIVE then return end
 local HEADLESS_RUN_ID = 0
@@ -543,7 +544,7 @@ task.spawn(function()
 end)
 """
 
-LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v4.2: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
+LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v4.3: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
 local BRIDGE_VER = 15
 if getgenv and getgenv().__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then
@@ -679,7 +680,7 @@ task.spawn(function()
 end)
 """
 
-LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v4.2: High-Contrast Account Name Overlay
+LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v4.3: High-Contrast Account Name Overlay
 if getgenv and getgenv().__XUANTAM_TAB_OVERLAY then return end
 if getgenv then getgenv().__XUANTAM_TAB_OVERLAY = true end
 
@@ -1863,6 +1864,27 @@ def parse_server_target(raw_input, default_place_id=PS99_PLACE_ID):
     return default_place_id, f"roblox://placeId={default_place_id}", f"Pet Sim 99 ({default_place_id})"
 
 
+def get_device_hw_info():
+    """Reads the real device model and Settings.Secure.ANDROID_ID (never generates a fake HWID)."""
+    ensure_system_path()
+    _, model, _ = run_cmd(["getprop", "ro.product.model"], timeout=3)
+    _, brand, _ = run_cmd(["getprop", "ro.product.manufacturer"], timeout=3)
+    _, aid, _ = run_cmd(["settings", "get", "secure", "android_id"], timeout=4)
+    if not aid or aid == "null":
+        try:
+            xml_sec = "/data/system/users/0/settings_secure.xml"
+            if os.path.isfile(xml_sec):
+                with open(xml_sec, "r", encoding="utf-8", errors="ignore") as f:
+                    txt = f.read()
+                m = re.search(r'name="android_id"[^>]*value="([0-9a-fA-F]+)"', txt)
+                if m:
+                    aid = m.group(1)
+        except Exception:
+            pass
+    dev_name = f"{brand} {model}".strip() if (brand or model) else "Android Device"
+    return dev_name, (aid or "Unknown").strip()
+
+
 def _resolve_launcher_component(pkg, user_id="0"):
     cmd_bin = "/system/bin/cmd" if os.path.exists("/system/bin/cmd") else "cmd"
     rc, out, _ = run_cmd([cmd_bin, "package", "resolve-activity", "--brief", "--user", user_id, pkg], timeout=6)
@@ -1874,7 +1896,12 @@ def _resolve_launcher_component(pkg, user_id="0"):
     return ""
 
 
-def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False):
+def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, noka_auth_wait=4.0):
+    """
+    Opens the package's real LAUNCHER activity first so Noka/Delta initializes with the
+    device's genuine ANDROID_ID HWID and completes noka.live verification, then sends
+    the roblox://placeId=... deep-link to join the game directly.
+    """
     ensure_system_path()
     if not is_package_actually_installed(pkg):
         return False
@@ -1892,6 +1919,40 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False):
         clear_package_transient_cache(pkg)
 
     am_bin = "/system/bin/am" if os.path.exists("/system/bin/am") else "am"
+    deeplink_cmd = [
+        am_bin, "start",
+        "--user", user_id,
+        "-p", pkg,
+        "-a", "android.intent.action.VIEW",
+        "-d", launch_uri,
+        "-f", "0x20000000"
+    ]
+
+    # Step 1: Open real LAUNCHER entry activity so Noka verifies device HWID with noka.live
+    comp = _resolve_launcher_component(pkg, user_id)
+    launched_main = False
+    if comp:
+        rc_m, out_m, err_m = run_cmd(
+            [am_bin, "start", "--user", user_id, "-n", comp, "-a", "android.intent.action.MAIN",
+             "-c", "android.intent.category.LAUNCHER", "-f", "0x10000000"],
+            timeout=10
+        )
+        comb_m = (out_m + " " + err_m).lower()
+        if rc_m == 0 and "error:" not in comb_m and "does not exist" not in comb_m:
+            launched_main = _wait_for_pkg_pid(pkg, timeout_sec=8.0)
+
+    if not launched_main and pkg not in get_running_pids([pkg]):
+        monkey_bin = "/system/bin/monkey" if os.path.exists("/system/bin/monkey") else "monkey"
+        run_cmd([monkey_bin, "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8)
+        launched_main = _wait_for_pkg_pid(pkg, timeout_sec=6.0)
+
+    if launched_main or pkg in get_running_pids([pkg]):
+        # Allow Noka native library time to read genuine ANDROID_ID & pass whitelist verification
+        time.sleep(max(1.5, float(noka_auth_wait)))
+        run_cmd(deeplink_cmd, timeout=10)
+        return True
+
+    # Step 2: Fallback direct protocol intent if launcher component was unavailable
     cmd1 = [
         am_bin, "start",
         "--user", user_id,
@@ -1906,39 +1967,6 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False):
         if _wait_for_pkg_pid(pkg, timeout_sec=8.0):
             return True
 
-    for act in (
-        f"{pkg}/com.roblox.client.ActivityProtocolLaunch",
-        f"{pkg}/com.roblox.client.startup.ActivitySplash",
-        f"{pkg}/com.roblox.client.ActivityNativeMain",
-    ):
-        if pkg in get_running_pids([pkg]):
-            return True
-        cmd2 = [
-            am_bin, "start",
-            "--user", user_id,
-            "-n", act,
-            "-a", "android.intent.action.VIEW",
-            "-d", launch_uri,
-            "-f", "0x10000000"
-        ]
-        rc2, out2, err2 = run_cmd(cmd2, timeout=8)
-        comb2 = (out2 + " " + err2).lower()
-        if rc2 == 0 and "error:" not in comb2 and "does not exist" not in comb2:
-            if _wait_for_pkg_pid(pkg, timeout_sec=6.0):
-                return True
-
-    if pkg in get_running_pids([pkg]):
-        return True
-
-    comp = _resolve_launcher_component(pkg, user_id)
-    if comp:
-        run_cmd([am_bin, "start", "--user", user_id, "-n", comp], timeout=8)
-    else:
-        monkey_bin = "/system/bin/monkey" if os.path.exists("/system/bin/monkey") else "monkey"
-        run_cmd([monkey_bin, "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8)
-    if _wait_for_pkg_pid(pkg, timeout_sec=5.0):
-        run_cmd(cmd1, timeout=8)
-        return True
     return pkg in get_running_pids([pkg])
 
 
@@ -2091,6 +2119,8 @@ def print_header(cfg, cpu_pct=None, ram_pct=None):
     print(f"{C_GREEN}Auto block: {C_YELLOW if cfg.get('auto_block') else C_RED}{'Enable' if cfg.get('auto_block') else 'Disable'}{C_RESET}")
     hwid_on = bool(cfg.get("auto_reset_hwid") and clean_discord_token(cfg.get("discord_token", "")))
     print(f"{C_GREEN}Auto Reset HWID: {C_YELLOW if hwid_on else C_RED}{'Enable' if hwid_on else 'Disable'}{C_RESET}")
+    dev_model, dev_aid = get_device_hw_info()
+    print(f"{C_DIM}Device HWID: {C_WHITE}{dev_model} | ID: {dev_aid}{C_RESET}")
     if cpu_pct is not None and ram_pct is not None:
         print(f"{C_DIM}          CPU: {C_WHITE}{cpu_pct:.2f}%{C_DIM} | RAM: {C_WHITE}{ram_pct:.1f}%{C_RESET}")
 
@@ -2400,7 +2430,8 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 p,
                                 info.get("launch_uri", f"roblox://placeId={PS99_PLACE_ID}"),
                                 bypass=bypass,
-                                change_face_id=cfg.get("change_acc_face_id", False)
+                                change_face_id=cfg.get("change_acc_face_id", False),
+                                noka_auth_wait=float(cfg.get("noka_auth_wait_sec", 4))
                             )
                             now_after = time.time()
                             if launched_ok:
@@ -2687,7 +2718,7 @@ def option_open_all_tabs(cfg, pkg_map):
         relieve_system_memory()
         uri = pkg_map.get(p, {}).get("launch_uri", f"roblox://placeId={default_pid}")
         print(f"  [{i}/{len(pkgs)}] Opening {C_GREEN}{p}{C_RESET} -> {uri}")
-        ok = launch_roblox_package(p, uri, bypass=False, change_face_id=cfg.get("change_acc_face_id", False))
+        ok = launch_roblox_package(p, uri, bypass=False, change_face_id=cfg.get("change_acc_face_id", False), noka_auth_wait=float(cfg.get("noka_auth_wait_sec", 4)))
         if not ok:
             print(f"  {C_RED}[!] {p} failed to open - skipping without delay.{C_RESET}")
             continue
@@ -2881,6 +2912,7 @@ def option_configuration(cfg):
             ("check_ui_time", "Check UI time (sec)", int),
             ("boot_grace_sec", "Boot grace time before freeze check (sec)", int),
             ("boot_settle_sec", "10-Tab boot settle wait per tab (sec)", int),
+            ("noka_auth_wait_sec", "Noka HWID auth wait before deep-link (sec)", int),
             ("crash_cooldown_sec", "Post-crash cooldown (sec)", int),
             ("auto_clear_cache_on_crash", "Clear shader/WebView cache on crash", bool),
             ("stagger_delay_sec", "Stagger delay between tabs (sec)", int),
