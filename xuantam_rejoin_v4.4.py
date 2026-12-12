@@ -42,6 +42,12 @@ import traceback
 import urllib.error
 import urllib.request
 try:
+    import ssl as _ssl_mod
+    HAS_WORKING_SSL = True
+except Exception:
+    _ssl_mod = None
+    HAS_WORKING_SSL = False
+try:
     import termios
 except Exception:
     termios = None
@@ -808,14 +814,45 @@ def _discord_headers(token, referer_url="https://discord.com/channels/@me"):
     }
 
 
+def _curl_http_json(method, url, headers, body_str=None, timeout=12):
+    curl_bin = None
+    for cand in ("/data/data/com.termux/files/usr/bin/curl", "/system/bin/curl", "curl"):
+        if cand == "curl" or os.path.isfile(cand):
+            curl_bin = cand
+            break
+    if not curl_bin:
+        return 0, {}, "curl not available"
+    cmd = [curl_bin, "-sS", "-k", "-m", str(timeout), "-X", method, "-w", "\n%{http_code}"]
+    for k, v in headers.items():
+        cmd.extend(["-H", f"{k}: {v}"])
+    if body_str is not None:
+        cmd.extend(["--data-raw", body_str])
+    cmd.append(url)
+    rc, out, err = run_cmd(cmd, timeout=timeout + 3)
+    if rc != 0 or "\n" not in out:
+        return 0, {}, err or f"curl rc={rc}"
+    raw_body, code_str = out.rsplit("\n", 1)
+    try:
+        status = int(code_str.strip())
+    except Exception:
+        status = 0
+    try:
+        data = json.loads(raw_body) if raw_body.strip() else {}
+    except Exception:
+        data = {"raw": raw_body[:200]}
+    return status, data, ""
+
+
 def _discord_http_json(method, url, token, payload=None, referer_url="https://discord.com/channels/@me", timeout=12):
-    body = None
-    if payload is not None:
-        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    headers = _discord_headers(token, referer_url=referer_url)
+    body_str = json.dumps(payload, separators=(",", ":")) if payload is not None else None
+    if not HAS_WORKING_SSL:
+        return _curl_http_json(method, url, headers, body_str=body_str, timeout=timeout)
+    body = body_str.encode("utf-8") if body_str is not None else None
     req = urllib.request.Request(
         url,
         data=body,
-        headers=_discord_headers(token, referer_url=referer_url),
+        headers=headers,
         method=method,
     )
     try:
@@ -836,6 +873,8 @@ def _discord_http_json(method, url, token, payload=None, referer_url="https://di
             data = {"raw": raw[:200]}
         return e.code, data, str(e)
     except Exception as e:
+        if "ssl" in str(e).lower() or "x509" in str(e).lower():
+            return _curl_http_json(method, url, headers, body_str=body_str, timeout=timeout)
         return 0, {}, str(e)
 
 
@@ -3048,7 +3087,13 @@ def option_download_apk(cfg):
         dest = os.path.join(BASE_DIR, "roblox_clone.apk")
         print(f"  Downloading to {dest}...")
         try:
-            urllib.request.urlretrieve(choice, dest)
+            if HAS_WORKING_SSL:
+                urllib.request.urlretrieve(choice, dest)
+            else:
+                curl_bin = "/data/data/com.termux/files/usr/bin/curl" if os.path.isfile("/data/data/com.termux/files/usr/bin/curl") else "curl"
+                rc_d, _, err_d = run_cmd([curl_bin, "-fL", "-k", choice, "-o", dest], timeout=180)
+                if rc_d != 0:
+                    raise RuntimeError(err_d or "curl download failed")
             print(f"  {C_GREEN}[✓] Download complete. Installing...{C_RESET}")
             rc, out, err = run_cmd(["pm", "install", "-r", dest], timeout=120)
             print(f"  {C_GREEN if rc == 0 else C_RED}{out or err}{C_RESET}")
