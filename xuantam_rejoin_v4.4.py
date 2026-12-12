@@ -2,11 +2,24 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  XUANTAM REJOIN - Ultra-Lightweight Multi-Account Roblox Auto-Rejoin & Optimizer
+  XUANTAM REJOIN v4.4 - Ultra-Lightweight Multi-Account Roblox Auto-Rejoin
   Platform   : Android / Redfinger Cloud Phone (Termux + Root)
   Default    : Pet Simulator 99 (Place ID: 8737899170)
-  Telemetry  : 100% Local Bridge Only (Zero External Server Uploads)
-  Footprint  : Direct /proc polling (~0.13% CPU) + Headless 3D-Off Lua Engine
+  Telemetry  : 100% Local File Bridge Only (Zero External Server Uploads)
+  Fixes v4.2 :
+    1. Noka Premium & In-App Clone Detection (Noka PREMIUM 1..8+):
+       - Parses /data/system/packages.xml & packages.list + /data/app/ + su 2000 pm.
+       - Inspects base.apk & split_*.apk (libroblox.so, ExtraContent, and binary
+         AndroidManifest.xml UTF-16LE/UTF-8 strings) so clones installed inside
+         the Noka app (without downloading .apk to /Download) are 100% detected
+         while ignoring the Noka installer app itself.
+       - Adds Noka / NokaDelta / app-private Autoexecute & oc_bridge paths.
+    2. Anti-Crash Rejoin & 10-Tab Stability:
+       - Eliminates duplicate intent flooding on slow zygote forks (polls /proc
+         up to 8s after am start instead of firing fallback intents at 1.5s).
+       - Safe FastFlags + deferred Set3dRenderingEnabled(false) after IsLoaded().
+       - Smart Boot-Settle Gate + page cache relief before next tab launch.
+    3. Menu Option 15 - Auto Reset HWID (Discord Luarmor Panel).
 ================================================================================
 """
 
@@ -16,12 +29,22 @@ import sys
 import time
 import json
 import glob
+import uuid
+import base64
 import shutil
 import signal
 import random
 import sqlite3
+import zipfile
+import threading
 import subprocess
+import traceback
+import urllib.error
 import urllib.request
+try:
+    import termios
+except Exception:
+    termios = None
 
 # ==============================================================================
 # CONSTANTS & DEFAULT CONFIGURATION (PET SIMULATOR 99 PRE-SET)
@@ -29,6 +52,10 @@ import urllib.request
 APP_TITLE = "XUANTAM"
 PS99_PLACE_ID = "8737899170"
 PS99_UNIVERSE_ID = 3317771874
+
+DEFAULT_DISCORD_HWID_URL = (
+    "https://discord.com/channels/1453032030328721438/1539179968737706024/1541511232480219288"
+)
 
 BASE_DIR = "/storage/emulated/0/Download/xuantam_rejoin"
 if not os.path.exists("/storage/emulated/0/Download"):
@@ -41,21 +68,35 @@ CUSTOM_POOL_PATH = os.path.join(BASE_DIR, "custom_accounts.txt")
 
 DEFAULT_CONFIG = {
     "default_place_id": PS99_PLACE_ID,
+    "active_launch_uri": f"roblox://placeId={PS99_PLACE_ID}",
+    "active_label": f"Pet Sim 99 ({PS99_PLACE_ID})",
     "check_executor_method": "auto",
     "change_accounts": False,
     "change_accounts_custom": False,
-    "change_acc_face_id": True,
+    "change_acc_face_id": False,        # False by default so changing android_id mid-session doesn't break other tabs
     "change_acc_captcha_lock": True,
     "check_ui_time": 180,
+    "boot_grace_sec": 130,            # Grace period for Roblox + Delta to boot before heartbeat checks
+    "boot_settle_sec": 50,            # Max wait for a booting tab to settle before launching next tab (10-tab safe)
+    "noka_auth_wait_sec": 4,          # Wait after LAUNCHER open so Noka verifies real device HWID before deep-link
+    "crash_cooldown_sec": 18,         # Cooldown after a tab exits before relaunching
+    "auto_clear_cache_on_crash": True,# Clear shader/WebView cache when a tab crashes to prevent crash loops
     "auto_block": False,
     "hold_delta_mode": "auto",        # auto | always | off
-    "stagger_delay_sec": 25,          # Stagger interval between launches (prevents RAM/CPU spike)
+    "stagger_delay_sec": 35,          # Minimum stagger interval between launches (prevents RAM/CPU spike)
     "loop_interval_sec": 5,           # Monitor sleep interval (5s keeps CPU around ~0.13%)
-    "ram_pause_threshold": 88.0,      # Pause new tab launches if system RAM >= 88%
-    "ram_kill_threshold": 95.0,       # Emergency kill heaviest tab if RAM >= 95%
-    "heartbeat_timeout_sec": 75,      # Restart tab if local bridge heartbeat freezes > 75s
+    "sync_interval_sec": 15,          # Continuous package rescan interval (auto-purge deleted APKs)
+    "autoexec_audit_sec": 12,         # Continuous Autoexecute verification & auto-reimport interval
+    "auto_sync_packages": True,       # Auto-remove uninstalled APKs & auto-add newly installed clones
+    "ram_pause_threshold": 90.0,      # Pause NEW tab launches if system RAM >= 90% (never kills running tabs)
+    "ram_kill_threshold": 96.0,       # High safety ceiling for cache relief only (never kills running tabs)
+    "heartbeat_timeout_sec": 105,     # Restart frozen tab ONLY after session heartbeat stops > 105s
     "auto_deploy_lua": True,          # Auto-inject Headless RAM/CPU + Local Bridge Lua into Delta
     "mask_usernames": True,           # True = ***hps1 style as in UI, False = full username
+    "auto_reset_hwid": False,         # Option 15: Auto click Discord Reset HWID on rejoin & crash recovery
+    "discord_token": "",              # Option 15: Discord account token
+    "discord_hwid_url": DEFAULT_DISCORD_HWID_URL,
+    "hwid_reset_cooldown_sec": 60,    # Minimum gap between Discord HWID reset requests
     "blocked_accounts": [],
     "used_cookies": []
 }
@@ -81,11 +122,11 @@ ASCII_BANNER = f"""{C_BOLD}{C_BLUE}
  ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚═╝     ╚═╝{C_RESET}"""
 
 # ==============================================================================
-# EMBEDDED LUA AUTOEXECUTE SUITE (FULL PS99 HEADLESS RAM/CPU + LOCAL BRIDGE)
+# EMBEDDED LUA AUTOEXECUTE SUITE (CRASH-SAFE LOW-RAM PS99 HEADLESS + BRIDGE)
 # ==============================================================================
 LUA_HEADLESS_RAM = r"""--!optimize 2
--- Managed by XUANTAM REJOIN: Peak Headless v8.3 (Zero-Thrash RAM-First + Budgeted Queue Strip + Local Bridge)
-local HEADLESS_CFG_SIG = "xuantam_v83_true_12_8_192"
+-- Managed by XUANTAM REJOIN v4.4: Crash-Safe Multi-Tab Headless (Zero-Thrash RAM + 5 FPS Idle)
+local HEADLESS_CFG_SIG = "xuantam_v91_safe_10tab_8_5"
 if getgenv and getgenv().__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and getgenv().__XUANTAM_HEADLESS_ACTIVE then return end
 local HEADLESS_RUN_ID = 0
 if getgenv then
@@ -106,25 +147,6 @@ if getgenv then
             local c = g[k]
             if c then pcall(function() c:Disconnect() end) end
             g[k] = nil
-        end
-        for _, k in ipairs({ "__XUANTAM_HEADLESS_EXTRA_CONNS", "__XUANTAM_HEADLESS_PLAYER_CONNS", "__XUANTAM_HEADLESS_ANIM_CONNS" }) do
-            local t = g[k]
-            if type(t) == "table" then
-                for _, c in pairs(t) do pcall(function() c:Disconnect() end) end
-            end
-            g[k] = nil
-        end
-        if type(g.__XUANTAM_DISABLED_SCRIPTS) == "table" then
-            for _, s in ipairs(g.__XUANTAM_DISABLED_SCRIPTS) do
-                pcall(function() if s and s.Parent then s.Disabled = false end end)
-            end
-            g.__XUANTAM_DISABLED_SCRIPTS = {}
-        end
-        if type(g.__XUANTAM_DISABLED_GUIS) == "table" then
-            for sg in pairs(g.__XUANTAM_DISABLED_GUIS) do
-                pcall(function() if sg and sg.Parent then sg.Enabled = true end end)
-            end
-            g.__XUANTAM_DISABLED_GUIS = {}
         end
         pcall(function() game:GetService("RunService"):Set3dRenderingEnabled(true) end)
         pcall(function()
@@ -151,10 +173,10 @@ local function isCurrentRun()
 end
 
 local DISABLE_3D_RENDER = true
-local TARGET_FPS_CAP = 8
+local TARGET_FPS_CAP = 10
 local IDLE_FPS_CAP = 5
 local GOVERNOR_BOOT_CLOCK = os.clock()
-local fpsBoostUntil = GOVERNOR_BOOT_CLOCK + 150
+local fpsBoostUntil = GOVERNOR_BOOT_CLOCK + 140
 
 local function currentFpsCap()
     local nowC = os.clock()
@@ -166,7 +188,7 @@ local function currentFpsCap()
         local lib = rs and rs:FindFirstChild("Library")
         if lib and (lib:FindFirstChild("Variables") or (lib:FindFirstChild("Client") and lib.Client:FindFirstChild("Variables"))) then
             local pl = game:GetService("Players").LocalPlayer
-            if pl and pl:GetAttribute("__LOADED") ~= true and (nowC - GOVERNOR_BOOT_CLOCK) < 180 then
+            if pl and pl:GetAttribute("__LOADED") ~= true and (nowC - GOVERNOR_BOOT_CLOCK) < 170 then
                 return true
             end
         end
@@ -178,8 +200,8 @@ local function currentFpsCap()
     return IDLE_FPS_CAP
 end
 
+-- Safe FastFlags only: avoids swapchain/surface resize crashes when switching between 10 tabs
 local FAST_FLAGS = {
-    {"DFFlagDebugPauseVoxelizer", "DebugPauseVoxelizer", "true"},
     {"DFIntTextureCompositorActiveJobs", "TextureCompositorActiveJobs", "1"},
     {"DFIntPerformanceControlTextureQualityBestUtility", "PerformanceControlTextureQualityBestUtility", "-1"},
     {"DFIntCSGLevelOfDetailSwitchingDistance", "CSGLevelOfDetailSwitchingDistance", "0"},
@@ -187,16 +209,12 @@ local FAST_FLAGS = {
     {"DFIntDebugFRMQualityLevelOverride", "DebugFRMQualityLevelOverride", "1"},
     {"FIntFRMMinGrassDistance", "FRMMinGrassDistance", "0"},
     {"FIntFRMMaxGrassDistance", "FRMMaxGrassDistance", "0"},
-    {"FIntTaskSchedulerAutoThreadLimit", "TaskSchedulerAutoThreadLimit", "2"},
-    {"DFIntTaskSchedulerTargetFps", "TaskSchedulerTargetFps", "8"},
-    {"FIntTaskSchedulerThreadMin", "TaskSchedulerThreadMin", "1"},
-    {"DFIntDebugDynamicRenderKiloPixels", "DebugDynamicRenderKiloPixels", "16"},
-    {"DFIntMaxFrameBufferSize", "MaxFrameBufferSize", "1"},
+    {"DFIntTaskSchedulerTargetFps", "TaskSchedulerTargetFps", "10"},
     {"FIntRenderLocalLightUpdatesMax", "RenderLocalLightUpdatesMax", "0"},
     {"FIntRenderLocalLightUpdatesMin", "RenderLocalLightUpdatesMin", "0"},
     {"DFIntHttpCacheCleanMinFilesRequired", "HttpCacheCleanMinFilesRequired", "1"},
     {"DFIntHttpCacheCleanMaxFilesToKeep", "HttpCacheCleanMaxFilesToKeep", "1"},
-    {"DFIntHttpCacheCleanScheduleAfterMs", "HttpCacheCleanScheduleAfterMs", "30000"},
+    {"DFIntHttpCacheCleanScheduleAfterMs", "HttpCacheCleanScheduleAfterMs", "20000"},
     {"FIntRenderMaxShadowAtlasUsageBeforeDownscale", "RenderMaxShadowAtlasUsageBeforeDownscale", "0"},
     {"FIntDebugForceMSAASamples", "DebugForceMSAASamples", "0"},
     {"FIntTerrainOTAMaxTextureSize", "TerrainOTAMaxTextureSize", "4"},
@@ -216,45 +234,44 @@ local FAST_FLAGS = {
     {"FFlagEnableInGameMenuChrome", "EnableInGameMenuChrome", "false"},
     {"FFlagEnableBubbleChatFromChatService", "EnableBubbleChatFromChatService", "false"},
     {"DFIntRenderClampRoughnessMax", "RenderClampRoughnessMax", "0"},
-    {"DFIntMemoryUtilityCurveTotalMemoryReserve", "MemoryUtilityCurveTotalMemoryReserve", "1800000000"},
     {"DFIntPerformanceControlSoundCacheFixedHeadroomMB", "PerformanceControlSoundCacheFixedHeadroomMB", "1"},
     {"FIntVulkanAllocatorMaxPooledAllocationKB", "VulkanAllocatorMaxPooledAllocationKB", "32"},
     {"FIntLuauGcGoal", "LuauGcGoal", "105"},
-    {"FIntLuauGcGoalStartup", "LuauGcGoalStartup", "140"},
-    {"FIntLuauGcStartupWorkingSetMb", "LuauGcStartupWorkingSetMb", "32"},
-    {"DFIntLuauGcStepMul", "LuauGcStepMul", "350"},
+    {"FIntLuauGcGoalStartup", "LuauGcGoalStartup", "130"},
+    {"FIntLuauGcStartupWorkingSetMb", "LuauGcStartupWorkingSetMb", "24"},
+    {"DFIntLuauGcStepMul", "LuauGcStepMul", "300"},
     {"DFIntLuauGcStepSizeKb", "LuauGcStepSizeKb", "16"},
     {"FIntDefaultMeshCacheSizeMB", "DefaultMeshCacheSizeMB", "2"},
     {"DFIntNetworkStreamingGCMaxMicroSecondLimit", "NetworkStreamingGCMaxMicroSecondLimit", "8000"},
     {"DFIntNetworkStreamingGCUrgentMaxMicroSecondLimit", "NetworkStreamingGCUrgentMaxMicroSecondLimit", "12000"},
-    {"DFIntStreamJobNOUVolumeCap", "StreamJobNOUVolumeCap", "1500"},
-    {"DFIntMaxClientSimulationRadius", "MaxClientSimulationRadius", "200"},
+    {"DFIntStreamJobNOUVolumeCap", "StreamJobNOUVolumeCap", "1000"},
+    {"DFIntMaxClientSimulationRadius", "MaxClientSimulationRadius", "120"},
     {"FFlagAdServiceEnabled", "AdServiceEnabled", "false"},
     {"FFlagAnimationClipMemCacheEnabled", "AnimationClipMemCacheEnabled", "false"},
     {"FFlagRenderNoLowFrmBloom", "RenderNoLowFrmBloom", "true"},
     {"FFlagRenderReleaseDeviceCacheOnGarbageCollect", "RenderReleaseDeviceCacheOnGarbageCollect", "true"},
-    {"DFIntUITextureHighMaxTotalTextureMemoryMB", "UITextureHighMaxTotalTextureMemoryMB", "12"},
+    {"DFIntUITextureHighMaxTotalTextureMemoryMB", "UITextureHighMaxTotalTextureMemoryMB", "8"},
     {"DFIntUITextureLowMaxTotalTextureMemoryMB", "UITextureLowMaxTotalTextureMemoryMB", "4"},
-    {"DFIntRenderTextureTargetPercentUsageOfRam", "RenderTextureTargetPercentUsageOfRam", "10"},
+    {"DFIntRenderTextureTargetPercentUsageOfRam", "RenderTextureTargetPercentUsageOfRam", "8"},
     {"DFIntRenderTextureMipBias", "RenderTextureMipBias", "4"},
     {"FFlagRenderParticlesCapNonVisibleEmission", "RenderParticlesCapNonVisibleEmission", "true"},
-    {"DFIntMaxAudibleSoundChannels", "MaxAudibleSoundChannels", "4"},
+    {"DFIntMaxAudibleSoundChannels", "MaxAudibleSoundChannels", "2"},
     {"FIntSoundCacheMinBudgetMB", "SoundCacheMinBudgetMB", "1"},
-    {"FIntAnimationClipCacheBytes", "AnimationClipCacheBytes", "4194304"},
-    {"DFIntTerrainGpuMeshMemoryTargetMib", "TerrainGpuMeshMemoryTargetMib", "4"},
+    {"FIntAnimationClipCacheBytes", "AnimationClipCacheBytes", "2097152"},
+    {"DFIntTerrainGpuMeshMemoryTargetMib", "TerrainGpuMeshMemoryTargetMib", "2"},
     {"DFFlagStreamingUnsubscribedTerrainGCEveryStep", "StreamingUnsubscribedTerrainGCEveryStep", "true"},
     {"DFIntMemCacheMaxCapacityMB", "MemCacheMaxCapacityMB", "2"},
     {"FFlagHttpCacheForcedAssetEviction", "HttpCacheForcedAssetEviction", "true"},
     {"FFlagFixTextureCompositorFramebufferManagement2", "FixTextureCompositorFramebufferManagement2", "true"},
-    {"DFIntMaxCompressedStreamsMemory", "MaxCompressedStreamsMemory", "33554432"},
-    {"DFIntPhysicsStepLimitMaxFPS", "PhysicsStepLimitMaxFPS", "30"},
-    {"DFIntPhysicsStepLimitDutyPercent", "PhysicsStepLimitDutyPercent", "60"},
+    {"DFIntMaxCompressedStreamsMemory", "MaxCompressedStreamsMemory", "16777216"},
+    {"DFIntPhysicsStepLimitMaxFPS", "PhysicsStepLimitMaxFPS", "25"},
+    {"DFIntPhysicsStepLimitDutyPercent", "PhysicsStepLimitDutyPercent", "50"},
     {"DFFlagRakNetCapSplitPacketAllocation", "RakNetCapSplitPacketAllocation", "true"},
     {"DFFlagRakNetLimitReceiveQueue", "RakNetLimitReceiveQueue", "true"},
     {"DFFlagRakNetEnsureAckSendLoopIsFinite", "RakNetEnsureAckSendLoopIsFinite", "true"},
     {"DFFlagRakNetDetectRecvThreadOverload", "RakNetDetectRecvThreadOverload", "true"},
     {"DFFlagPerformanceControlLowPowerTextureQualityEnabled", "PerformanceControlLowPowerTextureQualityEnabled", "true"},
-    {"DFIntPerformanceControlLowPowerTextureQualityPercent", "PerformanceControlLowPowerTextureQualityPercent", "25"},
+    {"DFIntPerformanceControlLowPowerTextureQualityPercent", "PerformanceControlLowPowerTextureQualityPercent", "20"},
     {"DFFlagDebugMuteVoiceOutputThroughFmod", "DebugMuteVoiceOutputThroughFmod", "true"},
 }
 
@@ -307,7 +324,7 @@ local function enforceFpsGovernor()
     end
 end
 
-local function applyEngineCaps()
+local function applyEngineCaps(allowDisable3D)
     enforceFpsGovernor()
     pcall(function()
         settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
@@ -320,10 +337,12 @@ local function applyEngineCaps()
         pcall(function() ugs.ReducedMotion = true end)
         pcall(function() ugs.VignetteEnabled = false end)
     end)
-    pcall(function()
-        local rs = game:GetService("RunService")
-        rs:Set3dRenderingEnabled(not DISABLE_3D_RENDER)
-    end)
+    if allowDisable3D then
+        pcall(function()
+            local rs = game:GetService("RunService")
+            rs:Set3dRenderingEnabled(not DISABLE_3D_RENDER)
+        end)
+    end
     pcall(function()
         local ws = game:GetService("Workspace")
         local lt = game:GetService("Lighting")
@@ -341,7 +360,7 @@ local function applyEngineCaps()
         lt.Brightness = 0
         pcall(function() lt.EnvironmentDiffuseScale = 0; lt.EnvironmentSpecularScale = 0 end)
         if ws.StreamingEnabled then
-            pcall(function() ws.StreamingMinRadius = 96; ws.StreamingTargetRadius = 192 end)
+            pcall(function() ws.StreamingMinRadius = 64; ws.StreamingTargetRadius = 128 end)
         end
     end)
     pcall(function()
@@ -351,9 +370,6 @@ local function applyEngineCaps()
         pcall(function() stg:SetCore("PointsNotificationsActive", false) end)
     end)
 end
-
-applyFastFlags()
-applyEngineCaps()
 
 local PS99_RUNTIME_MUTE_GUIS = {
     ["GUIFX Holder"] = true, ["WelcomeBackFlyLayer"] = true, ["EggOpenAnimation"] = true,
@@ -374,7 +390,11 @@ local PS99_RUNTIME_MUTE_GUIS = {
 
 task.spawn(function()
     if not game:IsLoaded() then game.Loaded:Wait() end
-    applyEngineCaps()
+    task.wait(2.5)
+    if not isCurrentRun() then return end
+
+    applyFastFlags()
+    applyEngineCaps(false)
 
     local Players = game:GetService("Players")
     local RunService = game:GetService("RunService")
@@ -389,6 +409,10 @@ task.spawn(function()
         Players.PlayerAdded:Wait()
         lp = Players.LocalPlayer
     end
+
+    task.wait(3.0)
+    if not isCurrentRun() then return end
+    applyEngineCaps(true)
 
     pcall(function()
         lp.Idled:Connect(function()
@@ -485,7 +509,6 @@ task.spawn(function()
         SoundService.AmbientReverb = Enum.ReverbType.NoReverb
     end)
 
-    -- Budgeted initial sweep (2ms slice to prevent freeze/crash on 50k+ part maps)
     task.spawn(function()
         local okD, desc = pcall(function() return Workspace:GetDescendants() end)
         if okD and desc then
@@ -516,8 +539,8 @@ task.spawn(function()
         if DISABLE_3D_RENDER then
             pcall(function() RunService:Set3dRenderingEnabled(false) end)
         end
-        if (tickCount % 8) == 0 then
-            pcall(collectgarbage, "collect")
+        if (tickCount % 2) == 0 then
+            pcall(collectgarbage, "step", 200)
         end
         if (tickCount % 20) == 0 then
             reapplyDynamicFastFlags()
@@ -526,8 +549,8 @@ task.spawn(function()
 end)
 """
 
-LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
-local BRIDGE_VER = 12
+LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v4.4: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
+local BRIDGE_VER = 15
 if getgenv and getgenv().__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then
     getgenv().__XUANTAM_CONSOLE_BRIDGE = true
@@ -662,7 +685,7 @@ task.spawn(function()
 end)
 """
 
-LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN: High-Contrast Account Name Overlay
+LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v4.4: High-Contrast Account Name Overlay
 if getgenv and getgenv().__XUANTAM_TAB_OVERLAY then return end
 if getgenv then getgenv().__XUANTAM_TAB_OVERLAY = true end
 
@@ -706,6 +729,261 @@ task.spawn(function()
 end)
 """
 
+LUA_SCRIPTS_MAP = {
+    "xuantam_headless_ram.lua": LUA_HEADLESS_RAM,
+    "xuantam_console_bridge.lua": LUA_CONSOLE_BRIDGE,
+    "xuantam_tabname.lua": LUA_TABNAME,
+}
+
+# ==============================================================================
+# DISCORD LUARMOR AUTO RESET HWID ENGINE (OPTION 15)
+# ==============================================================================
+DISCORD_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _build_super_properties():
+    props = {
+        "os": "Windows",
+        "browser": "Chrome",
+        "device": "",
+        "system_locale": "en-US",
+        "browser_user_agent": DISCORD_USER_AGENT,
+        "browser_version": "131.0.0.0",
+        "os_version": "10",
+        "referrer": "",
+        "referring_domain": "",
+        "referrer_current": "",
+        "referring_domain_current": "",
+        "release_channel": "stable",
+        "client_build_number": 346892,
+        "client_event_source": None,
+    }
+    return base64.b64encode(json.dumps(props, separators=(",", ":")).encode("utf-8")).decode("ascii")
+
+
+_SUPER_PROPS_B64 = _build_super_properties()
+
+
+def clean_discord_token(raw_token):
+    tok = (raw_token or "").strip().strip('"').strip("'")
+    if tok.lower().startswith("bearer "):
+        tok = tok[7:].strip()
+    return tok
+
+
+def mask_token(tok):
+    t = clean_discord_token(tok)
+    if not t:
+        return "Not Set"
+    if len(t) <= 12:
+        return "***" + t[-3:]
+    return t[:6] + "..." + t[-4:]
+
+
+def parse_discord_message_url(url):
+    s = (url or "").strip()
+    m = re.search(
+        r"(?:discord(?:app)?\.com)/channels/(@me|\d{15,22})/(\d{15,22})/(\d{15,22})",
+        s,
+        re.I,
+    )
+    if not m:
+        return None, None, None
+    return m.group(1), m.group(2), m.group(3)
+
+
+def _discord_headers(token, referer_url="https://discord.com/channels/@me"):
+    return {
+        "Authorization": clean_discord_token(token),
+        "Content-Type": "application/json",
+        "Accept": "*/*",
+        "User-Agent": DISCORD_USER_AGENT,
+        "X-Super-Properties": _SUPER_PROPS_B64,
+        "X-Discord-Locale": "en-US",
+        "Origin": "https://discord.com",
+        "Referer": referer_url,
+    }
+
+
+def _discord_http_json(method, url, token, payload=None, referer_url="https://discord.com/channels/@me", timeout=12):
+    body = None
+    if payload is not None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers=_discord_headers(token, referer_url=referer_url),
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.getcode()
+            raw = resp.read().decode("utf-8", errors="ignore")
+            data = json.loads(raw) if raw.strip() else {}
+            return status, data, ""
+    except urllib.error.HTTPError as e:
+        raw = ""
+        try:
+            raw = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            data = {"raw": raw[:200]}
+        return e.code, data, str(e)
+    except Exception as e:
+        return 0, {}, str(e)
+
+
+def validate_discord_token(token):
+    tok = clean_discord_token(token)
+    if not tok:
+        return False, "Empty token"
+    code, data, err = _discord_http_json("GET", "https://discord.com/api/v9/users/@me", tok)
+    if code == 200 and isinstance(data, dict) and data.get("id"):
+        uname = data.get("username", "unknown")
+        uid = data.get("id", "")
+        return True, f"{uname} (ID: {uid})"
+    msg = data.get("message", err) if isinstance(data, dict) else err
+    return False, f"HTTP {code}: {msg}"
+
+
+def find_reset_hwid_button(message_obj):
+    if not isinstance(message_obj, dict):
+        return None, None
+    fallback_btn = None
+    for row in message_obj.get("components", []) or []:
+        for comp in row.get("components", []) or []:
+            if comp.get("type") != 2:
+                continue
+            cid = comp.get("custom_id")
+            if not cid:
+                continue
+            lbl = str(comp.get("label") or "").strip()
+            low_lbl = lbl.lower()
+            low_cid = str(cid).lower()
+            if "reset hwid" in low_lbl or "reset_hwid" in low_cid or "resethwid" in low_cid:
+                return cid, lbl or "Reset HWID"
+            if fallback_btn is None and ("hwid" in low_lbl or "hwid" in low_cid):
+                fallback_btn = (cid, lbl or "HWID")
+    return fallback_btn if fallback_btn else (None, None)
+
+
+def trigger_discord_hwid_reset(token, message_url):
+    tok = clean_discord_token(token)
+    if not tok:
+        return False, "Discord token not set (configure in Menu 15)."
+
+    guild_id, channel_id, message_id = parse_discord_message_url(message_url)
+    if not channel_id or not message_id:
+        return False, f"Invalid Discord message URL: {message_url}"
+
+    referer = f"https://discord.com/channels/{guild_id}/{channel_id}"
+    fetch_url = f"https://discord.com/api/v9/channels/{channel_id}/messages?around={message_id}&limit=5"
+    code, msgs, err = _discord_http_json("GET", fetch_url, tok, referer_url=referer)
+    if code != 200 or not isinstance(msgs, list):
+        detail = msgs.get("message", err) if isinstance(msgs, dict) else err
+        return False, f"Fetch message failed (HTTP {code}: {detail})"
+
+    target_msg = None
+    for m in msgs:
+        if isinstance(m, dict) and str(m.get("id")) == str(message_id):
+            target_msg = m
+            break
+    if not target_msg:
+        return False, f"Message {message_id} not found in channel {channel_id} (check server access)."
+
+    app_id = str(
+        target_msg.get("application_id")
+        or (target_msg.get("author") or {}).get("id")
+        or ""
+    )
+    if not app_id:
+        return False, "Could not resolve application_id from target message."
+
+    custom_id, btn_label = find_reset_hwid_button(target_msg)
+    if not custom_id:
+        return False, f"No 'Reset HWID' button found on message {message_id}."
+
+    nonce = str(((int(time.time() * 1000) - 1420070400000) << 22) | random.randint(0, 0x3FFFFF))
+    payload = {
+        "type": 3,
+        "nonce": nonce,
+        "guild_id": None if guild_id == "@me" else str(guild_id),
+        "channel_id": str(channel_id),
+        "message_flags": int(target_msg.get("flags", 0)),
+        "message_id": str(message_id),
+        "application_id": app_id,
+        "session_id": uuid.uuid4().hex,
+        "data": {
+            "component_type": 2,
+            "custom_id": custom_id,
+        },
+    }
+    post_code, post_data, post_err = _discord_http_json(
+        "POST",
+        "https://discord.com/api/v9/interactions",
+        tok,
+        payload=payload,
+        referer_url=referer,
+    )
+    if post_code in (200, 204):
+        return True, f"Clicked '{btn_label}' OK (HTTP {post_code})"
+    if post_code == 429 and isinstance(post_data, dict):
+        wait_s = post_data.get("retry_after", "?")
+        return False, f"Discord rate-limited (429), retry after {wait_s}s"
+    detail = post_data.get("message", post_err) if isinstance(post_data, dict) else post_err
+    return False, f"Interaction failed (HTTP {post_code}: {detail})"
+
+
+class HwidResetWorker:
+    """Non-blocking background worker so Discord HWID resets never stall the monitor loop."""
+
+    def __init__(self, cfg, log_cb):
+        self.cfg = cfg
+        self.log_cb = log_cb
+        self._lock = threading.Lock()
+        self._pending_reason = ""
+        self._last_attempt_at = 0.0
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def request_reset(self, reason):
+        if not self.cfg.get("auto_reset_hwid"):
+            return
+        if not clean_discord_token(self.cfg.get("discord_token", "")):
+            return
+        with self._lock:
+            self._pending_reason = reason
+
+    def stop(self):
+        self._running = False
+
+    def _loop(self):
+        while self._running:
+            reason = ""
+            now = time.time()
+            cooldown = max(15, int(self.cfg.get("hwid_reset_cooldown_sec", 60)))
+            with self._lock:
+                if self._pending_reason and (now - self._last_attempt_at) >= cooldown:
+                    reason = self._pending_reason
+                    self._pending_reason = ""
+                    self._last_attempt_at = now
+            if reason:
+                ok, msg = trigger_discord_hwid_reset(
+                    self.cfg.get("discord_token", ""),
+                    self.cfg.get("discord_hwid_url", DEFAULT_DISCORD_HWID_URL),
+                )
+                prefix = "[HWID ✓]" if ok else "[HWID !]"
+                self.log_cb(f"{prefix} ({reason}) {msg}")
+            time.sleep(1.0)
+
+
 # ==============================================================================
 # ULTRA-LIGHTWEIGHT SYSTEM MONITOR (/proc DIRECT READ -> ~0.13% CPU)
 # ==============================================================================
@@ -719,7 +997,6 @@ class SystemMonitor:
         self.sys_ram_pct = 50.0
 
     def get_cpu_ram(self):
-        # 1. Measure THIS Python tool process CPU% (matches psutil.Process().cpu_percent() -> ~0.13%)
         try:
             with open("/proc/self/stat", "r") as f:
                 s_line = f.read()
@@ -742,7 +1019,6 @@ class SystemMonitor:
         except Exception:
             pass
 
-        # 2. Measure THIS Python tool process RAM% (matches psutil.Process().memory_percent()) + track system RAM
         try:
             mem_total = 0.0
             mem_avail = 0.0
@@ -772,7 +1048,7 @@ class SystemMonitor:
 
 
 # ==============================================================================
-# ATOMIC FILE & SYSTEM HELPERS (CRASH-SAFE)
+# ATOMIC FILE, ROOT OOM SHIELD & SYSTEM HELPERS
 # ==============================================================================
 def ensure_dirs():
     try:
@@ -811,11 +1087,73 @@ def load_json(path, default):
         return default
 
 
-def run_cmd(cmd, timeout=12):
+class _CRLFStreamWrapper:
+    """Ensures every newline written to a TTY emits \r\n even if Android su clears ONLCR."""
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, data):
+        if not data:
+            return 0
+        if isinstance(data, str) and "\n" in data:
+            data = data.replace("\r\n", "\n").replace("\n", "\r\n")
+        return self._stream.write(data)
+
+    def flush(self):
+        return self._stream.flush()
+
+    def isatty(self):
+        return getattr(self._stream, "isatty", lambda: False)()
+
+    def fileno(self):
+        return self._stream.fileno()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def restore_tty_mode():
+    """Restores OPOST|ONLCR and ICANON|ECHO on Termux PTY after su / Android binaries."""
+    if termios is None:
+        return
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            if not getattr(stream, "isatty", lambda: False)():
+                continue
+            fd = stream.fileno()
+            attrs = termios.tcgetattr(fd)
+            attrs[1] |= (termios.OPOST | termios.ONLCR)
+            attrs[3] |= (termios.ICANON | termios.ECHO | termios.ISIG)
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        except Exception:
+            pass
+
+
+def install_tty_guard():
+    restore_tty_mode()
+    try:
+        if getattr(sys.stdout, "isatty", lambda: False)() and not isinstance(sys.stdout, _CRLFStreamWrapper):
+            sys.stdout = _CRLFStreamWrapper(sys.stdout)
+        if getattr(sys.stderr, "isatty", lambda: False)() and not isinstance(sys.stderr, _CRLFStreamWrapper):
+            sys.stderr = _CRLFStreamWrapper(sys.stderr)
+    except Exception:
+        pass
+
+
+def get_term_cols(default=56):
+    try:
+        cols = shutil.get_terminal_size((default, 24)).columns
+        return max(44, cols)
+    except Exception:
+        return default
+
+
+def run_cmd(cmd, timeout=10):
     try:
         res = subprocess.run(
             cmd,
             shell=isinstance(cmd, str),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -833,7 +1171,85 @@ def is_root():
         return False
 
 
+def protect_termux_from_oom():
+    """Prevents Android LMKD & Phantom Process Killer from crashing Termux & this tool."""
+    if not is_root():
+        return
+    for pid_str in [str(os.getpid()), str(os.getppid())]:
+        try:
+            with open(f"/proc/{pid_str}/oom_score_adj", "w") as f:
+                f.write("-1000")
+        except Exception:
+            pass
+    try:
+        for pid_str in os.listdir("/proc"):
+            if not pid_str.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid_str}/cmdline", "rb") as f:
+                    raw = f.read().replace(b"\x00", b"").decode("utf-8", errors="ignore")
+                if "com.termux" in raw:
+                    with open(f"/proc/{pid_str}/oom_score_adj", "w") as f:
+                        f.write("-1000")
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    run_cmd(["settings", "put", "global", "settings_enable_monitor_phantom_procs", "false"], timeout=4)
+    run_cmd(["device_config", "put", "activity_manager", "max_phantom_processes", "2147483647"], timeout=4)
+
+    try:
+        with open("/sys/power/wake_lock", "w") as f:
+            f.write("xuantam_rejoin_guard")
+    except Exception:
+        pass
+
+
+def shield_running_roblox_pids(pids_dict):
+    """Lowers oom_score_adj on already-running Roblox tabs so Android LMKD doesn't kill Tab 1 when Tab 8 launches."""
+    if not is_root() or not pids_dict:
+        return
+    for _, pid in pids_dict.items():
+        try:
+            with open(f"/proc/{pid}/oom_score_adj", "w") as f:
+                f.write("-300")
+        except Exception:
+            pass
+
+
+def relieve_system_memory():
+    """Safely drops Linux page/dentry caches under high RAM pressure without killing apps."""
+    if not is_root():
+        return
+    try:
+        os.sync()
+        with open("/proc/sys/vm/drop_caches", "w") as f:
+            f.write("1")
+    except Exception:
+        pass
+
+
+def clear_package_transient_cache(pkg):
+    """Clears volatile shader/GPU/WebView caches of a crashed package so it doesn't crash-loop on relaunch."""
+    data_dir = get_pkg_data_dir(pkg)
+    for sub in [
+        "cache",
+        "code_cache",
+        "app_webview/Default/GPUCache",
+        "app_webview/Default/Code Cache",
+        "app_webview/Default/DawnCache",
+    ]:
+        cpath = f"{data_dir}/{sub}"
+        if os.path.isdir(cpath):
+            try:
+                shutil.rmtree(cpath, ignore_errors=True)
+            except Exception:
+                pass
+
+
 def clear_screen():
+    restore_tty_mode()
     sys.stdout.write("\033[2J\033[H")
     sys.stdout.flush()
 
@@ -849,102 +1265,236 @@ def mask_name(name, enabled=True):
 
 
 # ==============================================================================
-# EXECUTOR AUTOEXECUTE DEPLOYER & LOCAL HEARTBEAT BRIDGE
+# AUTOEXECUTE SELF-HEALING AUDITOR & MULTI-PATH LUA DEPLOYER (DELTA + NOKA)
 # ==============================================================================
-EXECUTOR_AUTOEXEC_DIRS = [
-    "/storage/emulated/0/Delta/Autoexecute",
-    "/sdcard/Delta/Autoexecute",
-    "/storage/emulated/0/Codex/Autoexecute",
-    "/storage/emulated/0/Fluxus/Autoexecute",
-    "/storage/emulated/0/Arceus X/Autoexecute",
+STORAGE_ROOTS = [
+    "/storage/emulated/0",
+    "/sdcard",
+    "/data/media/0",
 ]
 
-BRIDGE_SEARCH_DIRS = [
-    "/storage/emulated/0/Delta/Workspace/oc_bridge",
-    "/sdcard/Delta/Workspace/oc_bridge",
-    "/storage/emulated/0/Codex/Workspace/oc_bridge",
-    "/storage/emulated/0/Fluxus/Workspace/oc_bridge",
+EXECUTOR_NAMES = [
+    "Delta", "delta", "Noka", "noka", "NokaDelta", "Noka Delta", "NokaPremium",
+    "Codex", "codex", "Fluxus", "fluxus",
+    "Arceus X", "ArceusX", "Hydrogen", "Krnl", "VegaX", "Ronix", "Cryptic"
 ]
 
+AUTOEXEC_SUBNAMES = ["Autoexecute", "autoexec", "AutoExec"]
 
-def deploy_lua_scripts():
-    deployed = 0
-    target_dirs = list(EXECUTOR_AUTOEXEC_DIRS)
-    extra_globs = [
-        "/storage/emulated/0/*Delta*/Autoexecute",
-        "/storage/emulated/0/*delta*/Autoexecute",
-        "/storage/emulated/0/*Codex*/Autoexecute",
-        "/storage/emulated/0/*Fluxus*/Autoexecute",
-        "/storage/emulated/0/*Arceus*/Autoexecute",
-        "/data/data/*/files/*/Autoexecute",
-        "/data/user/*/*/files/*/Autoexecute",
-    ]
-    for pat in extra_globs:
-        for extra in glob.glob(pat):
-            if extra not in target_dirs:
-                target_dirs.append(extra)
+_CACHED_BRIDGE_ROOTS = []
+_CACHED_BRIDGE_TS = 0.0
 
-    if not os.path.exists("/storage/emulated/0/Delta/Autoexecute"):
+
+def _discover_autoexecute_dirs(known_pkgs=None):
+    """Finds EVERY possible executor Autoexecute/autoexec folder on shared & app-private storage (Delta + Noka)."""
+    found = []
+
+    def _add(path):
+        if path and path not in found:
+            found.append(path)
+
+    for sroot in STORAGE_ROOTS:
+        if not os.path.isdir(sroot):
+            continue
+        for ex in EXECUTOR_NAMES:
+            ex_dir = os.path.join(sroot, ex)
+            if os.path.isdir(ex_dir):
+                matched_sub = False
+                for sub in AUTOEXEC_SUBNAMES:
+                    cand = os.path.join(ex_dir, sub)
+                    if os.path.isdir(cand):
+                        _add(cand)
+                        matched_sub = True
+                if not matched_sub:
+                    _add(os.path.join(ex_dir, "Autoexecute"))
+        for pat in (
+            f"{sroot}/*Delta*/Autoexecute",
+            f"{sroot}/*delta*/autoexec",
+            f"{sroot}/*Noka*/Autoexecute",
+            f"{sroot}/*noka*/autoexec",
+            f"{sroot}/*Codex*/Autoexecute",
+            f"{sroot}/*Fluxus*/Autoexecute",
+            f"{sroot}/*Arceus*/Autoexecute",
+        ):
+            for hit in glob.glob(pat):
+                _add(hit)
+
+    for default_delta in ("/storage/emulated/0/Delta/Autoexecute", "/data/media/0/Delta/Autoexecute"):
+        parent = os.path.dirname(os.path.dirname(default_delta))
+        if os.path.isdir(parent):
+            _add(default_delta)
+
+    if known_pkgs:
+        for p in known_pkgs:
+            ddir = get_pkg_data_dir(p)
+            for pat in (
+                f"{ddir}/files/*/Autoexecute",
+                f"{ddir}/files/*/autoexec",
+                f"{ddir}/files/Delta/Autoexecute",
+                f"{ddir}/files/Noka/Autoexecute",
+                f"{ddir}/app_delta/Autoexecute",
+            ):
+                for hit in glob.glob(pat):
+                    _add(hit)
+            for ex_sub in ("Delta", "Noka"):
+                if os.path.isdir(f"{ddir}/files/{ex_sub}"):
+                    _add(f"{ddir}/files/{ex_sub}/Autoexecute")
+            for sroot in STORAGE_ROOTS:
+                ext_pkg = f"{sroot}/Android/data/{p}/files"
+                if os.path.isdir(ext_pkg):
+                    for hit in glob.glob(f"{ext_pkg}/*/Autoexecute") + glob.glob(f"{ext_pkg}/*/autoexec"):
+                        _add(hit)
+                    for ex_sub in ("Delta", "Noka"):
+                        if os.path.isdir(f"{ext_pkg}/{ex_sub}"):
+                            _add(f"{ext_pkg}/{ex_sub}/Autoexecute")
+
+    return found
+
+
+def verify_and_repair_autoexecute(known_pkgs=None, force_rewrite=False):
+    target_dirs = _discover_autoexecute_dirs(known_pkgs)
+    dirs_checked = 0
+    files_repaired = 0
+    files_ok = 0
+
+    media_uid, media_gid = None, None
+    try:
+        st = os.stat("/data/media/0")
+        media_uid, media_gid = st.st_uid, st.st_gid
+    except Exception:
         try:
-            os.makedirs("/storage/emulated/0/Delta/Autoexecute", exist_ok=True)
+            st = os.stat("/storage/emulated/0")
+            media_uid, media_gid = st.st_uid, st.st_gid
         except Exception:
             pass
 
-    scripts = {
-        "xuantam_headless_ram.lua": LUA_HEADLESS_RAM,
-        "xuantam_console_bridge.lua": LUA_CONSOLE_BRIDGE,
-        "xuantam_tabname.lua": LUA_TABNAME,
-    }
-
     for d in target_dirs:
-        if os.path.isdir(d):
-            for fname, content in scripts.items():
+        try:
+            if not os.path.isdir(d):
+                os.makedirs(d, exist_ok=True)
+            if media_uid is not None and media_gid is not None:
                 try:
-                    with open(os.path.join(d, fname), "w", encoding="utf-8") as f:
-                        f.write(content)
-                    deployed += 1
+                    os.chown(os.path.dirname(d), media_uid, media_gid)
+                    os.chmod(os.path.dirname(d), 0o777)
+                    os.chown(d, media_uid, media_gid)
+                    os.chmod(d, 0o777)
                 except Exception:
                     pass
-    return deployed
+        except Exception:
+            continue
+
+        if not os.path.isdir(d):
+            continue
+        dirs_checked += 1
+
+        for fname, content in LUA_SCRIPTS_MAP.items():
+            fpath = os.path.join(d, fname)
+            need_write = force_rewrite
+            if not need_write:
+                if not os.path.isfile(fpath):
+                    need_write = True
+                else:
+                    try:
+                        with open(fpath, "r", encoding="utf-8", errors="ignore") as rf:
+                            existing = rf.read()
+                        if existing != content:
+                            need_write = True
+                    except Exception:
+                        need_write = True
+
+            if need_write:
+                try:
+                    tmp_f = fpath + ".tmp"
+                    with open(tmp_f, "w", encoding="utf-8") as wf:
+                        wf.write(content)
+                    os.replace(tmp_f, fpath)
+                    if media_uid is not None and media_gid is not None:
+                        try:
+                            os.chown(fpath, media_uid, media_gid)
+                            os.chmod(fpath, 0o666)
+                        except Exception:
+                            pass
+                    files_repaired += 1
+                except Exception:
+                    try:
+                        with open(fpath, "w", encoding="utf-8") as wf:
+                            wf.write(content)
+                        files_repaired += 1
+                    except Exception:
+                        pass
+            else:
+                files_ok += 1
+
+    return dirs_checked, files_repaired, files_ok
 
 
-def read_all_heartbeats():
+def deploy_lua_scripts(known_pkgs=None):
+    _, repaired, ok = verify_and_repair_autoexecute(known_pkgs=known_pkgs, force_rewrite=True)
+    return repaired + ok
+
+
+def read_all_heartbeats(known_pkgs=None):
+    """Targeted O(1) heartbeat reader across shared & app-private Workspace/oc_bridge (Delta + Noka)."""
+    global _CACHED_BRIDGE_ROOTS, _CACHED_BRIDGE_TS
+    now = time.time()
+
+    if not _CACHED_BRIDGE_ROOTS or (now - _CACHED_BRIDGE_TS) > 25.0:
+        roots = []
+        for sroot in STORAGE_ROOTS:
+            for ex in EXECUTOR_NAMES:
+                cand = os.path.join(sroot, ex, "Workspace", "oc_bridge")
+                if cand not in roots:
+                    roots.append(cand)
+            for extra in glob.glob(f"{sroot}/*/Workspace/oc_bridge") + glob.glob(f"{sroot}/*/workspace/oc_bridge"):
+                if extra not in roots:
+                    roots.append(extra)
+        if known_pkgs:
+            for p in known_pkgs:
+                ddir = get_pkg_data_dir(p)
+                for pkg_ws in glob.glob(f"{ddir}/files/*/Workspace/oc_bridge") + glob.glob(f"{ddir}/files/*/workspace/oc_bridge"):
+                    if pkg_ws not in roots:
+                        roots.append(pkg_ws)
+                for sroot in STORAGE_ROOTS:
+                    for ext_ws in glob.glob(f"{sroot}/Android/data/{p}/files/*/Workspace/oc_bridge"):
+                        if ext_ws not in roots:
+                            roots.append(ext_ws)
+        _CACHED_BRIDGE_ROOTS = roots
+        _CACHED_BRIDGE_TS = now
+
     hb_by_uid = {}
     hb_by_user = {}
-    search_roots = list(BRIDGE_SEARCH_DIRS)
-    for extra in glob.glob("/storage/emulated/0/*/Workspace/oc_bridge"):
-        if extra not in search_roots:
-            search_roots.append(extra)
-    for pkg_ws in glob.glob("/data/data/*/files/*/Workspace/oc_bridge") + glob.glob("/data/user/*/*/files/*/Workspace/oc_bridge"):
-        if pkg_ws not in search_roots:
-            search_roots.append(pkg_ws)
-
-    for root in search_roots:
+    for root in _CACHED_BRIDGE_ROOTS:
         if not os.path.isdir(root):
             continue
-        for hb_file in glob.glob(os.path.join(root, "*", "heartbeat.json")):
-            try:
-                with open(hb_file, "r", encoding="utf-8") as f:
-                    obj = json.load(f)
-                if isinstance(obj, dict):
-                    uid = str(obj.get("user_id", ""))
-                    uname = str(obj.get("username", "")).lower()
-                    ts = int(obj.get("ts", 0))
-                    if uid:
-                        prev = hb_by_uid.get(uid)
-                        if not prev or ts >= int(prev.get("ts", 0)):
-                            hb_by_uid[uid] = obj
-                    if uname:
-                        prev_u = hb_by_user.get(uname)
-                        if not prev_u or ts >= int(prev_u.get("ts", 0)):
-                            hb_by_user[uname] = obj
-            except Exception:
-                continue
+        try:
+            for sub in os.listdir(root):
+                hb_file = os.path.join(root, sub, "heartbeat.json")
+                if not os.path.isfile(hb_file):
+                    continue
+                try:
+                    with open(hb_file, "r", encoding="utf-8") as f:
+                        obj = json.load(f)
+                    if isinstance(obj, dict):
+                        uid = str(obj.get("user_id", ""))
+                        uname = str(obj.get("username", "")).lower()
+                        ts = int(obj.get("ts", 0))
+                        if uid:
+                            prev = hb_by_uid.get(uid)
+                            if not prev or ts >= int(prev.get("ts", 0)):
+                                hb_by_uid[uid] = obj
+                        if uname:
+                            prev_u = hb_by_user.get(uname)
+                            if not prev_u or ts >= int(prev_u.get("ts", 0)):
+                                hb_by_user[uname] = obj
+                except Exception:
+                    continue
+        except Exception:
+            continue
     return hb_by_uid, hb_by_user
 
 
 # ==============================================================================
-# ANDROID PACKAGE, PROCESS, COOKIE & ACCOUNT HELPERS (ALL CLONES SUPPORTED)
+# ANDROID PACKAGE, PROCESS, COOKIE & ACCOUNT HELPERS (NOKA PREMIUM + CLONES)
 # ==============================================================================
 KNOWN_EXECUTOR_CLONE_HINTS = (
     "roblox", "rblx", "robiox", "delta", "codex", "fluxus", "arceus",
@@ -955,7 +1505,29 @@ KNOWN_EXECUTOR_CLONE_HINTS = (
 SYSTEM_PKG_PREFIXES = (
     "com.android.", "com.google.", "android", "com.redfinger.",
     "com.termux", "com.qualcomm.", "com.sec.", "com.miui.",
-    "com.huawei.", "com.oppo.", "com.vivo.", "org.lineageos."
+    "com.huawei.", "com.oppo.", "com.vivo.", "org.lineageos.",
+    "com.mediatek.", "com.samsung.", "com.osp.", "com.wssyncmldm",
+    "com.facebook.", "com.whatsapp", "com.instagram.", "org.chromium.",
+    "com.opera.", "com.UCMobile", "com.vng.", "com.zing.", "com.garena."
+)
+
+# Binary AndroidManifest.xml UTF-16LE and UTF-8 signatures unique to Roblox client APKs
+_ROBLOX_MANIFEST_SIGS = (
+    b"com.roblox.client",
+    b"ActivityProtocolLaunch",
+    "com.roblox.client".encode("utf-16le"),
+    "ActivityProtocolLaunch".encode("utf-16le"),
+)
+
+_ENGINE_SO_HINTS = (
+    "libroblox.so",
+    "libdelta",
+    "libcodex",
+    "libfluxus",
+    "libarceus",
+    "libhydrogen",
+    "libronix",
+    "libcryptic",
 )
 
 
@@ -989,8 +1561,55 @@ def get_pkg_user_id(pkg):
     return "0"
 
 
+def _read_packages_xml_codepaths():
+    """Parses /data/system/packages.xml (if plaintext XML) to map pkg -> codePath directly."""
+    mapping = {}
+    xml_path = "/data/system/packages.xml"
+    if not os.path.isfile(xml_path):
+        return mapping
+    try:
+        with open(xml_path, "rb") as f:
+            head = f.read(16)
+            if head.startswith(b"ABX"):  # Android 12+ binary XML
+                return mapping
+            f.seek(0)
+            txt = f.read().decode("utf-8", errors="ignore")
+        for m in re.finditer(r'<package\b([^>]+)>', txt):
+            attrs = m.group(1)
+            mn = re.search(r'\bname="([^"]+)"', attrs)
+            mc = re.search(r'\bcodePath="([^"]+)"', attrs)
+            if mn and mc:
+                mapping[mn.group(1)] = mc.group(1)
+    except Exception:
+        pass
+    return mapping
+
+
+def _index_data_app_dirs():
+    """Scans /data/app/ (both Android 10 flat and Android 11+ /data/app/~~hash/pkg-hash) to map pkg -> dir."""
+    idx = {}
+    for pattern in ("/data/app/*", "/data/app/*/*"):
+        for d in glob.glob(pattern):
+            if not os.path.isdir(d):
+                continue
+            bname = os.path.basename(d)
+            if bname.startswith("~~") or bname.startswith("vmdl"):
+                continue
+            pkg_part = bname.split("-", 1)[0].strip()
+            if "." in pkg_part and pkg_part not in idx:
+                idx[pkg_part] = d
+    return idx
+
+
+_APK_ENGINE_CACHE = {}
+
+
 def _apk_has_roblox_engine(apk_or_dir):
-    """Checks both extracted .so files and unextracted base/split APKs for libroblox.so."""
+    """
+    Inspects base.apk, split_*.apk, lib/*/, assets/ExtraContent, and AndroidManifest.xml
+    so in-app Noka clones (Noka PREMIUM 1..8) are detected even when split APKs or
+    custom package names are used, while excluding the Noka installer app itself.
+    """
     if not apk_or_dir:
         return False
     check_dirs = []
@@ -1002,26 +1621,56 @@ def _apk_has_roblox_engine(apk_or_dir):
         check_dirs.append(apk_or_dir)
 
     for d in check_dirs:
-        for lib_hit in glob.glob(os.path.join(d, "lib", "*", "libroblox.so")):
-            if os.path.exists(lib_hit):
+        for lib_hit in glob.glob(os.path.join(d, "lib", "*", "*.so")):
+            low_so = os.path.basename(lib_hit).lower()
+            if any(h in low_so for h in _ENGINE_SO_HINTS):
                 return True
-        for zf in glob.glob(os.path.join(d, "*.apk")):
+        for zf in sorted(glob.glob(os.path.join(d, "*.apk"))):
             if zf not in apk_files:
                 apk_files.append(zf)
 
-    import zipfile
     for zpath in apk_files[:4]:
         try:
+            st_m = os.path.getmtime(zpath)
+            cached = _APK_ENGINE_CACHE.get(zpath)
+            if cached and cached[0] == st_m:
+                if cached[1]:
+                    return True
+                continue
+        except Exception:
+            st_m = None
+        matched_zip = False
+        try:
             with zipfile.ZipFile(zpath, "r") as zf:
-                for entry in zf.namelist():
-                    if entry.endswith("libroblox.so") or "com/roblox/client" in entry:
+                names = zf.namelist()
+                for entry in names:
+                    low_e = entry.lower()
+                    if any(h in low_e for h in _ENGINE_SO_HINTS):
                         return True
+                    if (
+                        entry.startswith("assets/ExtraContent/")
+                        or entry.startswith("assets/PlatformContent/")
+                        or entry.startswith("assets/content/fonts/")
+                    ):
+                        return True
+                if "AndroidManifest.xml" in names:
+                    try:
+                        with zf.open("AndroidManifest.xml") as mf:
+                            manifest_bytes = mf.read(131072)
+                        if any(sig in manifest_bytes for sig in _ROBLOX_MANIFEST_SIGS):
+                            matched_zip = True
+                    except Exception:
+                        pass
         except Exception:
             continue
+        if st_m is not None:
+            _APK_ENGINE_CACHE[zpath] = (st_m, matched_zip)
+        if matched_zip:
+            return True
     return False
 
 
-def _is_roblox_clone_pkg(pkg, apk_path=""):
+def _is_roblox_clone_pkg(pkg, apk_path="", app_dir_index=None):
     low = pkg.lower()
     if low.startswith(SYSTEM_PKG_PREFIXES):
         return False
@@ -1029,12 +1678,19 @@ def _is_roblox_clone_pkg(pkg, apk_path=""):
         return True
 
     data_dir = get_pkg_data_dir(pkg)
-    for lib_hit in glob.glob(f"{data_dir}/lib/*/libroblox.so"):
-        if os.path.exists(lib_hit):
+    for lib_hit in glob.glob(f"{data_dir}/lib/*/*.so"):
+        if any(h in os.path.basename(lib_hit).lower() for h in _ENGINE_SO_HINTS):
             return True
+
+    if os.path.isfile(f"{data_dir}/shared_prefs/com.roblox.client_preferences.xml") or os.path.isdir(f"{data_dir}/files/rbx"):
+        return True
 
     if apk_path and _apk_has_roblox_engine(apk_path):
         return True
+
+    if app_dir_index and pkg in app_dir_index:
+        if _apk_has_roblox_engine(app_dir_index[pkg]):
+            return True
 
     for app_hit in (
         glob.glob(f"/data/app/*{pkg}*")
@@ -1045,15 +1701,42 @@ def _is_roblox_clone_pkg(pkg, apk_path=""):
     return False
 
 
-def get_installed_roblox_packages():
-    """Detects official Roblox and ALL cloned Roblox APKs (custom names, multi-user, unextracted libs)."""
-    ensure_system_path()
-    pkgs = set()
-    pkg_apk_map = {}
-
-    # 1. Fast direct read of /data/system/packages.list (Root - lists every installed APK & path)
+def is_package_actually_installed(pkg, live_installed_set=None):
+    if live_installed_set is not None:
+        return pkg in live_installed_set
     pkg_list_file = "/data/system/packages.list"
     if os.path.isfile(pkg_list_file):
+        try:
+            with open(pkg_list_file, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if line.startswith(pkg + " "):
+                        return True
+            return False
+        except Exception:
+            pass
+    for cmd in (
+        ["/system/bin/pm", "path", pkg],
+        ["su", "2000", "-c", f"pm path {pkg}"],
+    ):
+        rc, out, _ = run_cmd(cmd, timeout=5)
+        if rc == 0 and "package:" in out:
+            return True
+    return False
+
+
+def get_installed_roblox_packages():
+    """Detects official Roblox and ALL live installed clones (including Noka PREMIUM 1..8+ installed inside Noka)."""
+    ensure_system_path()
+    pkgs = set()
+    pkg_apk_map = _read_packages_xml_codepaths()
+    app_dir_index = _index_data_app_dirs()
+    for k, v in app_dir_index.items():
+        pkg_apk_map.setdefault(k, v)
+    registered_pkgs = set()
+
+    pkg_list_file = "/data/system/packages.list"
+    has_pkg_list = os.path.isfile(pkg_list_file)
+    if has_pkg_list:
         try:
             with open(pkg_list_file, "r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
@@ -1061,20 +1744,20 @@ def get_installed_roblox_packages():
                     if len(parts) >= 4:
                         p_name = parts[0].strip()
                         d_path = parts[3].strip()
-                        apk_guess = ""
+                        registered_pkgs.add(p_name)
+                        apk_guess = pkg_apk_map.get(p_name, "")
                         for tok in parts[4:]:
                             if tok.startswith("/data/app/") or tok.endswith(".apk"):
                                 apk_guess = tok
                                 break
-                        if p_name:
+                        if p_name and apk_guess:
                             pkg_apk_map[p_name] = apk_guess
                         if d_path and os.path.isdir(d_path):
-                            if _is_roblox_clone_pkg(p_name, apk_guess):
+                            if _is_roblox_clone_pkg(p_name, apk_guess, app_dir_index):
                                 pkgs.add(p_name)
         except Exception:
-            pass
+            has_pkg_list = False
 
-    # 2. Scan /data/data and /data/user/* directories directly
     data_roots = ["/data/data"]
     if os.path.isdir("/data/user"):
         for u in os.listdir("/data/user"):
@@ -1086,43 +1769,83 @@ def get_installed_roblox_packages():
         try:
             if os.path.isdir(root):
                 for entry in os.listdir(root):
-                    if entry not in pkgs and _is_roblox_clone_pkg(entry, pkg_apk_map.get(entry, "")):
+                    if has_pkg_list and entry not in registered_pkgs:
+                        continue
+                    if entry not in pkgs and _is_roblox_clone_pkg(entry, pkg_apk_map.get(entry, ""), app_dir_index):
                         pkgs.add(entry)
         except Exception:
             pass
 
-    # 3. Query Android Package Manager (pm & cmd package)
-    pm_cmds = [
-        ["/system/bin/pm", "list", "packages", "-f"],
-        ["pm", "list", "packages", "-f"],
-        ["/system/bin/cmd", "package", "list", "packages", "-f"],
-        ["/system/bin/pm", "list", "packages", "--user", "all", "-f"],
-    ]
-    for cmd in pm_cmds:
-        rc, out, _ = run_cmd(cmd, timeout=10)
-        if rc == 0 and out:
-            found_any_line = False
-            for line in out.splitlines():
-                line = line.strip()
-                if not line.startswith("package:"):
-                    continue
-                found_any_line = True
-                body = line[len("package:"):]
-                apk_path = ""
-                pkg_name = body
-                if "=" in body:
-                    apk_path, pkg_name = body.rsplit("=", 1)
-                pkg_name = pkg_name.strip()
-                if pkg_name and pkg_name not in pkgs and _is_roblox_clone_pkg(pkg_name, apk_path):
-                    pkgs.add(pkg_name)
-            if found_any_line and pkgs:
-                break
+    if not pkgs:
+        pm_cmds = [
+            ["/system/bin/pm", "list", "packages", "-f"],
+            ["su", "2000", "-c", "pm list packages -f"],
+            ["pm", "list", "packages", "-f"],
+            ["/system/bin/cmd", "package", "list", "packages", "-f"],
+            ["/system/bin/pm", "list", "packages", "--user", "all", "-f"],
+            ["su", "2000", "-c", "pm list packages --user all -f"],
+        ]
+        for cmd in pm_cmds:
+            rc, out, _ = run_cmd(cmd, timeout=10)
+            if rc == 0 and out:
+                found_any_line = False
+                for line in out.splitlines():
+                    line = line.strip()
+                    if not line.startswith("package:"):
+                        continue
+                    found_any_line = True
+                    body = line[len("package:"):]
+                    apk_path = ""
+                    pkg_name = body
+                    if "=" in body:
+                        apk_path, pkg_name = body.rsplit("=", 1)
+                    pkg_name = pkg_name.strip()
+                    if pkg_name and pkg_name not in pkgs and _is_roblox_clone_pkg(pkg_name, apk_path, app_dir_index):
+                        pkgs.add(pkg_name)
+                if found_any_line and pkgs:
+                    break
 
     return sorted(pkgs)
 
 
+def sync_package_map(cfg, pkg_map, allow_auto_add=True):
+    live_pkgs = get_installed_roblox_packages()
+    live_set = set(live_pkgs)
+    changed = False
+    removed = []
+    added = []
+
+    for p in list(pkg_map.keys()):
+        if p not in live_set:
+            del pkg_map[p]
+            removed.append(p)
+            changed = True
+
+    if (allow_auto_add and cfg.get("auto_sync_packages", True)) or (not pkg_map and live_pkgs):
+        default_pid = cfg.get("default_place_id", PS99_PLACE_ID)
+        active_uri = cfg.get("active_launch_uri") or f"roblox://placeId={default_pid}"
+        active_label = cfg.get("active_label") or f"Pet Sim 99 ({default_pid})"
+        for p in live_pkgs:
+            if p not in pkg_map:
+                uname, uid = extract_account_info(p)
+                pkg_map[p] = {
+                    "package": p,
+                    "username": uname,
+                    "user_id": uid,
+                    "place_id": default_pid,
+                    "launch_uri": active_uri,
+                    "label": active_label
+                }
+                added.append(p)
+                changed = True
+
+    if changed:
+        atomic_write_json(PACKAGES_PATH, pkg_map)
+    return pkg_map, removed, added
+
+
 def get_running_pids(known_pkgs=None):
-    """Direct /proc/[pid]/cmdline scan in pure Python (~0.1ms, zero subprocesses)."""
+    """Detects live Roblox processes safely without confusing Android WebView/service helpers."""
     running = {}
     known_set = set(known_pkgs) if known_pkgs else set()
     try:
@@ -1146,6 +1869,16 @@ def get_running_pids(known_pkgs=None):
     except Exception:
         pass
     return running
+
+
+def _wait_for_pkg_pid(pkg, timeout_sec=8.0):
+    """Polls /proc for up to timeout_sec so slow zygote forks don't get flooded with duplicate intents."""
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if pkg in get_running_pids([pkg]):
+            return True
+        time.sleep(0.5)
+    return pkg in get_running_pids([pkg])
 
 
 def extract_account_info(pkg):
@@ -1219,6 +1952,66 @@ def parse_server_target(raw_input, default_place_id=PS99_PLACE_ID):
     return default_place_id, f"roblox://placeId={default_place_id}", f"Pet Sim 99 ({default_place_id})"
 
 
+_CACHED_HW_MODEL = None
+
+
+def _read_build_prop_model():
+    global _CACHED_HW_MODEL
+    if _CACHED_HW_MODEL:
+        return _CACHED_HW_MODEL
+    brand, model = "", ""
+    for bp in ("/system/build.prop", "/vendor/build.prop", "/product/build.prop"):
+        if not os.path.isfile(bp):
+            continue
+        try:
+            with open(bp, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if not model and line.startswith("ro.product.model="):
+                        model = line.split("=", 1)[1].strip()
+                    elif not brand and line.startswith("ro.product.manufacturer="):
+                        brand = line.split("=", 1)[1].strip()
+                    elif not model and line.startswith("ro.product.vendor.model="):
+                        model = line.split("=", 1)[1].strip()
+                    elif not brand and line.startswith("ro.product.vendor.manufacturer="):
+                        brand = line.split("=", 1)[1].strip()
+            if brand and model:
+                break
+        except Exception:
+            continue
+    if not model:
+        _, model, _ = run_cmd(["getprop", "ro.product.model"], timeout=2)
+    if not brand:
+        _, brand, _ = run_cmd(["getprop", "ro.product.manufacturer"], timeout=2)
+    _CACHED_HW_MODEL = f"{brand} {model}".strip() if (brand or model) else "Android Device"
+    return _CACHED_HW_MODEL
+
+
+def get_device_hw_info():
+    """Reads device model & Settings.Secure.ANDROID_ID directly from XML/props in <0.1ms (no slow Java VM)."""
+    dev_name = _read_build_prop_model()
+    aid = ""
+    for xml_sec in ["/data/system/users/0/settings_secure.xml"] + sorted(glob.glob("/data/system/users/*/settings_secure.xml")):
+        if not os.path.isfile(xml_sec):
+            continue
+        try:
+            with open(xml_sec, "rb") as f:
+                raw = f.read(131072)
+            txt = raw.decode("utf-8", errors="ignore")
+            m = re.search(r'name="android_id"[^>]*value="([0-9a-fA-F]{8,32})"', txt)
+            if not m:
+                m = re.search(r'android_id[^0-9a-fA-F]{1,24}([0-9a-fA-F]{16})', txt)
+            if m:
+                aid = m.group(1)
+                break
+        except Exception:
+            continue
+    if not aid:
+        _, out_aid, _ = run_cmd(["settings", "get", "secure", "android_id"], timeout=2)
+        if out_aid and out_aid != "null":
+            aid = out_aid.strip()
+    return dev_name, (aid or "Unknown").strip()
+
+
 def _resolve_launcher_component(pkg, user_id="0"):
     cmd_bin = "/system/bin/cmd" if os.path.exists("/system/bin/cmd") else "cmd"
     rc, out, _ = run_cmd([cmd_bin, "package", "resolve-activity", "--brief", "--user", user_id, pkg], timeout=6)
@@ -1230,9 +2023,19 @@ def _resolve_launcher_component(pkg, user_id="0"):
     return ""
 
 
-def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False):
+def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, noka_auth_wait=4.0):
+    """
+    Opens the package's real LAUNCHER activity first so Noka/Delta initializes with the
+    device's genuine ANDROID_ID HWID and completes noka.live verification, then sends
+    the roblox://placeId=... deep-link to join the game directly.
+    """
     ensure_system_path()
-    data_dir = get_pkg_data_dir(pkg)
+    if not is_package_actually_installed(pkg):
+        return False
+
+    if pkg in get_running_pids([pkg]):
+        return True
+
     user_id = get_pkg_user_id(pkg)
 
     if change_face_id:
@@ -1240,55 +2043,58 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False):
         run_cmd(["settings", "put", "secure", "android_id", new_aid], timeout=5)
 
     if bypass:
-        for sub in ["cache", "code_cache", "app_webview/Default/GPUCache", "app_webview/Default/Code Cache"]:
-            cpath = f"{data_dir}/{sub}"
-            if os.path.isdir(cpath):
-                try:
-                    shutil.rmtree(cpath, ignore_errors=True)
-                except Exception:
-                    pass
+        clear_package_transient_cache(pkg)
 
     am_bin = "/system/bin/am" if os.path.exists("/system/bin/am") else "am"
+    deeplink_cmd = [
+        am_bin, "start",
+        "--user", user_id,
+        "-p", pkg,
+        "-a", "android.intent.action.VIEW",
+        "-d", launch_uri,
+        "-f", "0x20000000"
+    ]
+
+    # Step 1: Open real LAUNCHER entry activity so Noka verifies device HWID with noka.live
+    comp = _resolve_launcher_component(pkg, user_id)
+    launched_main = False
+    if comp:
+        rc_m, out_m, err_m = run_cmd(
+            [am_bin, "start", "--user", user_id, "-n", comp, "-a", "android.intent.action.MAIN",
+             "-c", "android.intent.category.LAUNCHER", "-f", "0x10000000"],
+            timeout=10
+        )
+        comb_m = (out_m + " " + err_m).lower()
+        if rc_m == 0 and "error:" not in comb_m and "does not exist" not in comb_m:
+            launched_main = _wait_for_pkg_pid(pkg, timeout_sec=8.0)
+
+    if not launched_main and pkg not in get_running_pids([pkg]):
+        monkey_bin = "/system/bin/monkey" if os.path.exists("/system/bin/monkey") else "monkey"
+        run_cmd([monkey_bin, "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8)
+        launched_main = _wait_for_pkg_pid(pkg, timeout_sec=6.0)
+
+    if launched_main or pkg in get_running_pids([pkg]):
+        # Allow Noka native library time to read genuine ANDROID_ID & pass whitelist verification
+        time.sleep(max(1.5, float(noka_auth_wait)))
+        run_cmd(deeplink_cmd, timeout=10)
+        return True
+
+    # Step 2: Fallback direct protocol intent if launcher component was unavailable
     cmd1 = [
         am_bin, "start",
         "--user", user_id,
         "-p", pkg,
         "-a", "android.intent.action.VIEW",
         "-d", launch_uri,
-        "--activity-clear-top"
+        "-f", "0x10000000"
     ]
     rc, out, err = run_cmd(cmd1, timeout=10)
     combined = (out + " " + err).lower()
     if rc == 0 and "error:" not in combined and "unable to resolve" not in combined:
-        return
+        if _wait_for_pkg_pid(pkg, timeout_sec=8.0):
+            return True
 
-    # Fallback 2: explicit Roblox startup/protocol activities inside clone package
-    for act in (
-        f"{pkg}/com.roblox.client.ActivityProtocolLaunch",
-        f"{pkg}/com.roblox.client.startup.ActivitySplash",
-        f"{pkg}/com.roblox.client.ActivityNativeMain",
-    ):
-        cmd2 = [
-            am_bin, "start",
-            "--user", user_id,
-            "-n", act,
-            "-a", "android.intent.action.VIEW",
-            "-d", launch_uri
-        ]
-        rc2, out2, err2 = run_cmd(cmd2, timeout=8)
-        comb2 = (out2 + " " + err2).lower()
-        if rc2 == 0 and "error:" not in comb2 and "does not exist" not in comb2:
-            return
-
-    # Fallback 3: resolve main launcher activity of clone wrapper, open it, then send deep-link
-    comp = _resolve_launcher_component(pkg, user_id)
-    if comp:
-        run_cmd([am_bin, "start", "--user", user_id, "-n", comp], timeout=8)
-    else:
-        monkey_bin = "/system/bin/monkey" if os.path.exists("/system/bin/monkey") else "monkey"
-        run_cmd([monkey_bin, "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8)
-    time.sleep(2.0)
-    run_cmd(cmd1, timeout=8)
+    return pkg in get_running_pids([pkg])
 
 
 def force_stop_package(pkg):
@@ -1427,10 +2233,18 @@ def pull_next_unused_cookie(cfg):
 
 
 # ==============================================================================
-# TERMINAL UI RENDERING (EXACT SCREENSHOT LAYOUT)
+# TERMINAL UI RENDERING
 # ==============================================================================
 def print_header(cfg, cpu_pct=None, ram_pct=None):
-    print(ASCII_BANNER)
+    cols = get_term_cols()
+    if cols >= 68:
+        print(ASCII_BANNER)
+    else:
+        w_box = max(36, cols - 2)
+        title = "⚡ XUANTAM REJOIN v4.4 ⚡"
+        print(f"{C_BOLD}{C_BLUE}╔{'═'*w_box}╗{C_RESET}")
+        print(f"{C_BOLD}{C_BLUE}║{C_CYAN}{title:^{w_box}}{C_BLUE}║{C_RESET}")
+        print(f"{C_BOLD}{C_BLUE}╚{'═'*w_box}╝{C_RESET}")
     print(f"{C_GREEN}Check executor method{C_RESET}")
     print(f"{C_GREEN}Change accounts: {C_YELLOW if cfg.get('change_accounts') else C_RED}{'Enable' if cfg.get('change_accounts') else 'Disable'}{C_RESET}")
     print(f"{C_GREEN}Change accounts custom: {C_YELLOW if cfg.get('change_accounts_custom') else C_RED}{'Enable' if cfg.get('change_accounts_custom') else 'Disable'}{C_RESET}")
@@ -1438,24 +2252,40 @@ def print_header(cfg, cpu_pct=None, ram_pct=None):
     print(f"{C_GREEN}Change acc captcha lock: {C_YELLOW if cfg.get('change_acc_captcha_lock') else C_RED}{'Enable' if cfg.get('change_acc_captcha_lock') else 'Disable'}{C_RESET}")
     print(f"{C_GREEN}Check UI time: {C_WHITE}{cfg.get('check_ui_time', 180)}{C_RESET}")
     print(f"{C_GREEN}Auto block: {C_YELLOW if cfg.get('auto_block') else C_RED}{'Enable' if cfg.get('auto_block') else 'Disable'}{C_RESET}")
+    hwid_on = bool(cfg.get("auto_reset_hwid") and clean_discord_token(cfg.get("discord_token", "")))
+    print(f"{C_GREEN}Auto Reset HWID: {C_YELLOW if hwid_on else C_RED}{'Enable' if hwid_on else 'Disable'}{C_RESET}")
+    dev_model, dev_aid = get_device_hw_info()
+    hw_line = f"Device HWID: {dev_model} | ID: {dev_aid}"
+    if len(hw_line) > cols - 1:
+        print(f"{C_DIM}Device: {C_WHITE}{dev_model}{C_RESET}")
+        print(f"{C_DIM}Android ID: {C_WHITE}{dev_aid}{C_RESET}")
+    else:
+        print(f"{C_DIM}Device HWID: {C_WHITE}{dev_model} | ID: {dev_aid}{C_RESET}")
     if cpu_pct is not None and ram_pct is not None:
-        print(f"{C_DIM}          CPU: {C_WHITE}{cpu_pct:.2f}%{C_DIM} | RAM: {C_WHITE}{ram_pct:.1f}%{C_RESET}")
+        print(f"{C_DIM}CPU: {C_WHITE}{cpu_pct:.2f}%{C_DIM} | RAM: {C_WHITE}{ram_pct:.1f}%{C_RESET}")
 
 
 def print_menu(cfg):
     clear_screen()
     print_header(cfg)
-    print(f"              {C_YELLOW}⚡ Xuantam Rejoin Menu{C_RESET}")
-    W1, W2 = 4, 48
+    cols = get_term_cols()
+    W1 = 4
+    W2 = max(36, min(48, cols - W1 - 3))
+    print(f"{C_YELLOW}⚡ Xuantam Rejoin Menu{C_RESET}")
     top = f"┌{'─'*W1}┬{'─'*W2}┐"
     mid = f"├{'─'*W1}┼{'─'*W2}┤"
     bot = f"└{'─'*W1}┴{'─'*W2}┘"
 
+    def _fit(txt, width):
+        return (txt[:width - 2] + "..") if len(txt) > width else txt
+
     def sec(title):
-        print(f"│{'':^{W1}}│ {C_DIM}{title:<{W2-1}}{C_RESET}│")
+        t = _fit(title, W2 - 1)
+        print(f"│{'':^{W1}}│ {C_DIM}{t:<{W2-1}}{C_RESET}│")
 
     def row(num, text, color=C_GREEN):
-        print(f"│ {C_PURPLE}{str(num):<{W1-1}}{C_RESET}│ {color}{text:<{W2-1}}{C_RESET}│")
+        t = _fit(text, W2 - 1)
+        print(f"│ {C_PURPLE}{str(num):<{W1-1}}{C_RESET}│ {color}{t:<{W2-1}}{C_RESET}│")
 
     print(top)
     sec("— Auto Rejoin —")
@@ -1482,43 +2312,54 @@ def print_menu(cfg):
     print(mid)
     row(13, "⚙ Configuration", C_YELLOW)
     row(14, "Exit", C_RED)
+    row(15, "🔑 Auto Reset HWID (Discord + Token)", C_CYAN)
     print(bot)
-    print(f"{C_DIM}Default Game: Pet Simulator 99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | Local Mode{C_RESET}")
+    footer = f"Game: PS99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | Noka + 10-Tab Guard"
+    print(f"{C_DIM}{_fit(footer, cols - 1)}{C_RESET}")
 
 
 # ==============================================================================
-# AUTO REJOIN ENGINE (LOW CPU / STAGGERED QUEUE / ZERO CRASH)
+# AUTO REJOIN ENGINE (ZERO-COLLISION + 10-TAB BOOT SETTLE + AUTO HWID RESET)
 # ==============================================================================
+def _make_initial_tab_state(now, idx, stagger):
+    return {
+        "status": "Initializing" if idx == 0 else f"Waiting turn to launch ({idx * stagger}s)...",
+        "color": C_YELLOW,
+        "next_launch_at": now + (idx * stagger),
+        "launched_at": 0.0,
+        "last_force_kill": now,
+        "was_running": False,
+        "session_hb_seen": False,
+        "session_world_ready": False,
+        "last_seen_hb_ts": 0,
+        "timeout_strikes": 0,
+        "launch_fail_count": 0,
+        "crash_timestamps": [],
+        "no_hb_warned": False,
+    }
+
+
 def run_auto_rejoin(cfg, pkg_map, bypass=False):
+    protect_termux_from_oom()
+
+    pkg_map, removed_init, added_init = sync_package_map(cfg, pkg_map, allow_auto_add=True)
     if not pkg_map:
-        pkgs = get_installed_roblox_packages()
-        if not pkgs:
-            print(f"{C_RED}[✗] No Roblox packages found on device!{C_RESET}")
-            input("Press Enter to return...")
-            return
-        for p in pkgs:
-            uname, uid = extract_account_info(p)
-            pkg_map[p] = {
-                "package": p,
-                "username": uname,
-                "user_id": uid,
-                "place_id": PS99_PLACE_ID,
-                "launch_uri": f"roblox://placeId={PS99_PLACE_ID}",
-                "label": f"Pet Sim 99 ({PS99_PLACE_ID})"
-            }
-        atomic_write_json(PACKAGES_PATH, pkg_map)
+        print(f"{C_RED}[✗] No Roblox packages found on device!{C_RESET}")
+        input("Press Enter to return...")
+        return
 
     try:
-        raw_min = input(f"{C_WHITE}Enter force rejoin/kill Roblox interval in minutes: {C_RESET}").strip()
+        raw_min = input(f"{C_WHITE}Enter force rejoin/kill Roblox interval in minutes (0 = off): {C_RESET}").strip()
         force_kill_min = int(raw_min) if raw_min.isdigit() else 0
     except Exception:
         force_kill_min = 0
 
+    dirs_ok, rep_init, ok_init = 0, 0, 0
     if cfg.get("auto_deploy_lua", True):
-        deploy_lua_scripts()
+        dirs_ok, rep_init, ok_init = verify_and_repair_autoexecute(list(pkg_map.keys()), force_rewrite=True)
 
     print(f"{C_WHITE}Opening all packages to refresh login files...{C_RESET}")
-    time.sleep(0.8)
+    time.sleep(0.5)
 
     mon = SystemMonitor()
     mon.get_cpu_ram()
@@ -1526,7 +2367,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     pkg_list = sorted(pkg_map.keys())
     state = {}
     now = time.time()
-    stagger = max(5, int(cfg.get("stagger_delay_sec", 25)))
+    stagger = max(12, int(cfg.get("stagger_delay_sec", 35)))
 
     for idx, p in enumerate(pkg_list):
         uname, uid = extract_account_info(p)
@@ -1534,15 +2375,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
             pkg_map[p]["username"] = uname
         if uid:
             pkg_map[p]["user_id"] = uid
-        state[p] = {
-            "status": "Initializing" if idx == 0 else f"Waiting turn to launch ({idx * stagger}s)...",
-            "color": C_YELLOW,
-            "next_launch_at": now + (idx * stagger),
-            "launched_at": 0.0,
-            "last_force_kill": now,
-            "last_seen_hb_ts": 0,
-            "timeout_strikes": 0,
-        }
+        state[p] = _make_initial_tab_state(now, idx, stagger)
 
     logs = [
         "Pre-checking captcha for all accounts...",
@@ -1550,11 +2383,23 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
         "[captcha] No valid solver URLs configured - third-party sending disabled.",
         f"Hold Delta Mode: {cfg.get('hold_delta_mode', 'auto')}"
     ]
+    if cfg.get("auto_deploy_lua", True):
+        logs.append(f"[Autoexec] Verified {dirs_ok} folder(s) ({rep_init + ok_init} Lua files ready).")
+    if removed_init:
+        logs.append(f"[Sync] Removed uninstalled package(s): {', '.join(removed_init)}")
+    if added_init:
+        logs.append(f"[Sync] Auto-detected package(s): {', '.join(added_init)}")
 
+    log_lock = threading.Lock()
     def add_log(msg):
-        logs.append(msg)
-        if len(logs) > 12:
-            logs.pop(0)
+        with log_lock:
+            logs.append(msg)
+            if len(logs) > 12:
+                logs.pop(0)
+
+    hwid_worker = HwidResetWorker(cfg, add_log)
+    if cfg.get("auto_reset_hwid") and clean_discord_token(cfg.get("discord_token", "")):
+        hwid_worker.request_reset("Initial Rejoin Start")
 
     running = True
     def _sig_handler(sig, frame):
@@ -1564,30 +2409,68 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     old_sigint = signal.signal(signal.SIGINT, _sig_handler)
     old_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
 
-    check_ui_time = max(60, int(cfg.get("check_ui_time", 180)))
-    hb_timeout = max(30, int(cfg.get("heartbeat_timeout_sec", 75)))
+    check_ui_time = max(90, int(cfg.get("check_ui_time", 180)))
+    boot_grace_sec = max(60, int(cfg.get("boot_grace_sec", 130)))
+    boot_settle_sec = max(25, int(cfg.get("boot_settle_sec", 50)))
+    crash_cooldown_sec = max(10, int(cfg.get("crash_cooldown_sec", 18)))
+    hb_timeout = max(55, int(cfg.get("heartbeat_timeout_sec", 105)))
     loop_sleep = max(3, int(cfg.get("loop_interval_sec", 5)))
-    ram_pause = float(cfg.get("ram_pause_threshold", 88.0))
-    ram_kill = float(cfg.get("ram_kill_threshold", 95.0))
+    sync_interval = max(10, int(cfg.get("sync_interval_sec", 15)))
+    autoexec_audit_sec = max(8, int(cfg.get("autoexec_audit_sec", 12)))
+    ram_pause = float(cfg.get("ram_pause_threshold", 90.0))
+    ram_kill = float(cfg.get("ram_kill_threshold", 96.0))
     blocked_set = set(cfg.get("blocked_accounts", []))
+
+    last_sync_at = now
+    last_autoexec_audit_at = now
+    last_cache_drop_at = 0.0
 
     try:
         while running:
             now = time.time()
+
+            if cfg.get("auto_deploy_lua", True) and (now - last_autoexec_audit_at) >= autoexec_audit_sec:
+                last_autoexec_audit_at = now
+                d_cnt, rep_cnt, _ = verify_and_repair_autoexecute(pkg_list, force_rewrite=False)
+                if rep_cnt > 0:
+                    add_log(f"[Autoexec] Missing Lua detected -> auto-reimported {rep_cnt} file(s) into {d_cnt} dir(s)!")
+
+            if (now - last_sync_at) >= sync_interval:
+                last_sync_at = now
+                pkg_map, rem_pkgs, add_pkgs = sync_package_map(cfg, pkg_map, allow_auto_add=True)
+                for rp in rem_pkgs:
+                    state.pop(rp, None)
+                    add_log(f"[Sync] Auto-removed uninstalled app: {rp}")
+                for ap in add_pkgs:
+                    uname, uid = extract_account_info(ap)
+                    if uname != "Unknown":
+                        pkg_map[ap]["username"] = uname
+                    if uid:
+                        pkg_map[ap]["user_id"] = uid
+                    state[ap] = _make_initial_tab_state(now, 0, stagger)
+                    if cfg.get("auto_deploy_lua", True):
+                        verify_and_repair_autoexecute([ap], force_rewrite=True)
+                    add_log(f"[Sync] Auto-added new Roblox app: {ap}")
+                pkg_list = sorted(pkg_map.keys())
+                if not pkg_list:
+                    add_log("[Sync] Waiting for Roblox packages to be installed...")
+
             cpu_pct, ram_pct = mon.get_cpu_ram()
             pids = get_running_pids(pkg_list)
-            hb_by_uid, hb_by_user = read_all_heartbeats()
+            shield_running_roblox_pids(pids)
+            hb_by_uid, hb_by_user = read_all_heartbeats(pkg_list)
 
-            # OOM Crash Prevention Guard
-            if mon.sys_ram_pct >= ram_kill and pids:
-                running_configured = [p for p in pkg_list if p in pids]
-                if running_configured:
-                    victim = max(running_configured, key=lambda x: state[x]["launched_at"])
-                    force_stop_package(victim)
-                    state[victim]["status"] = "RAM Guard Paused (60s)"
-                    state[victim]["color"] = C_RED
-                    state[victim]["next_launch_at"] = now + 60
-                    add_log(f"System RAM {mon.sys_ram_pct:.1f}% >= {ram_kill}% -> paused {victim} to prevent crash.")
+            if mon.sys_ram_pct >= ram_kill and (now - last_cache_drop_at) > 35:
+                relieve_system_memory()
+                last_cache_drop_at = now
+
+            any_tab_booting = any(
+                (p in pids)
+                and (not state[p]["session_world_ready"])
+                and ((now - state[p]["launched_at"]) < boot_settle_sec)
+                for p in pkg_list
+            )
+            launched_this_tick = False
 
             for p in pkg_list:
                 info = pkg_map[p]
@@ -1616,110 +2499,220 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
                 pid = pids.get(p)
 
-                # 1. Force interval kill check
-                if force_kill_min > 0 and pid and (now - st["last_force_kill"]) >= (force_kill_min * 60):
+                if force_kill_min > 0 and pid and (not any_tab_booting) and (now - st["last_force_kill"]) >= (force_kill_min * 60):
                     force_stop_package(p)
+                    st["was_running"] = False
+                    st["session_hb_seen"] = False
+                    st["session_world_ready"] = False
+                    st["last_seen_hb_ts"] = 0
                     st["last_force_kill"] = now
-                    st["launched_at"] = 0
-                    st["next_launch_at"] = now + 5
-                    st["status"] = "Initializing"
+                    st["launched_at"] = 0.0
+                    st["no_hb_warned"] = False
+                    st["next_launch_at"] = now + crash_cooldown_sec
+                    st["status"] = f"Scheduled restart ({crash_cooldown_sec}s)..."
                     st["color"] = C_YELLOW
+                    any_tab_booting = True
                     continue
 
-                # 2. Process not running -> staggered queue
                 if not pid:
+                    if st["was_running"]:
+                        st["was_running"] = False
+                        st["session_hb_seen"] = False
+                        st["session_world_ready"] = False
+                        st["last_seen_hb_ts"] = 0
+                        st["launched_at"] = 0.0
+                        st["no_hb_warned"] = False
+                        st["crash_timestamps"] = [t for t in st["crash_timestamps"] if (now - t) < 240]
+                        st["crash_timestamps"].append(now)
+                        crashes_recent = len(st["crash_timestamps"])
+                        cooldown = crash_cooldown_sec if crashes_recent < 2 else min(75, crash_cooldown_sec * crashes_recent)
+                        st["next_launch_at"] = now + cooldown
+                        st["status"] = f"Crashed - Cooldown ({cooldown}s)..."
+                        st["color"] = C_YELLOW
+                        if cfg.get("auto_clear_cache_on_crash", True) and crashes_recent >= 2:
+                            clear_package_transient_cache(p)
+                            add_log(f"[Recover] {p} crashed x{crashes_recent} -> cleared cache, wait {cooldown}s.")
+                        else:
+                            add_log(f"[Recover] {p} crashed/exited -> waiting {cooldown}s before clean rejoin.")
+                        hwid_worker.request_reset(f"Crash recovery: {p}")
+                        continue
+
                     if now < st["next_launch_at"]:
                         rem = int(st["next_launch_at"] - now)
-                        st["status"] = f"Waiting turn to launch ({rem}s)..."
+                        if st["launch_fail_count"] > 0:
+                            st["status"] = f"Launch failed - Retry ({rem}s)..."
+                        elif st["crash_timestamps"]:
+                            st["status"] = f"Crashed - Cooldown ({rem}s)..."
+                        else:
+                            st["status"] = f"Waiting turn to launch ({rem}s)..."
                         st["color"] = C_YELLOW
                     else:
-                        if mon.sys_ram_pct >= ram_pause:
+                        if launched_this_tick or any_tab_booting:
+                            st["status"] = "Queue holding (settling active tab)..."
+                            st["color"] = C_YELLOW
+                        elif mon.sys_ram_pct >= ram_pause:
+                            if (now - last_cache_drop_at) > 25:
+                                relieve_system_memory()
+                                last_cache_drop_at = now
                             st["status"] = f"SysRAM {mon.sys_ram_pct:.1f}% - Waiting..."
                             st["color"] = C_YELLOW
                         else:
+                            if not is_package_actually_installed(p):
+                                last_sync_at = 0.0
+                                st["status"] = "Uninstalled - Removing..."
+                                st["color"] = C_RED
+                                continue
+
+                            if mon.sys_ram_pct >= 74.0 and (now - last_cache_drop_at) > 20:
+                                relieve_system_memory()
+                                last_cache_drop_at = now
+
+                            if cfg.get("auto_deploy_lua", True):
+                                verify_and_repair_autoexecute([p], force_rewrite=False)
+
+                            is_crash_rejoin = len(st["crash_timestamps"]) > 0
                             st["status"] = "Initializing"
                             st["color"] = C_YELLOW
-                            st["launched_at"] = now
-                            st["last_force_kill"] = now
-                            launch_roblox_package(
+                            launched_this_tick = True
+                            launched_ok = launch_roblox_package(
                                 p,
                                 info.get("launch_uri", f"roblox://placeId={PS99_PLACE_ID}"),
                                 bypass=bypass,
-                                change_face_id=cfg.get("change_acc_face_id", True)
+                                change_face_id=cfg.get("change_acc_face_id", False),
+                                noka_auth_wait=float(cfg.get("noka_auth_wait_sec", 4))
                             )
-                            for other_p in pkg_list:
-                                if other_p != p and other_p not in pids:
-                                    if state[other_p]["next_launch_at"] < now + stagger:
-                                        state[other_p]["next_launch_at"] = now + stagger
+                            now_after = time.time()
+                            if launched_ok:
+                                any_tab_booting = True
+                                st["was_running"] = True
+                                st["session_hb_seen"] = False
+                                st["session_world_ready"] = False
+                                st["last_seen_hb_ts"] = 0
+                                st["launched_at"] = now_after
+                                st["last_force_kill"] = now_after
+                                st["launch_fail_count"] = 0
+                                st["no_hb_warned"] = False
+                                hwid_worker.request_reset(
+                                    f"Post-crash rejoin: {p}" if is_crash_rejoin else f"Rejoin launch: {p}"
+                                )
+                                for other_p in pkg_list:
+                                    if other_p != p and other_p not in pids:
+                                        if state[other_p]["next_launch_at"] < now_after + stagger:
+                                            state[other_p]["next_launch_at"] = now_after + stagger
+                            else:
+                                st["launch_fail_count"] += 1
+                                backoff = min(60, 15 * st["launch_fail_count"])
+                                st["next_launch_at"] = now_after + backoff
+                                st["status"] = f"Launch failed - Retry ({backoff}s)..."
+                                st["color"] = C_RED
+                                last_sync_at = 0.0
+                                add_log(f"[Warn] {p} failed to open (skipping {backoff}s, other tabs unaffected).")
                     continue
 
-                # 3. Process running -> check Local Bridge Heartbeat
-                hb_ts = int(hb.get("ts", 0)) if hb else 0
-                hb_age = (now - hb_ts) if hb_ts > 0 else 999999
+                st["was_running"] = True
+                if st["launched_at"] == 0.0:
+                    st["launched_at"] = now
 
-                if hb and hb_age <= hb_timeout and hb_ts >= int(st["launched_at"] - 10):
+                uptime = now - st["launched_at"]
+                hb_ts = int(hb.get("ts", 0)) if hb else 0
+                is_fresh_session_hb = bool(hb and hb_ts >= int(st["launched_at"] - 3))
+                hb_age = (now - hb_ts) if is_fresh_session_hb else 999999
+
+                if is_fresh_session_hb and hb_age <= hb_timeout:
+                    st["session_hb_seen"] = True
                     st["last_seen_hb_ts"] = hb_ts
                     st["timeout_strikes"] = 0
+                    st["no_hb_warned"] = False
+
                     if hb.get("error_prompt") or hb.get("error_code"):
                         ecode = str(hb.get("error_code") or "Disconnect")
+                        if any_tab_booting:
+                            st["status"] = f"DC ({ecode}) - Waiting turn..."
+                            st["color"] = C_YELLOW
+                            continue
                         if ecode in ("267", "273") and cfg.get("change_accounts"):
                             new_ck = pull_next_unused_cookie(cfg)
                             if new_ck:
                                 inject_cookie_to_package(p, new_ck)
                                 add_log(f"Switched account cookie for {p} (Err {ecode}).")
                         force_stop_package(p)
-                        st["launched_at"] = 0
-                        st["next_launch_at"] = now + 4
-                        st["status"] = "Initializing"
+                        st["was_running"] = False
+                        st["session_hb_seen"] = False
+                        st["session_world_ready"] = False
+                        st["last_seen_hb_ts"] = 0
+                        st["launched_at"] = 0.0
+                        st["next_launch_at"] = now + crash_cooldown_sec
+                        st["status"] = f"Disconnected ({ecode}) - Cooldown..."
                         st["color"] = C_YELLOW
+                        any_tab_booting = True
+                        hwid_worker.request_reset(f"Disconnect {ecode}: {p}")
                         continue
 
                     if hb.get("world_ready") or hb.get("game_loaded"):
+                        st["session_world_ready"] = True
                         st["status"] = "Joined"
                         st["color"] = C_GREEN
                     else:
-                        st["status"] = "Initializing"
+                        st["status"] = "Loading world..."
                         st["color"] = C_YELLOW
                 else:
-                    uptime = now - st["launched_at"] if st["launched_at"] > 0 else 0
-                    if st["launched_at"] == 0:
-                        st["launched_at"] = now
-                        uptime = 0
-
-                    if st["last_seen_hb_ts"] > 0 and hb_age > hb_timeout:
+                    if st["session_hb_seen"] and hb_age > hb_timeout:
+                        if any_tab_booting:
+                            st["status"] = "Frozen - Waiting turn..."
+                            st["color"] = C_YELLOW
+                            continue
+                        add_log(f"[Freeze] {p} heartbeat froze > {hb_timeout}s -> restarting cleanly.")
                         force_stop_package(p)
-                        st["launched_at"] = 0
-                        st["next_launch_at"] = now + 5
-                        st["status"] = "Initializing"
+                        st["was_running"] = False
+                        st["session_hb_seen"] = False
+                        st["session_world_ready"] = False
+                        st["last_seen_hb_ts"] = 0
+                        st["launched_at"] = 0.0
+                        st["next_launch_at"] = now + crash_cooldown_sec
+                        st["status"] = f"Frozen - Cooldown ({crash_cooldown_sec}s)..."
                         st["color"] = C_YELLOW
-                    elif uptime > check_ui_time:
-                        ident = uid if uid else p
-                        add_log(f"Executor did not load within {check_ui_time} seconds for {ident}.")
-                        st["timeout_strikes"] += 1
-                        if st["timeout_strikes"] >= 3 and cfg.get("change_acc_captcha_lock", True):
-                            if cfg.get("auto_block"):
-                                blocked_set.add(ident)
-                                cfg["blocked_accounts"] = list(blocked_set)
-                                atomic_write_json(CONFIG_PATH, cfg)
-                            if cfg.get("change_accounts"):
-                                new_ck = pull_next_unused_cookie(cfg)
-                                if new_ck:
-                                    inject_cookie_to_package(p, new_ck)
-                                    st["timeout_strikes"] = 0
-                        force_stop_package(p)
-                        st["launched_at"] = 0
-                        st["next_launch_at"] = now + 5
-                        st["status"] = "Initializing"
+                        any_tab_booting = True
+                        hwid_worker.request_reset(f"Frozen restart: {p}")
+                    elif uptime <= max(boot_grace_sec, check_ui_time):
+                        st["status"] = f"Initializing ({int(uptime)}s)..."
                         st["color"] = C_YELLOW
                     else:
-                        st["status"] = "Initializing"
-                        st["color"] = C_YELLOW
+                        if cfg.get("auto_deploy_lua", True):
+                            verify_and_repair_autoexecute([p], force_rewrite=True)
 
-            # Render Monitor Screen (matching screenshot layout)
+                        st["timeout_strikes"] += 1
+                        if st["timeout_strikes"] == 1 and not any_tab_booting:
+                            ident = uid if uid else p
+                            add_log(f"Executor did not load within {check_ui_time}s for {ident} -> re-imported Lua & restarting once.")
+                            force_stop_package(p)
+                            st["was_running"] = False
+                            st["session_hb_seen"] = False
+                            st["session_world_ready"] = False
+                            st["last_seen_hb_ts"] = 0
+                            st["launched_at"] = 0.0
+                            st["next_launch_at"] = now + crash_cooldown_sec
+                            st["status"] = f"Re-importing Lua ({crash_cooldown_sec}s)..."
+                            st["color"] = C_YELLOW
+                            any_tab_booting = True
+                            hwid_worker.request_reset(f"Executor timeout rejoin: {p}")
+                        else:
+                            if not st["no_hb_warned"]:
+                                st["no_hb_warned"] = True
+                                add_log(f"[Guard] {p} running without bridge HB (keeping alive, no spam-rejoin).")
+                            st["status"] = "Running (No Bridge HB)"
+                            st["color"] = C_CYAN
+
             clear_screen()
             print_header(cfg, cpu_pct, ram_pct)
 
-            c1, c2, c3 = 18, 15, 34
+            t_cols = get_term_cols()
+            if t_cols >= 71:
+                c1, c2, c3 = 18, 15, 34
+            else:
+                avail = max(38, t_cols - 4)
+                c1 = max(11, int(avail * 0.28))
+                c2 = max(10, int(avail * 0.24))
+                c3 = max(15, avail - c1 - c2)
             print(f"┌{'─'*c1}┬{'─'*c2}┬{'─'*c3}┐")
             print(f"│ {C_PURPLE}{'Package':<{c1-1}}{C_RESET}│ {C_PURPLE}{'Username':<{c2-1}}{C_RESET}│ {C_PURPLE}{'Status':<{c3-1}}{C_RESET}│")
             print(f"├{'─'*c1}┼{'─'*c2}┼{'─'*c3}┤")
@@ -1733,8 +2726,10 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 print(f"│ {C_CYAN}{p_disp:<{c1-1}}{C_RESET}│ {C_GREEN}{u_disp:<{c2-1}}{C_RESET}│ {st['color']}{s_disp:<{c3-1}}{C_RESET}│")
             print(f"└{'─'*c1}┴{'─'*c2}┴{'─'*c3}┘")
 
-            for line in logs[-10:]:
-                color = C_YELLOW if ("did not load" in line or "captcha" in line) else C_CYAN
+            with log_lock:
+                recent_logs = list(logs[-10:])
+            for line in recent_logs:
+                color = C_YELLOW if ("did not load" in line or "captcha" in line or "[Warn]" in line or "[HWID !]" in line) else C_CYAN
                 print(f"{color}{line}{C_RESET}")
 
             for _ in range(loop_sleep * 2):
@@ -1743,6 +2738,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 time.sleep(0.5)
 
     finally:
+        hwid_worker.stop()
         signal.signal(signal.SIGINT, old_sigint)
         signal.signal(signal.SIGTERM, old_sigterm)
         atomic_write_json(PACKAGES_PATH, pkg_map)
@@ -1751,7 +2747,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
 
 # ==============================================================================
-# INTERACTIVE MENU HANDLERS (OPTIONS 3 TO 13)
+# INTERACTIVE MENU HANDLERS (OPTIONS 3 TO 15)
 # ==============================================================================
 def option_select_packages_and_link(cfg, pkg_map):
     clear_screen()
@@ -1782,8 +2778,12 @@ def option_select_packages_and_link(cfg, pkg_map):
         f"{C_WHITE}Enter Private Server link or Place ID [Enter = Pet Sim 99 ({default_pid})]: {C_RESET}"
     ).strip()
     place_id, launch_uri, label = parse_server_target(raw_link, default_pid)
+    cfg["active_launch_uri"] = launch_uri
+    cfg["active_label"] = label
+    atomic_write_json(CONFIG_PATH, cfg)
 
-    new_map = dict(pkg_map)
+    live_set = set(pkgs)
+    new_map = {p: info for p, info in pkg_map.items() if p in live_set}
     for p in chosen:
         uname, uid = extract_account_info(p)
         new_map[p] = {
@@ -1803,6 +2803,9 @@ def option_select_packages_and_link(cfg, pkg_map):
 def option_list_selected(cfg, pkg_map):
     clear_screen()
     print_header(cfg)
+    pkg_map, removed, _ = sync_package_map(cfg, pkg_map, allow_auto_add=False)
+    if removed:
+        print(f"{C_YELLOW}[Sync] Auto-cleaned uninstalled package(s): {', '.join(removed)}{C_RESET}")
     print(f"\n{C_YELLOW}Selected Packages ({len(pkg_map)}):{C_RESET}")
     if not pkg_map:
         print(f"{C_DIM}  (None configured yet. Use Option 3 or 5){C_RESET}")
@@ -1828,6 +2831,9 @@ def option_auto_select_all(cfg):
         f"\n{C_WHITE}Enter Server Link / Place ID for ALL {len(pkgs)} tabs [Enter = Pet Sim 99 ({default_pid})]: {C_RESET}"
     ).strip()
     place_id, launch_uri, label = parse_server_target(raw_link, default_pid)
+    cfg["active_launch_uri"] = launch_uri
+    cfg["active_label"] = label
+    atomic_write_json(CONFIG_PATH, cfg)
 
     new_map = {}
     for p in pkgs:
@@ -1849,6 +2855,7 @@ def option_auto_select_all(cfg):
 def option_open_all_tabs(cfg, pkg_map):
     clear_screen()
     print_header(cfg)
+    pkg_map, _, _ = sync_package_map(cfg, pkg_map, allow_auto_add=True)
     pkgs = sorted(pkg_map.keys()) if pkg_map else get_installed_roblox_packages()
     if not pkgs:
         print(f"{C_RED}[✗] No Roblox packages found!{C_RESET}")
@@ -1856,15 +2863,21 @@ def option_open_all_tabs(cfg, pkg_map):
         return
 
     if cfg.get("auto_deploy_lua", True):
-        deploy_lua_scripts()
+        d_cnt, rep, ok = verify_and_repair_autoexecute(pkgs, force_rewrite=True)
+        print(f"{C_CYAN}[Autoexec] Imported {rep + ok} Lua file(s) into {d_cnt} folder(s).{C_RESET}")
 
-    delay = max(3, int(cfg.get("stagger_delay_sec", 25)))
+    delay = max(5, int(cfg.get("stagger_delay_sec", 35)))
     default_pid = cfg.get("default_place_id", PS99_PLACE_ID)
     print(f"\n{C_CYAN}Opening {len(pkgs)} tab(s) with {delay}s stagger delay...{C_RESET}")
     for i, p in enumerate(pkgs, 1):
+        relieve_system_memory()
         uri = pkg_map.get(p, {}).get("launch_uri", f"roblox://placeId={default_pid}")
         print(f"  [{i}/{len(pkgs)}] Opening {C_GREEN}{p}{C_RESET} -> {uri}")
-        launch_roblox_package(p, uri, bypass=False, change_face_id=cfg.get("change_acc_face_id", True))
+        ok = launch_roblox_package(p, uri, bypass=False, change_face_id=cfg.get("change_acc_face_id", False), noka_auth_wait=float(cfg.get("noka_auth_wait_sec", 4)))
+        if not ok:
+            print(f"  {C_RED}[!] {p} failed to open - skipping without delay.{C_RESET}")
+            continue
+        shield_running_roblox_pids(get_running_pids(pkgs))
         if i < len(pkgs):
             time.sleep(delay)
     print(f"{C_GREEN}[✓] All Roblox tabs opened.{C_RESET}")
@@ -2052,10 +3065,17 @@ def option_configuration(cfg):
         items = [
             ("default_place_id", "Default Place ID (Pet Sim 99)", str),
             ("check_ui_time", "Check UI time (sec)", int),
+            ("boot_grace_sec", "Boot grace time before freeze check (sec)", int),
+            ("boot_settle_sec", "10-Tab boot settle wait per tab (sec)", int),
+            ("noka_auth_wait_sec", "Noka HWID auth wait before deep-link (sec)", int),
+            ("crash_cooldown_sec", "Post-crash cooldown (sec)", int),
+            ("auto_clear_cache_on_crash", "Clear shader/WebView cache on crash", bool),
             ("stagger_delay_sec", "Stagger delay between tabs (sec)", int),
-            ("loop_interval_sec", "Monitor loop sleep interval (sec)", int),
-            ("ram_pause_threshold", "RAM pause launch threshold (%)", float),
-            ("ram_kill_threshold", "RAM emergency kill threshold (%)", float),
+            ("sync_interval_sec", "Auto-rescan packages interval (sec)", int),
+            ("autoexec_audit_sec", "Autoexec verify & re-import interval (sec)", int),
+            ("auto_sync_packages", "Auto-sync installed/deleted packages", bool),
+            ("ram_pause_threshold", "RAM pause NEW launch threshold (%)", float),
+            ("ram_kill_threshold", "RAM cache-relief threshold (%)", float),
             ("hold_delta_mode", "Hold Delta Mode (auto/always/off)", str),
             ("change_accounts", "Change accounts", bool),
             ("change_accounts_custom", "Change accounts custom", bool),
@@ -2064,9 +3084,11 @@ def option_configuration(cfg):
             ("auto_block", "Auto block", bool),
             ("auto_deploy_lua", "Auto-deploy Headless RAM/CPU Lua", bool),
             ("mask_usernames", "Mask Usernames (***name)", bool),
+            ("auto_reset_hwid", "Auto Reset HWID on rejoin/crash", bool),
+            ("hwid_reset_cooldown_sec", "HWID Reset cooldown (sec)", int),
         ]
         for idx, (k, label, _) in enumerate(items, 1):
-            print(f"  {C_PURPLE}[{idx:2d}]{C_RESET} {label:<40}: {C_CYAN}{cfg.get(k)}{C_RESET}")
+            print(f"  {C_PURPLE}[{idx:2d}]{C_RESET} {label:<42}: {C_CYAN}{cfg.get(k)}{C_RESET}")
         print(f"  {C_PURPLE}[ 0]{C_RESET} Back to Menu")
 
         sel = input(f"\n{C_WHITE}Select setting to edit: {C_RESET}").strip()
@@ -2087,23 +3109,135 @@ def option_configuration(cfg):
     return cfg
 
 
+def option_auto_reset_hwid(cfg):
+    """Option 15: Configure Discord Token, Luarmor Panel Message Link & Auto Reset HWID."""
+    while True:
+        clear_screen()
+        print_header(cfg)
+        tok = clean_discord_token(cfg.get("discord_token", ""))
+        url = cfg.get("discord_hwid_url", DEFAULT_DISCORD_HWID_URL)
+        enabled = bool(cfg.get("auto_reset_hwid"))
+        cd = int(cfg.get("hwid_reset_cooldown_sec", 60))
+
+        print(f"\n{C_CYAN}🔑 Auto Reset HWID (Discord Luarmor Panel){C_RESET}")
+        print(f"  Auto Reset on Rejoin & Crash : {C_GREEN if enabled else C_RED}{'ENABLED' if enabled else 'DISABLED'}{C_RESET}")
+        print(f"  Discord Account Token        : {C_WHITE}{mask_token(tok)}{C_RESET}")
+        print(f"  Target Message Link          : {C_YELLOW}{url}{C_RESET}")
+        print(f"  Reset Cooldown (sec)         : {C_WHITE}{cd}s{C_RESET}\n")
+
+        print(f"  {C_PURPLE}[1]{C_RESET} Nhap / Doi Discord Token (tu dong kiem tra & bat Auto Reset)")
+        print(f"  {C_PURPLE}[2]{C_RESET} Bat / Tat Auto Reset HWID (hien tai: {'ON' if enabled else 'OFF'})")
+        print(f"  {C_PURPLE}[3]{C_RESET} Doi link tin nhan Discord [Enter = giu mac dinh]")
+        print(f"  {C_PURPLE}[4]{C_RESET} Test bam nut Reset HWID ngay bay gio")
+        print(f"  {C_PURPLE}[5]{C_RESET} Xoa Discord Token")
+        print(f"  {C_PURPLE}[0]{C_RESET} Quay lai Menu chinh")
+
+        sel = input(f"\n{C_WHITE}Chon muc (0-5): {C_RESET}").strip()
+        if sel == "0" or sel == "":
+            break
+        elif sel == "1":
+            raw_tok = input(f"{C_WHITE}Nhap Discord Token cua acc: {C_RESET}").strip()
+            cleaned = clean_discord_token(raw_tok)
+            if not cleaned:
+                print(f"{C_RED}[✗] Token trong!{C_RESET}")
+                input("Press Enter...")
+                continue
+            print(f"{C_CYAN}Dang kiem tra token voi Discord...{C_RESET}")
+            ok, info = validate_discord_token(cleaned)
+            cfg["discord_token"] = cleaned
+            if ok:
+                cfg["auto_reset_hwid"] = True
+                atomic_write_json(CONFIG_PATH, cfg)
+                print(f"{C_GREEN}[✓] Token hop le: {info} -> Da BAT Auto Reset HWID!{C_RESET}")
+            else:
+                atomic_write_json(CONFIG_PATH, cfg)
+                print(f"{C_RED}[✗] Token loi ({info}). Da luu token nhung hay kiem tra lai!{C_RESET}")
+            input("Press Enter...")
+        elif sel == "2":
+            if not enabled and not tok:
+                print(f"{C_YELLOW}[!] Hay nhap Discord Token o muc [1] truoc.{C_RESET}")
+                input("Press Enter...")
+                continue
+            cfg["auto_reset_hwid"] = not enabled
+            atomic_write_json(CONFIG_PATH, cfg)
+            print(f"{C_GREEN}[✓] Auto Reset HWID: {'ENABLED' if cfg['auto_reset_hwid'] else 'DISABLED'}{C_RESET}")
+            time.sleep(0.8)
+        elif sel == "3":
+            new_url = input(
+                f"{C_WHITE}Dan link tin nhan Discord [Enter = {DEFAULT_DISCORD_HWID_URL}]: {C_RESET}"
+            ).strip()
+            if not new_url:
+                new_url = DEFAULT_DISCORD_HWID_URL
+            g_id, c_id, m_id = parse_discord_message_url(new_url)
+            if not c_id or not m_id:
+                print(f"{C_RED}[✗] Link tin nhan Discord khong hop le!{C_RESET}")
+            else:
+                cfg["discord_hwid_url"] = new_url
+                atomic_write_json(CONFIG_PATH, cfg)
+                print(f"{C_GREEN}[✓] Da luu link (Guild={g_id}, Channel={c_id}, Msg={m_id}){C_RESET}")
+            input("Press Enter...")
+        elif sel == "4":
+            if not tok:
+                print(f"{C_RED}[✗] Chua nhap Discord Token! Chon [1] de nhap truoc.{C_RESET}")
+                input("Press Enter...")
+                continue
+            print(f"{C_CYAN}Dang gui lenh bam nut Reset HWID...{C_RESET}")
+            ok, msg = trigger_discord_hwid_reset(tok, url)
+            print(f"{C_GREEN if ok else C_RED}[{'✓' if ok else '✗'}] {msg}{C_RESET}")
+            input("Press Enter...")
+        elif sel == "5":
+            cfg["discord_token"] = ""
+            cfg["auto_reset_hwid"] = False
+            atomic_write_json(CONFIG_PATH, cfg)
+            print(f"{C_YELLOW}[✓] Da xoa Discord Token va tat Auto Reset HWID.{C_RESET}")
+            time.sleep(0.8)
+
+    return cfg
+
+
 # ==============================================================================
 # MAIN LOOP
 # ==============================================================================
+def _background_boot_tasks(cfg, initial_pkgs):
+    try:
+        if is_root():
+            protect_termux_from_oom()
+        if cfg.get("auto_deploy_lua", True):
+            verify_and_repair_autoexecute(initial_pkgs, force_rewrite=False)
+    except Exception:
+        pass
+
+
 def main():
+    install_tty_guard()
     ensure_system_path()
     ensure_dirs()
+    sys.stdout.write(f"{C_CYAN}[*] Loading XUANTAM REJOIN...{C_RESET}\n")
+    sys.stdout.flush()
+
     if not is_root():
         print(f"{C_YELLOW}[!] Warning: Running without root (su). Please launch with 'su -c' for full access.{C_RESET}")
-        time.sleep(1.0)
+        time.sleep(0.6)
 
     cfg = load_json(CONFIG_PATH, DEFAULT_CONFIG)
     atomic_write_json(CONFIG_PATH, cfg)
     pkg_map = load_json(PACKAGES_PATH, {})
 
+    threading.Thread(
+        target=_background_boot_tasks,
+        args=(cfg, list(pkg_map.keys())),
+        daemon=True
+    ).start()
+
     while True:
-        print_menu(cfg)
-        choice = input(f"{C_WHITE}Enter choice: {C_RESET}").strip()
+        try:
+            print_menu(cfg)
+            restore_tty_mode()
+            choice = input(f"{C_WHITE}Enter choice: {C_RESET}").strip()
+        except (EOFError, KeyboardInterrupt):
+            restore_tty_mode()
+            print(f"\n{C_GREEN}Exited XUANTAM REJOIN.{C_RESET}")
+            break
         if choice == "1":
             run_auto_rejoin(cfg, pkg_map, bypass=False)
         elif choice == "2":
@@ -2133,7 +3267,13 @@ def main():
         elif choice == "14":
             print(f"{C_GREEN}Exited XUANTAM REJOIN.{C_RESET}")
             break
+        elif choice == "15":
+            cfg = option_auto_reset_hwid(cfg)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        restore_tty_mode()
+        traceback.print_exc()
