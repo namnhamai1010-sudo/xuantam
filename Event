@@ -1,6 +1,6 @@
 --[[
     XUANTAM HUB | CHRISTMAS RNG (UPDATE 106)
-    Menu Rayfield - Delta & Redfinger Turbo Edition
+    Menu Rayfield - Auto Quet Ma Server & Mua All Dice
 ]]
 
 local Players = game:GetService("Players")
@@ -17,6 +17,8 @@ local gEnv = (getgenv and getgenv()) or env
 local fnGetGc = gEnv["get" .. "gc"] or env["get" .. "gc"]
 local fnFireSig = gEnv["fire" .. "signal"] or env["fire" .. "signal"]
 local fnGetConn = gEnv["get" .. "connections"] or env["get" .. "connections"]
+local fnGetUpvals = (debug and debug.getupvalues) or gEnv["get" .. "upvalues"] or env["get" .. "upvalues"]
+local fnHookMeta = gEnv["hook" .. "metamethod"] or env["hook" .. "metamethod"]
 
 -- Remote su kien
 local RngRollRemote = Network:WaitForChild("Rng_Roll_V3")
@@ -60,7 +62,7 @@ local State = {
     UpgradesBought = 0,
     DiceBought = 0,
     ValidNodesCount = 0,
-    LastSeed = 191093513229831,
+    ServerDiceSeed = 0,
     ChestHoldUntil = 0,
     AnimPatched = false,
 }
@@ -72,6 +74,23 @@ LocalPlayer.Idled:Connect(function()
         VirtualUser:ClickButton2(Vector2.new())
     end)
 end)
+
+-- =========================================================================
+-- BAT MA PHIEN MERCHANT THU DONG QUA NAMECALL
+-- =========================================================================
+if not gEnv.XuantamDiceSpyHooked and type(fnHookMeta) == "function" then
+    gEnv.XuantamDiceSpyHooked = true
+    pcall(function()
+        local oldNamecall
+        oldNamecall = fnHookMeta(game, "__namecall", function(self, ...)
+            local args = { ... }
+            if self == MerchantRemote and args[1] == "ChristmasRngDiceMerchant" and type(args[4]) == "number" then
+                State.ServerDiceSeed = args[4]
+            end
+            return oldNamecall(self, ...)
+        end)
+    end)
+end
 
 -- =========================================================================
 -- TIEN ICH CHUNG & DI CHUYEN
@@ -110,18 +129,18 @@ local function TriggerButtonSafe(btn)
     if not btn then return end
     if type(fnFireSig) == "function" then
         pcall(function()
-            fnFireSig(btn.MouseButton1Click)
             fnFireSig(btn.Activated)
+            fnFireSig(btn.MouseButton1Click)
         end)
     end
     if type(fnGetConn) == "function" then
         pcall(function()
-            for _, conn in ipairs(fnGetConn(btn.MouseButton1Click)) do
+            for _, conn in ipairs(fnGetConn(btn.Activated)) do
                 if conn and conn.Function then
                     task.spawn(conn.Function)
                 end
             end
-            for _, conn in ipairs(fnGetConn(btn.Activated)) do
+            for _, conn in ipairs(fnGetConn(btn.MouseButton1Click)) do
                 if conn and conn.Function then
                     task.spawn(conn.Function)
                 end
@@ -252,7 +271,267 @@ local function DisableRollAnimations()
 end
 
 -- =========================================================================
--- 2. AUTO NANG CAP SIEU TOC (UU TIEN ID HOP LE + QUET SONG SONG)
+-- 2. AUTO QUET MA SERVER & MUA ALL DICE (TAT CA CAC MUC SLOT 1..8)
+-- =========================================================================
+
+local function IsValidMerchantSeed(num)
+    return type(num) == "number" and num >= 1e13 and num <= 1e17 and math.floor(num) == num
+end
+
+local function ScanTableForSeeds(tbl, outList, seen, depth, visited)
+    if type(tbl) ~= "table" or depth > 4 then return end
+    visited = visited or {}
+    if visited[tbl] then return end
+    visited[tbl] = true
+
+    for k, v in pairs(tbl) do
+        if IsValidMerchantSeed(v) and not seen[v] then
+            seen[v] = true
+            table.insert(outList, v)
+        end
+        if IsValidMerchantSeed(k) and not seen[k] then
+            seen[k] = true
+            table.insert(outList, k)
+        end
+        if type(v) == "table" then
+            ScanTableForSeeds(v, outList, seen, depth + 1, visited)
+        end
+    end
+end
+
+-- Quet 5 nguon de lay dung ma Seed cua server dang dung
+local function ScanServerDiceSeeds()
+    local seeds = {}
+    local seen = {}
+
+    local function push(val)
+        if IsValidMerchantSeed(val) and not seen[val] then
+            seen[val] = true
+            table.insert(seeds, val)
+        end
+    end
+
+    -- Uu tien ma da khop o lan mua truoc + ma restock ke tiep
+    if State.ServerDiceSeed > 0 then
+        push(State.ServerDiceSeed)
+        push(State.ServerDiceSeed + 1)
+    end
+
+    -- Nguon 1: Quet toan bo ham & upvalues ben trong MerchantCmds
+    pcall(function()
+        local cmds = require(ReplicatedStorage.Library.Client.MerchantCmds)
+        if type(cmds) == "table" then
+            for _, fn in pairs(cmds) do
+                if type(fn) == "function" then
+                    local ok, res = pcall(fn, "ChristmasRngDiceMerchant")
+                    if ok and type(res) == "table" then
+                        ScanTableForSeeds(res, seeds, seen, 1)
+                    end
+                    if type(fnGetUpvals) == "function" then
+                        local okUv, uvs = pcall(fnGetUpvals, fn)
+                        if okUv and type(uvs) == "table" then
+                            for _, uv in pairs(uvs) do
+                                push(uv)
+                                if type(uv) == "table" then
+                                    if uv.ChristmasRngDiceMerchant then
+                                        ScanTableForSeeds(uv.ChristmasRngDiceMerchant, seeds, seen, 1)
+                                    else
+                                        ScanTableForSeeds(uv, seeds, seen, 1)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            ScanTableForSeeds(cmds, seeds, seen, 1)
+        end
+    end)
+
+    -- Nguon 2: Quet Save.Get() (Merchants & Instancing)
+    pcall(function()
+        local saveMod = require(ReplicatedStorage.Library.Client.Save)
+        if saveMod and type(saveMod.Get) == "function" then
+            local data = saveMod.Get()
+            if type(data) == "table" then
+                if data.Merchants and data.Merchants.ChristmasRngDiceMerchant then
+                    ScanTableForSeeds(data.Merchants.ChristmasRngDiceMerchant, seeds, seen, 1)
+                end
+                if data.Instancing and data.Instancing.ChristmasRng then
+                    ScanTableForSeeds(data.Instancing.ChristmasRng, seeds, seen, 1)
+                end
+            end
+        end
+    end)
+
+    -- Nguon 3: Quet ket noi nut bam (Activated & MouseButton1Click) trong PlayerGui Merchant
+    pcall(function()
+        local pgui = LocalPlayer:FindFirstChild("PlayerGui")
+        if not pgui then return end
+        for _, gui in ipairs(pgui:GetChildren()) do
+            if gui:IsA("ScreenGui") then
+                local gLow = string.lower(gui.Name)
+                if string.find(gLow, "merchant") or string.find(gLow, "dice") then
+                    for _, btn in ipairs(gui:GetDescendants()) do
+                        if btn:IsA("GuiButton") and type(fnGetConn) == "function" and type(fnGetUpvals) == "function" then
+                            for _, sig in ipairs({ btn.Activated, btn.MouseButton1Click }) do
+                                local okC, conns = pcall(fnGetConn, sig)
+                                if okC and type(conns) == "table" then
+                                    for _, conn in ipairs(conns) do
+                                        if conn and conn.Function then
+                                            local okU, uvs = pcall(fnGetUpvals, conn.Function)
+                                            if okU and type(uvs) == "table" then
+                                                for _, uv in pairs(uvs) do
+                                                    push(uv)
+                                                    if type(uv) == "table" then
+                                                        ScanTableForSeeds(uv, seeds, seen, 1)
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+
+    -- Nguon 4: Quet bo nho client tim bang du lieu ChristmasRngDiceMerchant
+    if type(fnGetGc) == "function" then
+        pcall(function()
+            for _, obj in ipairs(fnGetGc(true)) do
+                if type(obj) == "table" then
+                    local isDiceMerchant = (rawget(obj, "ChristmasRngDiceMerchant") ~= nil)
+                        or (rawget(obj, "MerchantId") == "ChristmasRngDiceMerchant")
+                        or (rawget(obj, "Id") == "ChristmasRngDiceMerchant")
+                        or (rawget(obj, "Name") == "ChristmasRngDiceMerchant")
+
+                    if isDiceMerchant then
+                        ScanTableForSeeds(obj, seeds, seen, 1)
+                    elseif rawget(obj, "Seed") and (rawget(obj, "Offers") or rawget(obj, "Stock") or rawget(obj, "NextRefresh")) then
+                        push(rawget(obj, "Seed"))
+                    end
+                end
+            end
+        end)
+    end
+
+    -- Bo sung bien do +1/+2 cho tung ma tim duoc phong khi vua restock
+    local baseList = { unpack(seeds) }
+    for _, s in ipairs(baseList) do
+        push(s + 1)
+        push(s + 2)
+    end
+
+    if seeds[1] and State.ServerDiceSeed == 0 then
+        State.ServerDiceSeed = seeds[1]
+    end
+
+    return seeds
+end
+
+-- Bam truc tiep cac nut xanh mua bang xu tren UI DiceMerchant (bo qua nut Robux)
+local function ClickMerchantGreenButtons()
+    pcall(function()
+        local pgui = LocalPlayer:FindFirstChild("PlayerGui")
+        if not pgui then return end
+        for _, gui in ipairs(pgui:GetChildren()) do
+            if gui:IsA("ScreenGui") and gui.Enabled then
+                local gLow = string.lower(gui.Name)
+                if string.find(gLow, "merchant") or string.find(gLow, "dice") then
+                    for _, btn in ipairs(gui:GetDescendants()) do
+                        if btn:IsA("GuiButton") and btn.Visible and btn.Active then
+                            local bLow = string.lower(btn.Name)
+                            if bLow ~= "close" and bLow ~= "exit" and bLow ~= "x" and not string.find(bLow, "robux") and not string.find(bLow, "restock") then
+                                local hasDigit = false
+                                local isRobux = false
+                                for _, lbl in ipairs(btn:GetDescendants()) do
+                                    if lbl:IsA("TextLabel") and lbl.Visible then
+                                        local t = lbl.Text or ""
+                                        local tLow = string.lower(t)
+                                        if string.find(tLow, "robux") or string.find(tLow, "r%$") or string.find(tLow, "restock") then
+                                            isRobux = true
+                                        end
+                                        if string.match(t, "%d+") then
+                                            hasDigit = true
+                                        end
+                                    end
+                                end
+                                local c = btn.BackgroundColor3
+                                local isGreen = (c.G > c.R + 0.12) and (c.G > c.B + 0.12)
+                                if hasDigit and isGreen and not isRobux then
+                                    TriggerButtonSafe(btn)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+end
+
+-- Quet toan bo 8 muc (Slot 1..8) va mua sach tat ca so luong trong moi muc
+local function RunAutoScanAndBuyAllDice()
+    ClickMerchantGreenButtons()
+
+    local seeds = ScanServerDiceSeeds()
+    if #seeds == 0 then
+        return
+    end
+
+    for _, seed in ipairs(seeds) do
+        if not Config.AutoBuyDice then break end
+        local matchedThisServer = false
+
+        for slot = 1, 8 do
+            if not Config.AutoBuyDice then break end
+            task.spawn(function()
+                -- 1. Mua gop tat ca so luong trong muc nay (buyAll = true)
+                local okAll, resAll = pcall(function()
+                    return MerchantRemote:InvokeServer("ChristmasRngDiceMerchant", slot, true, seed)
+                end)
+                if okAll and resAll == true then
+                    matchedThisServer = true
+                    State.ServerDiceSeed = seed
+                    State.DiceBought = State.DiceBought + 1
+                end
+
+                -- 2. Mua vet tung vien (buyAll = false) den khi het sach kho cua muc nay
+                local okOne, resOne = pcall(function()
+                    return MerchantRemote:InvokeServer("ChristmasRngDiceMerchant", slot, false, seed)
+                end)
+                if okOne and resOne == true then
+                    matchedThisServer = true
+                    State.ServerDiceSeed = seed
+                    State.DiceBought = State.DiceBought + 1
+                    for _ = 1, 25 do
+                        local okMore, resMore = pcall(function()
+                            return MerchantRemote:InvokeServer("ChristmasRngDiceMerchant", slot, false, seed)
+                        end)
+                        if okMore and resMore == true then
+                            State.DiceBought = State.DiceBought + 1
+                        else
+                            break
+                        end
+                        task.wait(0.03)
+                    end
+                end
+            end)
+        end
+
+        task.wait(0.18)
+        if matchedThisServer then
+            break
+        end
+    end
+end
+
+-- =========================================================================
+-- 3. AUTO NANG CAP SIEU TOC (UU TIEN ID HOP LE + QUET SONG SONG)
 -- =========================================================================
 
 local ValidUpgradeMap = {}
@@ -269,7 +548,6 @@ local function RegisterValidUpgradeId(idVal)
     end
 end
 
--- Nap san cac ID co ban va quet tu Module/PlayerGui
 local SeededUpgrades = false
 local function BootstrapUpgradeIds()
     if SeededUpgrades then return end
@@ -315,7 +593,6 @@ local function BootstrapUpgradeIds()
     end
 end
 
--- Quet cac o dang hien tren UI Upgrade va bam truc tiep
 local function ScanAndClickUpgradeGui()
     pcall(function()
         local pgui = LocalPlayer:FindFirstChild("PlayerGui")
@@ -359,7 +636,6 @@ local function ScanAndClickUpgradeGui()
     end)
 end
 
--- Mua don nhieu cap lien tiep cho 1 ID hop le
 local function BurstUpgradeSingleId(id)
     task.spawn(function()
         local ok, res = pcall(function()
@@ -370,7 +646,6 @@ local function BurstUpgradeSingleId(id)
             State.UpgradesBought = State.UpgradesBought + 1
             pcall(function() AutoRollRemote:FireServer() end)
 
-            -- Mua tiep cac cap con lai neu van du xu
             for _ = 1, 6 do
                 local okNext, resNext = pcall(function()
                     return InstancingInvoke:InvokeServer("ChristmasRng", "ChristmasRngTree_Buy", id)
@@ -386,13 +661,11 @@ local function BurstUpgradeSingleId(id)
     end)
 end
 
--- Quet song song toan bo ID 1..600 + uu tien ID da biet
 local FastSweepIndex = 1
 local function RunFastUpgradeCycle()
     BootstrapUpgradeIds()
     ScanAndClickUpgradeGui()
 
-    -- 1. Nang ngay lap tuc tat ca ID da biet trong danh sach uu tien (chia cum 15 lenh song song)
     for i = 1, #ValidUpgradeList do
         if not Config.AutoUpgrade then return end
         BurstUpgradeSingleId(ValidUpgradeList[i])
@@ -401,7 +674,6 @@ local function RunFastUpgradeCycle()
         end
     end
 
-    -- 2. Quet mo rong 45 ID moi moi chu ky (song song cum 15 -> 7 giay het 600 ID)
     for step = 1, 45 do
         if not Config.AutoUpgrade then return end
         local probeId = FastSweepIndex
@@ -414,160 +686,6 @@ local function RunFastUpgradeCycle()
         end
         if step % 15 == 0 then
             task.wait(0.04)
-        end
-    end
-end
-
--- =========================================================================
--- 3. AUTO BUY ALL DICE (FIX SEED DONG + CLICK TRUC TIEP UI MERCHANT)
--- =========================================================================
-
-local function CollectAllMerchantSeeds()
-    local list = {}
-    local seen = {}
-
-    local function pushSeed(val)
-        if type(val) == "number" and val > 100000000000 then
-            if not seen[val] then
-                seen[val] = true
-                table.insert(list, val)
-            end
-        end
-    end
-
-    -- 1. Doc truc tiep tu Save.Get().Merchants.ChristmasRngDiceMerchant
-    pcall(function()
-        local saveMod = require(ReplicatedStorage.Library.Client.Save)
-        if saveMod and type(saveMod.Get) == "function" then
-            local data = saveMod.Get()
-            if data and data.Merchants and data.Merchants.ChristmasRngDiceMerchant then
-                local mData = data.Merchants.ChristmasRngDiceMerchant
-                pushSeed(mData.Seed)
-                pushSeed(mData.seed)
-                pushSeed(mData.RefreshId)
-                for _, v in pairs(mData) do
-                    pushSeed(v)
-                end
-            end
-        end
-    end)
-
-    -- 2. Doc truc tiep tu MerchantCmds.GetState
-    pcall(function()
-        local cmds = require(ReplicatedStorage.Library.Client.MerchantCmds)
-        if cmds and type(cmds.GetState) == "function" then
-            local st = cmds.GetState("ChristmasRngDiceMerchant")
-            if type(st) == "table" then
-                pushSeed(st.Seed)
-                pushSeed(st.seed)
-                pushSeed(st.RefreshId)
-                for _, v in pairs(st) do
-                    pushSeed(v)
-                end
-            end
-        end
-    end)
-
-    -- 3. Them cac ma du phong xung quanh seed moi nhat
-    local anchor = list[1] or State.LastSeed
-    State.LastSeed = anchor
-    for delta = -2, 3 do
-        pushSeed(anchor + delta)
-    end
-
-    return list
-end
-
--- Quet giao dien Dice Merchant dang mo va bam cac nut xanh mua bang xu (bo qua nut Robux)
-local function ClickMerchantCoinButtons()
-    pcall(function()
-        local pgui = LocalPlayer:FindFirstChild("PlayerGui")
-        if not pgui then return end
-        for _, gui in ipairs(pgui:GetChildren()) do
-            if gui:IsA("ScreenGui") and gui.Enabled then
-                local gLow = string.lower(gui.Name)
-                if string.find(gLow, "merchant") or string.find(gLow, "dice") then
-                    for _, btn in ipairs(gui:GetDescendants()) do
-                        if btn:IsA("GuiButton") and btn.Visible and btn.Active then
-                            local bLow = string.lower(btn.Name)
-                            if bLow ~= "close" and bLow ~= "exit" and bLow ~= "x" and not string.find(bLow, "robux") and not string.find(bLow, "restock") then
-                                local hasDigit = false
-                                local isRobux = false
-                                for _, lbl in ipairs(btn:GetDescendants()) do
-                                    if lbl:IsA("TextLabel") and lbl.Visible then
-                                        local t = lbl.Text or ""
-                                        local tLow = string.lower(t)
-                                        if string.find(tLow, "robux") or string.find(tLow, "r%$") or string.find(tLow, "restock") then
-                                            isRobux = true
-                                        end
-                                        if string.match(t, "%d+") then
-                                            hasDigit = true
-                                        end
-                                    end
-                                end
-                                -- Kiem tra mau xanh la cua nut mua bang xu
-                                local c = btn.BackgroundColor3
-                                local isGreenish = (c.G > c.R + 0.12) and (c.G > c.B + 0.12)
-                                if hasDigit and isGreenish and not isRobux then
-                                    TriggerButtonSafe(btn)
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end)
-end
-
-local function RunBuyAllDice()
-    -- Lop 1: Bam truc tiep nut mua tren UI Dice Merchant neu dang mo
-    ClickMerchantCoinButtons()
-
-    -- Lop 2: Goi Remote Merchant_RequestPurchase cho tat ca cac slot 1..6
-    local seeds = CollectAllMerchantSeeds()
-    for _, seed in ipairs(seeds) do
-        if not Config.AutoBuyDice then break end
-        local purchasedThisSeed = false
-
-        for slot = 1, 6 do
-            if not Config.AutoBuyDice then break end
-            task.spawn(function()
-                -- Mua gop tat ca so luong trong slot (true)
-                local okAll, resAll = pcall(function()
-                    return MerchantRemote:InvokeServer("ChristmasRngDiceMerchant", slot, true, seed)
-                end)
-                if okAll and resAll == true then
-                    purchasedThisSeed = true
-                    State.LastSeed = seed
-                    State.DiceBought = State.DiceBought + 1
-                end
-
-                -- Mua vet tung vien (false) phong truong hop slot chi cho mua le
-                local okOne, resOne = pcall(function()
-                    return MerchantRemote:InvokeServer("ChristmasRngDiceMerchant", slot, false, seed)
-                end)
-                if okOne and resOne == true then
-                    purchasedThisSeed = true
-                    State.LastSeed = seed
-                    State.DiceBought = State.DiceBought + 1
-                    for _ = 1, 14 do
-                        local okMore, resMore = pcall(function()
-                            return MerchantRemote:InvokeServer("ChristmasRngDiceMerchant", slot, false, seed)
-                        end)
-                        if okMore and resMore == true then
-                            State.DiceBought = State.DiceBought + 1
-                        else
-                            break
-                        end
-                    end
-                end
-            end)
-        end
-
-        task.wait(0.15)
-        if purchasedThisSeed then
-            break
         end
     end
 end
@@ -839,7 +957,7 @@ if okRayfield and Rayfield then
     })
 
     FarmTab:CreateToggle({
-        Name = "5. Auto Buy All Dice (Full Stock + UI)",
+        Name = "5. Auto Quet Ma SV & Mua All Dice (Slot 1..8)",
         CurrentValue = Config.AutoBuyDice,
         Flag = "AutoBuyDice",
         Callback = function(Value) Config.AutoBuyDice = Value end,
@@ -892,8 +1010,8 @@ if okRayfield and Rayfield then
     ExtraTab:CreateSection("Thao Tac Nhanh")
 
     ExtraTab:CreateButton({
-        Name = "Mua All Dice Ngay",
-        Callback = function() task.spawn(RunBuyAllDice) end,
+        Name = "Quet Ma SV & Mua All Dice Ngay",
+        Callback = function() task.spawn(RunAutoScanAndBuyAllDice) end,
     })
 
     ExtraTab:CreateButton({
@@ -926,7 +1044,6 @@ end
 -- LUONG CHAY NGAM
 -- =========================================================================
 
--- Luong 1A: Auto Roll Toc Do Cao
 task.spawn(function()
     local lastAutoEnable = 0
     while true do
@@ -948,7 +1065,6 @@ task.spawn(function()
     end
 end)
 
--- Luong 1B: On dinh FPS & Giu che do Tat Animation Roll
 task.spawn(function()
     while true do
         if Config.AutoRoll and PerfRemote then
@@ -963,7 +1079,6 @@ task.spawn(function()
     end
 end)
 
--- Luong 2: Auto Nang Cap Sieu Toc (0.5s/chu ky)
 task.spawn(function()
     while true do
         if Config.AutoUpgrade and IsInEvent() then
@@ -973,17 +1088,15 @@ task.spawn(function()
     end
 end)
 
--- Luong 3: Auto Buy All Dice (1.2s/chu ky)
 task.spawn(function()
     while true do
         if Config.AutoBuyDice and IsInEvent() then
-            RunBuyAllDice()
+            RunAutoScanAndBuyAllDice()
         end
         task.wait(1.2)
     end
 end)
 
--- Luong 4: Auto Nhat Qua, Dung Dice & Nhan Advent
 task.spawn(function()
     local lastClaim = 0
     while true do
@@ -1003,7 +1116,6 @@ task.spawn(function()
     end
 end)
 
--- Luong 5: Dieu phoi di bo (Cong Event -> Mega Chest -> Quay Buy Dice)
 task.spawn(function()
     while true do
         if Config.AutoEnterEvent and not IsInEvent() then
@@ -1030,7 +1142,7 @@ task.spawn(function()
                     State.Action = "Dang di bo toi quay Buy Dice..."
                     WalkTo(POS_DICE)
                 else
-                    State.Action = "Dang dung quay Dice (Roll + Buy All)"
+                    State.Action = "Dang dung quay Dice (Quet SV + Buy All)"
                 end
                 task.wait(1.0)
             else
@@ -1044,7 +1156,6 @@ task.spawn(function()
     end
 end)
 
--- Luong 6: Cap nhat thong so len Rayfield & Man hinh den
 local fpsCounter = 0
 RunService.RenderStepped:Connect(function()
     fpsCounter = fpsCounter + 1
@@ -1054,16 +1165,17 @@ task.spawn(function()
     while true do
         local currentFps = fpsCounter
         fpsCounter = 0
+        local seedDisplay = (State.ServerDiceSeed > 0) and tostring(State.ServerDiceSeed) or "Dang quet..."
         local infoStr = string.format(
-            "Acc: %s | FPS: %d\nTrang thai: %s\nMega Chest: %s\nRoll: %d | Nang cap: %d (IDs: %d) | Dice mua: %d",
+            "Acc: %s | FPS: %d\nTrang thai: %s\nMega Chest: %s\nRoll: %d | Nang cap: %d | Dice mua: %d\nSeed SV: %s",
             LocalPlayer.Name,
             currentFps,
             State.Action,
             State.ChestTimer,
             State.RollCount,
             State.UpgradesBought,
-            State.ValidNodesCount,
-            State.DiceBought
+            State.DiceBought,
+            seedDisplay
         )
 
         if StatusPara then
