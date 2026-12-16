@@ -2,9 +2,25 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  XUANTAM REJOIN v4.7 - Multi-Account Roblox Auto-Rejoin + Cloud Web Sync
+  XUANTAM REJOIN v4.4 - Ultra-Lightweight Multi-Account Roblox Auto-Rejoin
   Platform   : Android / Redfinger Cloud Phone (Termux + Root)
   Default    : Pet Simulator 99 (Place ID: 8737899170)
+  Telemetry  : 100% Local File Bridge Only (Zero External Server Uploads)
+  Fixes v4.2 :
+    1. Noka Premium & In-App Clone Detection (Noka PREMIUM 1..8+):
+       - Parses /data/system/packages.xml & packages.list + /data/app/ + su 2000 pm.
+       - Inspects base.apk & split_*.apk (libroblox.so, ExtraContent, and binary
+         AndroidManifest.xml UTF-16LE/UTF-8 strings) so clones installed inside
+         the Noka app (without downloading .apk to /Download) are 100% detected
+         while ignoring the Noka installer app itself.
+       - Adds Noka / NokaDelta / app-private Autoexecute & oc_bridge paths.
+    2. Anti-Crash Rejoin & 10-Tab Stability:
+       - Eliminates duplicate intent flooding on slow zygote forks (polls /proc
+         up to 8s after am start instead of firing fallback intents at 1.5s).
+       - Safe FastFlags + deferred Set3dRenderingEnabled(false) after IsLoaded().
+       - Smart Boot-Settle Gate + page cache relief before next tab launch.
+    3. Menu Option 15 - Auto Reset HWID (Discord Luarmor Panel).
+    4. Parallel Global (QT) + VNG VIP Server / Share-Link Protocol Support.
 ================================================================================
 """
 
@@ -22,32 +38,29 @@ import random
 import sqlite3
 import zipfile
 import threading
-import traceback
 import subprocess
+import traceback
 import urllib.error
 import urllib.request
-
+from urllib.parse import urlparse, parse_qs
 try:
     import ssl as _ssl_mod
     HAS_WORKING_SSL = True
 except Exception:
     _ssl_mod = None
     HAS_WORKING_SSL = False
-
 try:
     import termios
 except Exception:
     termios = None
 
 # ==============================================================================
-# CONSTANTS & DEFAULT CONFIGURATION (NO HARDCODED API KEY)
+# CONSTANTS & DEFAULT CONFIGURATION (PET SIMULATOR 99 PRE-SET)
 # ==============================================================================
 APP_TITLE = "XUANTAM"
-TOOL_VERSION = "4.7"
 PS99_PLACE_ID = "8737899170"
 PS99_UNIVERSE_ID = 3317771874
 
-DEFAULT_WEB_PANEL_URL = "https://nxuantam.pythonanywhere.com"
 DEFAULT_DISCORD_HWID_URL = (
     "https://discord.com/channels/1453032030328721438/1539179968737706024/1541511232480219288"
 )
@@ -60,49 +73,40 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 PACKAGES_PATH = os.path.join(BASE_DIR, "packages.json")
 COOKIES_POOL_PATH = "/storage/emulated/0/Download/cookies.txt"
 CUSTOM_POOL_PATH = os.path.join(BASE_DIR, "custom_accounts.txt")
-DONE_CMDS_PATH = os.path.join(BASE_DIR, "done_remote_cmds.json")
 
 DEFAULT_CONFIG = {
     "default_place_id": PS99_PLACE_ID,
     "active_launch_uri": f"roblox://placeId={PS99_PLACE_ID}",
     "active_label": f"Pet Sim 99 ({PS99_PLACE_ID})",
+    "active_vng_launch_uri": "",
+    "active_vng_label": "",
     "check_executor_method": "auto",
     "change_accounts": False,
     "change_accounts_custom": False,
-    "change_acc_face_id": False,
+    "change_acc_face_id": False,        # False by default so changing android_id mid-session doesn't break other tabs
     "change_acc_captcha_lock": True,
     "check_ui_time": 180,
-    "boot_grace_sec": 130,
-    "boot_settle_sec": 50,
-    "noka_auth_wait_sec": 4,
-    "crash_cooldown_sec": 18,
-    "auto_clear_cache_on_crash": True,
+    "boot_grace_sec": 130,            # Grace period for Roblox + Delta to boot before heartbeat checks
+    "boot_settle_sec": 50,            # Max wait for a booting tab to settle before launching next tab (10-tab safe)
+    "noka_auth_wait_sec": 4,          # Wait after LAUNCHER open so Noka verifies real device HWID before deep-link
+    "crash_cooldown_sec": 18,         # Cooldown after a tab exits before relaunching
+    "auto_clear_cache_on_crash": True,# Clear shader/WebView cache when a tab crashes to prevent crash loops
     "auto_block": False,
-    "hold_delta_mode": "auto",
-    "stagger_delay_sec": 35,
-    "loop_interval_sec": 5,
-    "sync_interval_sec": 15,
-    "autoexec_audit_sec": 12,
-    "auto_sync_packages": True,
-    "ram_pause_threshold": 90.0,
-    "ram_kill_threshold": 96.0,
-    "heartbeat_timeout_sec": 105,
-    "auto_deploy_lua": True,
-    "mask_usernames": True,
-    "auto_reset_hwid": True,
-    "discord_token": "",
+    "hold_delta_mode": "auto",        # auto | always | off
+    "stagger_delay_sec": 35,          # Minimum stagger interval between launches (prevents RAM/CPU spike)
+    "loop_interval_sec": 5,           # Monitor sleep interval (5s keeps CPU around ~0.13%)
+    "sync_interval_sec": 15,          # Continuous package rescan interval (auto-purge deleted APKs)
+    "autoexec_audit_sec": 12,         # Continuous Autoexecute verification & auto-reimport interval
+    "auto_sync_packages": True,       # Auto-remove uninstalled APKs & auto-add newly installed clones
+    "ram_pause_threshold": 90.0,      # Pause NEW tab launches if system RAM >= 90% (never kills running tabs)
+    "ram_kill_threshold": 96.0,       # High safety ceiling for cache relief only (never kills running tabs)
+    "heartbeat_timeout_sec": 105,     # Restart frozen tab ONLY after session heartbeat stops > 105s
+    "auto_deploy_lua": True,          # Auto-inject Headless RAM/CPU + Local Bridge Lua into Delta
+    "mask_usernames": True,           # True = ***hps1 style as in UI, False = full username
+    "auto_reset_hwid": False,         # Option 15: Auto click Discord Reset HWID on rejoin & crash recovery
+    "discord_token": "",              # Option 15: Discord account token
     "discord_hwid_url": DEFAULT_DISCORD_HWID_URL,
-    "hwid_reset_cooldown_sec": 8,
-    # Web Panel Sync Settings (Empty by default -> user enters in Menu 16)
-    "web_panel_url": DEFAULT_WEB_PANEL_URL,
-    "web_api_key": "",
-    "web_device_name": "",
-    "web_sync_interval_sec": 10,
-    "web_custom_lua": "",
-    "last_web_script_hash": "",
-    "last_web_svv_link": "__INIT__",
-    "last_web_rejoin_cmd": 0,
-    "last_web_hwid_cmd": 0,
+    "hwid_reset_cooldown_sec": 60,    # Minimum gap between Discord HWID reset requests
     "blocked_accounts": [],
     "used_cookies": []
 }
@@ -128,11 +132,11 @@ ASCII_BANNER = f"""{C_BOLD}{C_BLUE}
  ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚═╝     ╚═╝{C_RESET}"""
 
 # ==============================================================================
-# EMBEDDED 5-MODULE LUA AUTOEXECUTE SUITE (HEADLESS + BRIDGE + BXH + TRACK + TAB)
+# EMBEDDED LUA AUTOEXECUTE SUITE (CRASH-SAFE LOW-RAM PS99 HEADLESS + BRIDGE)
 # ==============================================================================
 LUA_HEADLESS_RAM = r"""--!optimize 2
--- Managed by XUANTAM REJOIN v4.7: Crash-Safe Multi-Tab Headless + RAM Reporter
-local HEADLESS_CFG_SIG = "xuantam_v92_safe_10tab_8_5"
+-- Managed by XUANTAM REJOIN v4.4: Crash-Safe Multi-Tab Headless (Zero-Thrash RAM + 5 FPS Idle)
+local HEADLESS_CFG_SIG = "xuantam_v91_safe_10tab_8_5"
 if getgenv and getgenv().__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and getgenv().__XUANTAM_HEADLESS_ACTIVE then return end
 local HEADLESS_RUN_ID = 0
 if getgenv then
@@ -206,6 +210,7 @@ local function currentFpsCap()
     return IDLE_FPS_CAP
 end
 
+-- Safe FastFlags only: avoids swapchain/surface resize crashes when switching between 10 tabs
 local FAST_FLAGS = {
     {"DFIntTextureCompositorActiveJobs", "TextureCompositorActiveJobs", "1"},
     {"DFIntPerformanceControlTextureQualityBestUtility", "PerformanceControlTextureQualityBestUtility", "-1"},
@@ -408,8 +413,6 @@ task.spawn(function()
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
     local SoundService = game:GetService("SoundService")
     local VirtualUser = game:GetService("VirtualUser")
-    local HttpService = game:GetService("HttpService")
-    local Stats = game:GetService("Stats")
 
     local lp = Players.LocalPlayer
     while not lp do
@@ -537,28 +540,6 @@ task.spawn(function()
     if getgenv then getgenv().__XUANTAM_HEADLESS_CONN = conn end
     if getgenv then getgenv().__XUANTAM_HEADLESS_DONE = true end
 
-    local uid = tostring(lp.UserId)
-    local optiPath = "oc_bridge/" .. uid .. "/opti_state.json"
-    local function writeOptiState()
-        if not writefile then return end
-        local totalMb = 0
-        pcall(function() totalMb = math.floor(Stats:GetTotalMemoryUsageMb() + 0.5) end)
-        local payload = {
-            user_id = uid,
-            total_mb = totalMb,
-            fps_cap = currentFpsCap(),
-            no3d = DISABLE_3D_RENDER,
-            ts = os.time(),
-        }
-        pcall(function()
-            if makefolder then
-                if not (isfolder and isfolder("oc_bridge")) then pcall(makefolder, "oc_bridge") end
-                if not (isfolder and isfolder("oc_bridge/" .. uid)) then pcall(makefolder, "oc_bridge/" .. uid) end
-            end
-            writefile(optiPath, HttpService:JSONEncode(payload))
-        end)
-    end
-
     local tickCount = 0
     while isCurrentRun() do
         task.wait(15)
@@ -568,7 +549,6 @@ task.spawn(function()
         if DISABLE_3D_RENDER then
             pcall(function() RunService:Set3dRenderingEnabled(false) end)
         end
-        pcall(writeOptiState)
         if (tickCount % 2) == 0 then
             pcall(collectgarbage, "step", 200)
         end
@@ -579,8 +559,8 @@ task.spawn(function()
 end)
 """
 
-LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v4.7: Heartbeat + Disconnect Detector + Remote Lua Runner
-local BRIDGE_VER = 18
+LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v4.4: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
+local BRIDGE_VER = 15
 if getgenv and getgenv().__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then
     getgenv().__XUANTAM_CONSOLE_BRIDGE = true
@@ -616,34 +596,12 @@ task.spawn(function()
     end
     ensureDirs()
     local hbPath = acctDir .. "/heartbeat.json"
-    local cmdPath = acctDir .. "/pending_cmd.json"
 
     local frames = 0
     local lastWin = os.clock()
     RunService.Heartbeat:Connect(function()
         frames = frames + 1
     end)
-
-    local lastCmdId = ""
-    local function pollRemoteCmd()
-        if not (readfile and isfile and isfile(cmdPath)) then return end
-        local okR, raw = pcall(readfile, cmdPath)
-        if not okR or type(raw) ~= "string" or raw == "" then return end
-        local okJ, obj = pcall(HttpService.JSONDecode, HttpService, raw)
-        if type(obj) == "table" and type(obj.code) == "string" and obj.code ~= "" then
-            local cid = tostring(obj.id or obj.ts or "")
-            if cid ~= lastCmdId then
-                lastCmdId = cid
-                if delfile then pcall(delfile, cmdPath) else pcall(writefile, cmdPath, "") end
-                if loadstring then
-                    local fn = loadstring(obj.code)
-                    if type(fn) == "function" then
-                        task.spawn(function() pcall(fn) end)
-                    end
-                end
-            end
-        end
-    end
 
     local function detectDisconnect()
         local errCode = 0
@@ -730,770 +688,14 @@ task.spawn(function()
     end
 
     pcall(writeHb)
-    local loopIdx = 0
     while getgenv and getgenv().__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER do
-        task.wait(2.0)
-        loopIdx = loopIdx + 1
-        pcall(pollRemoteCmd)
-        if (loopIdx % 4) == 0 then
-            pcall(writeHb)
-        end
+        task.wait(8.0)
+        pcall(writeHb)
     end
 end)
 """
 
-LUA_PS99_LB = r"""--!optimize 2
--- Managed by XUANTAM REJOIN v4.7: PS99 Latest Event Leaderboard HUD + Cloud Web Bridge
-local LB_VER = 6
-local env = (type(getgenv) == "function" and getgenv()) or _G
-if env.__XUANTAM_PS99_LB_VER == LB_VER then return end
-env.__XUANTAM_PS99_LB_VER = LB_VER
-
-task.spawn(function()
-    if tonumber(game.GameId) ~= 3317771874 then return end
-    if not game:IsLoaded() then
-        pcall(function() game.Loaded:Wait() end)
-    end
-
-    local Players = game:GetService("Players")
-    local ReplicatedStorage = game:GetService("ReplicatedStorage")
-    local UserInputService = game:GetService("UserInputService")
-    local HttpService = game:GetService("HttpService")
-    local CoreGui = game:GetService("CoreGui")
-
-    local function ParseStringList(val)
-        local list = {}
-        if type(val) == "string" then
-            for part in val:gmatch("[^,]+") do
-                local trimmed = part:match("^%s*(.-)%s*$")
-                if trimmed ~= "" then table.insert(list, trimmed) end
-            end
-        elseif type(val) == "table" then
-            for _, v in ipairs(val) do
-                if type(v) == "string" then
-                    local trimmed = v:match("^%s*(.-)%s*$")
-                    if trimmed ~= "" then table.insert(list, trimmed) end
-                end
-            end
-        end
-        return list
-    end
-
-    local userCfg = type(env.LeaderboardConfig) == "table" and env.LeaderboardConfig or {}
-    local CONFIG = {
-        PREFERRED_KEYWORDS = ParseStringList(userCfg.PreferredKeyword or userCfg.PREFERRED_KEYWORDS),
-    }
-
-    local EXCLUDED_BOARDS = {
-        RAP = true, Power = true, Clans = true, BestPet = true,
-        Achievements = true, Quests = true, MysteryStoreSales = true,
-    }
-    for _, extraExclude in ipairs(ParseStringList(userCfg.ExcludeBoards)) do
-        EXCLUDED_BOARDS[extraExclude] = true
-    end
-
-    local COLOR_UP_HEX = "#3CE87A"
-    local COLOR_DOWN_HEX = "#FF4D4F"
-    local MAX_DISPLAY_ORDER = 2147483647
-    local GUI_NAME = "Auto_Leaderboard_HUD"
-
-    local lp = Players.LocalPlayer
-    while not lp do
-        Players.PlayerAdded:Wait()
-        lp = Players.LocalPlayer
-    end
-
-    local function GetSafeGuiParent()
-        if type(gethui) == "function" then
-            local ok, hui = pcall(gethui)
-            if ok and hui then return hui end
-        end
-        local okCore = pcall(function() return CoreGui.Name end)
-        if okCore then return CoreGui end
-        return lp:FindFirstChild("PlayerGui") or lp:WaitForChild("PlayerGui", 15)
-    end
-
-    local function ForceHudAboveOverlays(sg)
-        if not sg or not sg.Parent then return end
-        sg.Enabled = true
-        sg.DisplayOrder = MAX_DISPLAY_ORDER
-        local containers = {}
-        if type(gethui) == "function" then
-            local ok, hui = pcall(gethui)
-            if ok and hui then table.insert(containers, hui) end
-        end
-        table.insert(containers, CoreGui)
-        if lp:FindFirstChild("PlayerGui") then
-            table.insert(containers, lp.PlayerGui)
-        end
-        for _, container in ipairs(containers) do
-            pcall(function()
-                for _, child in ipairs(container:GetChildren()) do
-                    if child:IsA("ScreenGui") and child ~= sg and child.Name ~= GUI_NAME then
-                        if child.DisplayOrder >= MAX_DISPLAY_ORDER then
-                            child.DisplayOrder = MAX_DISPLAY_ORDER - 5
-                        end
-                    end
-                end
-            end)
-        end
-    end
-
-    local function EscapeRichText(str)
-        return tostring(str or ""):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
-    end
-
-    local function FormatCommas(value, fallback)
-        if type(value) ~= "number" or value ~= value or value == math.huge or value == -math.huge then
-            return fallback or "0"
-        end
-        local digits = string.format("%.0f", math.floor(math.abs(value)))
-        local formatted = (digits:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
-        return value < 0 and ("-" .. formatted) or formatted
-    end
-
-    local function FormatDeltaBadge(delta)
-        if type(delta) ~= "number" or delta == 0 then return "" end
-        if delta > 0 then
-            return string.format(' | <font color="%s"><b>↑ %s</b></font>', COLOR_UP_HEX, FormatCommas(delta))
-        else
-            return string.format(' | <font color="%s"><b>↓ %s</b></font>', COLOR_DOWN_HEX, FormatCommas(math.abs(delta)))
-        end
-    end
-
-    local function SafeRequire(parent, ...)
-        local cur = parent
-        for _, name in ipairs({ ... }) do
-            if not cur then return nil end
-            cur = cur:FindFirstChild(name)
-        end
-        if not cur or not cur:IsA("ModuleScript") then return nil end
-        local ok, mod = pcall(require, cur)
-        return ok and mod or nil
-    end
-
-    local function GetVietnamTime()
-        return os.date("!%H:%M:%S", os.time() + 7 * 3600)
-    end
-
-    local LeaderboardCmds = nil
-    local boardMetaCache = {}
-    local boardContestFlag = {}
-    local boardSourceHint = {}
-
-    local function GetLibrary()
-        return ReplicatedStorage:FindFirstChild("Library")
-    end
-
-    local function GetLeaderboardCmds()
-        if LeaderboardCmds then return LeaderboardCmds end
-        local lib = GetLibrary()
-        if lib then
-            LeaderboardCmds = SafeRequire(lib, "Client", "LeaderboardCmds")
-        end
-        return LeaderboardCmds
-    end
-
-    local function CollectCandidateBoardIds()
-        local ids = {}
-        local seen = {}
-        local function AddId(id, meta, isContest, sourceHint)
-            if type(id) == "string" and id ~= "" and not seen[id] then
-                seen[id] = true
-                table.insert(ids, id)
-            end
-            if type(id) == "string" then
-                if type(meta) == "table" and not boardMetaCache[id] then
-                    boardMetaCache[id] = meta
-                end
-                if isContest then boardContestFlag[id] = true end
-                if type(sourceHint) == "string" and sourceHint ~= "" then
-                    boardSourceHint[id] = sourceHint
-                end
-            end
-        end
-
-        local dirNames = { "LeaderboardContests", "LeaderboardsV2", "Leaderboards" }
-        local lib = GetLibrary()
-        local dir = lib and lib:FindFirstChild("Directory")
-        if dir then
-            for _, dName in ipairs(dirNames) do
-                local isContest = (dName == "LeaderboardContests")
-                local mod = SafeRequire(dir, dName)
-                if type(mod) == "table" then
-                    for k, v in pairs(mod) do AddId(k, v, isContest, dName) end
-                end
-            end
-        end
-
-        local rawDir = ReplicatedStorage:FindFirstChild("__DIRECTORY")
-        if rawDir then
-            for _, dName in ipairs(dirNames) do
-                local isContest = (dName == "LeaderboardContests")
-                local folder = rawDir:FindFirstChild(dName)
-                if folder then
-                    if folder:IsA("ModuleScript") then
-                        local ok, mod = pcall(require, folder)
-                        if ok and type(mod) == "table" then
-                            for k, v in pairs(mod) do AddId(k, v, isContest, folder:GetFullName()) end
-                        end
-                    else
-                        for _, child in ipairs(folder:GetChildren()) do
-                            if child:IsA("ModuleScript") then
-                                local ok, mod = pcall(require, child)
-                                AddId(child.Name, ok and mod or nil, isContest, child:GetFullName())
-                            end
-                        end
-                    end
-                end
-            end
-        end
-
-        local cmds = GetLeaderboardCmds()
-        if cmds and type(cmds.GetAll) == "function" then
-            local okAll, allBoards = pcall(cmds.GetAll)
-            if okAll and type(allBoards) == "table" then
-                for k, v in pairs(allBoards) do
-                    if type(k) == "string" then AddId(k, v, false, nil)
-                    elseif type(v) == "string" then AddId(v, nil, false, nil) end
-                end
-            end
-        end
-        return ids
-    end
-
-    local function ExtractRankAndScore(state)
-        if type(state) ~= "table" then return nil, 0 end
-        local myData = type(state.LocalPlayer) == "table" and state.LocalPlayer or state
-        local rank, score = nil, 0
-        local r = tonumber(myData.GlobalRank or myData.Rank or myData.Position or myData.Placement)
-        if r and r >= 1 and r == r and r < math.huge then rank = math.floor(r) end
-        local s = tonumber(myData.Score or myData.Points or myData.Value)
-        if s and s >= 0 and s == s and s < math.huge then score = math.floor(s) end
-        return rank, score
-    end
-
-    local function QueryBoard(boardId)
-        local cmds = GetLeaderboardCmds()
-        if not cmds then return nil, 0, nil end
-        local rank, score, rawState = nil, 0, nil
-        if type(cmds.Get) == "function" then
-            local okGet, state = pcall(cmds.Get, boardId)
-            if okGet and type(state) == "table" then
-                rawState = state
-                rank, score = ExtractRankAndScore(state)
-            end
-        end
-        if not rank and score == 0 and type(cmds.GetData) == "function" then
-            local okData, stateData = pcall(cmds.GetData, boardId)
-            if okData and type(stateData) == "table" then
-                rawState = rawState or stateData
-                rank, score = ExtractRankAndScore(stateData)
-            end
-        end
-        return rank, score, rawState
-    end
-
-    local function GetBoardTimestamps(meta, state)
-        local startTs, endTs = 0, 0
-        local function Scan(tbl)
-            if type(tbl) ~= "table" then return end
-            local s = tonumber(tbl.StartTime or tbl.StartTimestamp or tbl.StartsAt)
-            if s and s > 1000000000 and s > startTs then startTs = s end
-            local e = tonumber(tbl.EndTime or tbl.EndTimestamp or tbl.ExpireTime or tbl.EndsAt or tbl.FinishTime)
-            if e and e > 1000000000 and e > endTs then endTs = e end
-        end
-        Scan(meta)
-        Scan(state)
-        if type(state) == "table" then
-            Scan(state.Config)
-            Scan(state.Metadata)
-        end
-        return startTs, endTs
-    end
-
-    local function IsPsxBoard(boardId, meta, state)
-        local idLower = string.lower(tostring(boardId or ""))
-        if string.find(idLower, "psx", 1, true) or string.find(idLower, "petsimx", 1, true) then return true end
-        local hintLower = string.lower(tostring(boardSourceHint[boardId] or ""))
-        if hintLower ~= "" and string.find(hintLower, "psx", 1, true) then return true end
-        local function CheckTable(tbl)
-            if type(tbl) ~= "table" then return false end
-            if tbl.IsPSX == true or tbl.PSX == true then return true end
-            for _, field in ipairs({ tbl.World, tbl.Game, tbl.Category, tbl.Group, tbl.Tag, tbl.Title, tbl.DisplayName }) do
-                if type(field) == "string" then
-                    local fl = string.lower(field)
-                    if string.find(fl, "psx", 1, true) or string.find(fl, "pet simulator x", 1, true) then
-                        return true
-                    end
-                end
-            end
-            return false
-        end
-        if CheckTable(meta) or CheckTable(state) then return true end
-        if type(state) == "table" and (CheckTable(state.Config) or CheckTable(state.Metadata)) then return true end
-        return false
-    end
-
-    local function IsBoardExpiredOrInactive(boardId, meta, state)
-        if EXCLUDED_BOARDS[boardId] or IsPsxBoard(boardId, meta, state) then return true end
-        local nowUnix = os.time()
-        local function CheckFlags(tbl)
-            if type(tbl) ~= "table" then return false end
-            if tbl.Ended == true or tbl.Expired == true or tbl.Archived == true or tbl.Disabled == true or tbl.Hidden == true then
-                return true
-            end
-            if tbl.Active == false or tbl.Enabled == false then return true end
-            return false
-        end
-        if CheckFlags(meta) or CheckFlags(state) then return true end
-        if type(state) == "table" and (CheckFlags(state.Config) or CheckFlags(state.Metadata)) then return true end
-        local startTs, endTs = GetBoardTimestamps(meta, state)
-        if endTs > 0 and endTs <= nowUnix then return true end
-        if startTs > 0 and startTs > (nowUnix + 60) then return true end
-        return false
-    end
-
-    local cachedBoardList = nil
-    local lastListScan = 0
-
-    local function GetLatestPS99Board()
-        local now = os.clock()
-        if not cachedBoardList or #cachedBoardList == 0 or (now - lastListScan) >= 20 then
-            lastListScan = now
-            cachedBoardList = CollectCandidateBoardIds()
-        end
-
-        local nowUnix = os.time()
-        local validBoards = {}
-
-        for idx, boardId in ipairs(cachedBoardList) do
-            local meta = boardMetaCache[boardId]
-            local rank, score, rawState = QueryBoard(boardId)
-            if not IsBoardExpiredOrInactive(boardId, meta, rawState) then
-                local hasActivity = (rank ~= nil) or (score > 0)
-                local startTs, endTs = GetBoardTimestamps(meta, rawState)
-                local isTimedActive = (endTs > nowUnix)
-                local isContest = boardContestFlag[boardId] or (type(meta) == "table" and meta.Rewards ~= nil)
-                local metaOrder = (type(meta) == "table" and tonumber(meta.Order or meta.Index)) or 0
-
-                local priority = 1
-                if isTimedActive then priority = priority + 8
-                elseif isContest then priority = priority + 5 end
-                if hasActivity then priority = priority + 2 end
-
-                local idLower = string.lower(boardId)
-                for _, kw in ipairs(CONFIG.PREFERRED_KEYWORDS) do
-                    if kw ~= "" and string.find(idLower, string.lower(kw), 1, true) then
-                        priority = priority + 20
-                        break
-                    end
-                end
-
-                table.insert(validBoards, {
-                    boardId = boardId,
-                    rank = rank,
-                    score = score,
-                    priority = priority,
-                    startTs = startTs,
-                    endTs = endTs,
-                    metaOrder = metaOrder,
-                    order = idx,
-                })
-            end
-        end
-
-        table.sort(validBoards, function(a, b)
-            if a.priority ~= b.priority then return a.priority > b.priority end
-            if a.startTs ~= b.startTs then return a.startTs > b.startTs end
-            if a.endTs ~= b.endTs then return a.endTs > b.endTs end
-            if a.metaOrder ~= b.metaOrder then return a.metaOrder > b.metaOrder end
-            return a.order > b.order
-        end)
-
-        return validBoards[1] or { boardId = "None", rank = nil, score = 0 }
-    end
-
-    local function MakeDraggable(frame)
-        local dragging = false
-        local activeInput = nil
-        local dragStart = Vector2.zero
-        local startPos = frame.Position
-        frame.InputBegan:Connect(function(input)
-            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-                dragging = true
-                activeInput = input
-                dragStart = Vector2.new(input.Position.X, input.Position.Y)
-                startPos = frame.Position
-            end
-        end)
-        UserInputService.InputChanged:Connect(function(input)
-            if not dragging or input ~= activeInput then return end
-            if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-                local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
-                frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-            end
-        end)
-        UserInputService.InputEnded:Connect(function(input)
-            if input == activeInput then dragging = false; activeInput = nil end
-        end)
-    end
-
-    local guiParent = GetSafeGuiParent()
-    if not guiParent then return end
-    local old = guiParent:FindFirstChild(GUI_NAME)
-    if old then pcall(old.Destroy, old) end
-    if lp:FindFirstChild("PlayerGui") then
-        local oldPg = lp.PlayerGui:FindFirstChild(GUI_NAME)
-        if oldPg then pcall(oldPg.Destroy, oldPg) end
-    end
-
-    local W, H = 275, 114
-    local sg = Instance.new("ScreenGui")
-    sg.Name = GUI_NAME
-    sg.ResetOnSpawn = false
-    sg.DisplayOrder = MAX_DISPLAY_ORDER
-    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    sg.IgnoreGuiInset = true
-    sg.Parent = guiParent
-    ForceHudAboveOverlays(sg)
-
-    local frame = Instance.new("Frame")
-    frame.Name = "LeaderboardBox"
-    frame.Size = UDim2.new(0, W, 0, H)
-    frame.Position = UDim2.new(1, -(W + 12), 0, 56)
-    frame.BackgroundColor3 = Color3.fromRGB(16, 18, 22)
-    frame.BackgroundTransparency = 0.15
-    frame.BorderSizePixel = 0
-    frame.Active = true
-    frame.ZIndex = 100
-    frame.Parent = sg
-
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 10)
-    corner.Parent = frame
-
-    local stroke = Instance.new("UIStroke")
-    stroke.Color = Color3.fromRGB(36, 196, 255)
-    stroke.Thickness = 1.4
-    stroke.Transparency = 0.1
-    stroke.Parent = frame
-
-    local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -18, 0, 20)
-    title.Position = UDim2.new(0, 10, 0, 5)
-    title.BackgroundTransparency = 1
-    title.Text = "AUTO LB PS99"
-    title.Font = Enum.Font.GothamBold
-    title.TextSize = 12
-    title.TextColor3 = Color3.fromRGB(48, 208, 255)
-    title.TextXAlignment = Enum.TextXAlignment.Left
-    title.ZIndex = 101
-    title.Parent = frame
-
-    local body = Instance.new("TextLabel")
-    body.Size = UDim2.new(1, -18, 1, -26)
-    body.Position = UDim2.new(0, 10, 0, 25)
-    body.BackgroundTransparency = 1
-    body.RichText = true
-    body.Text = "Đang quét BXH PS99..."
-    body.Font = Enum.Font.GothamMedium
-    body.TextSize = 11
-    body.LineHeight = 1.18
-    body.TextColor3 = Color3.fromRGB(242, 246, 250)
-    body.TextXAlignment = Enum.TextXAlignment.Left
-    body.TextYAlignment = Enum.TextYAlignment.Top
-    body.TextWrapped = true
-    body.ZIndex = 101
-    body.Parent = frame
-
-    MakeDraggable(frame)
-
-    local uid = tostring(lp.UserId)
-    local acctDir = "oc_bridge/" .. uid
-    local lbPath = acctDir .. "/leaderboard.json"
-    local hudTracker = {}
-    local lastText = ""
-    local lastBridgeWrite = 0
-
-    local function UpdateHudDeltas(b)
-        local id = b and b.boardId
-        if not id or id == "None" then return end
-        local st = hudTracker[id]
-        if not st then
-            st = {
-                lastRank = b.rank,
-                rankDelta = 0,
-                lastScore = (b.score and b.score > 0) and b.score or nil,
-                scoreDelta = 0,
-            }
-            hudTracker[id] = st
-        else
-            if type(b.rank) == "number" then
-                if type(st.lastRank) == "number" and b.rank ~= st.lastRank then
-                    st.rankDelta = st.lastRank - b.rank
-                end
-                st.lastRank = b.rank
-            end
-            if type(b.score) == "number" and b.score > 0 then
-                if type(st.lastScore) == "number" and b.score ~= st.lastScore then
-                    st.scoreDelta = b.score - st.lastScore
-                end
-                st.lastScore = b.score
-            end
-        end
-    end
-
-    local function SyncLbToBridge(b)
-        local st = hudTracker[b.boardId]
-        local snap = {
-            user_id = uid,
-            username = lp.Name,
-            board = tostring(b.boardId or "None"),
-            rank = type(b.rank) == "number" and b.rank or 0,
-            score = type(b.score) == "number" and b.score or 0,
-            rank_delta = st and (st.rankDelta or 0) or 0,
-            score_delta = st and (st.scoreDelta or 0) or 0,
-            ts = os.time(),
-        }
-        env.__XUANTAM_PS99_LB = snap
-
-        local now = os.clock()
-        if writefile and (now - lastBridgeWrite) >= 5.0 then
-            lastBridgeWrite = now
-            pcall(function()
-                if makefolder then
-                    if not (isfolder and isfolder("oc_bridge")) then pcall(makefolder, "oc_bridge") end
-                    if not (isfolder and isfolder(acctDir)) then pcall(makefolder, acctDir) end
-                end
-                writefile(lbPath, HttpService:JSONEncode(snap))
-            end)
-        end
-    end
-
-    local function StepRender()
-        if not sg.Parent then return end
-        ForceHudAboveOverlays(sg)
-
-        local b = GetLatestPS99Board()
-        UpdateHudDeltas(b)
-        SyncLbToBridge(b)
-
-        local accName = EscapeRichText(lp.Name or "Unknown")
-        local st = hudTracker[b.boardId]
-        local rankStr = b.rank and ("#" .. FormatCommas(b.rank)) or "Unranked"
-        local scoreStr = FormatCommas(b.score)
-        local rankDeltaBadge = st and FormatDeltaBadge(st.rankDelta) or ""
-        local scoreDeltaBadge = st and FormatDeltaBadge(st.scoreDelta) or ""
-
-        local nextText = table.concat({
-            "Tên: " .. accName .. " | " .. GetVietnamTime(),
-            "Board: " .. EscapeRichText(b.boardId),
-            "Rank: " .. rankStr .. rankDeltaBadge,
-            "Score: " .. scoreStr .. scoreDeltaBadge,
-        }, "\n")
-
-        if nextText ~= lastText then
-            lastText = nextText
-            body.Text = nextText
-        end
-    end
-
-    pcall(StepRender)
-    while env.__XUANTAM_PS99_LB_VER == LB_VER and sg.Parent do
-        task.wait(1.2)
-        pcall(StepRender)
-    end
-end)
-"""
-
-LUA_PS99_TRACK = r"""-- Managed by XUANTAM REJOIN v4.7: Pet Simulator 99 Telemetry + BXH + Items Bridge
-local TRACK_VER = 5
-if getgenv and getgenv().__XUANTAM_PS99_TRACK_VER == TRACK_VER then return end
-if getgenv then getgenv().__XUANTAM_PS99_TRACK_VER = TRACK_VER end
-
-task.spawn(function()
-    if tonumber(game.GameId) ~= 3317771874 then return end
-    if not game:IsLoaded() then game.Loaded:Wait() end
-
-    local Players = game:GetService("Players")
-    local HttpService = game:GetService("HttpService")
-    local ReplicatedStorage = game:GetService("ReplicatedStorage")
-
-    local lp = Players.LocalPlayer
-    while not lp do
-        Players.PlayerAdded:Wait()
-        lp = Players.LocalPlayer
-    end
-    if not writefile then return end
-
-    local uid = tostring(lp.UserId)
-    local acctDir = "oc_bridge/" .. uid
-    local telPath = acctDir .. "/telemetry.json"
-
-    local lib = ReplicatedStorage:WaitForChild("Library", 30)
-    if not lib then return end
-    while lib:GetAttribute("IsLoaded") ~= true do task.wait(0.5) end
-    while lp:GetAttribute("__LOADED") ~= true do task.wait(0.5) end
-
-    local SaveMod, CurrencyCmds, RAPCmds, ZoneCmds
-    pcall(function() SaveMod = require(lib.Client.Save) end)
-    pcall(function() CurrencyCmds = require(lib.Client.CurrencyCmds) end)
-    pcall(function() RAPCmds = require(lib.Client.RAPCmds) end)
-    pcall(function() ZoneCmds = require(lib.Client.ZoneCmds) end)
-
-    local baseGems, baseEggs, baseClock = nil, nil, nil
-    local cachedHuge, cachedTitanic, cachedGarg, lastPetScan = 0, 0, 0, 0
-    local cachedItems = {}
-
-    local function scanInventorySummary(inv)
-        local hCnt, tCnt, gCnt = 0, 0, 0
-        local itemCounts = {}
-        if type(inv) ~= "table" then return hCnt, tCnt, gCnt, itemCounts end
-
-        local pets = inv.Pet
-        if type(pets) == "table" then
-            for _, pData in pairs(pets) do
-                if type(pData) == "table" and pData.id then
-                    local pid = tostring(pData.id)
-                    local amt = tonumber(pData._am) or 1
-                    local pfx = (pData.pt == 1 and "Golden ") or (pData.pt == 2 and "Rainbow ") or ""
-                    local sh = pData.sh and "Shiny " or ""
-                    local fullName = sh .. pfx .. pid
-                    if string.find(pid, "Gargantuan", 1, true) then
-                        gCnt = gCnt + amt
-                        itemCounts[fullName] = (itemCounts[fullName] or 0) + amt
-                    elseif string.find(pid, "Titanic", 1, true) then
-                        tCnt = tCnt + amt
-                        itemCounts[fullName] = (itemCounts[fullName] or 0) + amt
-                    elseif string.find(pid, "Huge", 1, true) then
-                        hCnt = hCnt + amt
-                        itemCounts[fullName] = (itemCounts[fullName] or 0) + amt
-                    end
-                end
-            end
-        end
-
-        for _, cat in ipairs({ "Egg", "Lootbox", "Box", "Misc", "Fruit", "Potion", "Enchant", "Charm", "Hoverboard", "Booth" }) do
-            local bucket = inv[cat]
-            if type(bucket) == "table" then
-                for _, d in pairs(bucket) do
-                    if type(d) == "table" and d.id then
-                        local iid = tostring(d.id)
-                        local amt = tonumber(d._am) or 1
-                        if amt > 0 then
-                            local key = (cat == "Egg" or cat == "Lootbox" or cat == "Box") and iid or (cat .. ":" .. iid)
-                            itemCounts[key] = (itemCounts[key] or 0) + amt
-                        end
-                    end
-                end
-            end
-        end
-        return hCnt, tCnt, gCnt, itemCounts
-    end
-
-    local function collectAndWrite()
-        local save = nil
-        if SaveMod and SaveMod.Get then
-            pcall(function() save = SaveMod.Get() end)
-        end
-        if type(save) ~= "table" then return end
-
-        local gems = 0
-        if CurrencyCmds and CurrencyCmds.Get then
-            pcall(function() gems = math.floor(tonumber(CurrencyCmds.Get("Diamonds")) or 0) end)
-        end
-        if gems <= 0 and tonumber(save.Diamonds) then
-            gems = math.floor(tonumber(save.Diamonds))
-        end
-
-        local eggsHatched = tonumber(save.EggsHatched) or 0
-        local nowC = os.clock()
-        if baseGems == nil then
-            baseGems = gems
-            baseEggs = eggsHatched
-            baseClock = nowC
-        end
-        local elapsedMin = math.max((nowC - baseClock) / 60, 0.25)
-        local gemPerMin = math.max(0, math.floor((gems - baseGems) / elapsedMin))
-        local eggPerMin = math.max(0, math.floor((eggsHatched - baseEggs) / elapsedMin))
-
-        local rap = 0
-        if RAPCmds and RAPCmds.Get then
-            pcall(function() rap = math.floor(tonumber(RAPCmds.Get()) or 0) end)
-        end
-        if rap <= 0 then
-            pcall(function()
-                local ls = lp:FindFirstChild("leaderstats")
-                local rObj = ls and ls:FindFirstChild("RAP")
-                if rObj and tonumber(rObj.Value) then rap = math.floor(tonumber(rObj.Value)) end
-            end)
-        end
-
-        local zoneNum, zoneName = 0, tostring(save.MaximumZone or save.LastZone or "")
-        if ZoneCmds and ZoneCmds.GetMaximumZone then
-            pcall(function()
-                local zName, zData = ZoneCmds.GetMaximumZone()
-                if zName then zoneName = tostring(zName) end
-                if type(zData) == "table" and tonumber(zData.ZoneNumber) then
-                    zoneNum = math.floor(tonumber(zData.ZoneNumber))
-                end
-            end)
-        end
-
-        if (nowC - lastPetScan) >= 25 then
-            lastPetScan = nowC
-            cachedHuge, cachedTitanic, cachedGarg, cachedItems = scanInventorySummary(save.Inventory)
-        end
-
-        local lbSnap = (getgenv and getgenv().__XUANTAM_PS99_LB) or nil
-        local lbBoard = type(lbSnap) == "table" and tostring(lbSnap.board or "None") or "None"
-        local lbRank = type(lbSnap) == "table" and (tonumber(lbSnap.rank) or 0) or 0
-        local lbScore = type(lbSnap) == "table" and (tonumber(lbSnap.score) or 0) or 0
-        local lbRankDelta = type(lbSnap) == "table" and (tonumber(lbSnap.rank_delta) or 0) or 0
-        local lbScoreDelta = type(lbSnap) == "table" and (tonumber(lbSnap.score_delta) or 0) or 0
-
-        local payload = {
-            user_id = uid,
-            username = lp.Name,
-            rank = math.floor(tonumber(save.Rank) or 0),
-            zone_num = zoneNum,
-            zone_name = zoneName,
-            gems = gems,
-            gem_per_min = gemPerMin,
-            egg_per_min = eggPerMin,
-            rap = rap,
-            huge = cachedHuge,
-            titanic = cachedTitanic,
-            gargantuan = cachedGarg,
-            lb_board = lbBoard,
-            lb_rank = lbRank,
-            lb_score = lbScore,
-            lb_rank_delta = lbRankDelta,
-            lb_score_delta = lbScoreDelta,
-            leaderboard = lbSnap or {},
-            items = cachedItems,
-            ts = os.time(),
-        }
-        pcall(function()
-            if makefolder then
-                if not (isfolder and isfolder("oc_bridge")) then pcall(makefolder, "oc_bridge") end
-                if not (isfolder and isfolder(acctDir)) then pcall(makefolder, acctDir) end
-            end
-            writefile(telPath, HttpService:JSONEncode(payload))
-        end)
-    end
-
-    task.wait(2.5)
-    pcall(collectAndWrite)
-    while getgenv and getgenv().__XUANTAM_PS99_TRACK_VER == TRACK_VER do
-        task.wait(12.0)
-        pcall(collectAndWrite)
-    end
-end)
-"""
-
-LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v4.7: High-Contrast Account Name Overlay
+LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v4.4: High-Contrast Account Name Overlay
 if getgenv and getgenv().__XUANTAM_TAB_OVERLAY then return end
 if getgenv then getgenv().__XUANTAM_TAB_OVERLAY = true end
 
@@ -1538,17 +740,13 @@ end)
 """
 
 LUA_SCRIPTS_MAP = {
-    "oneclick_headless_ram.lua": LUA_HEADLESS_RAM,
-    "oneclick_console_bridge.lua": LUA_CONSOLE_BRIDGE,
-    "oneclick_ps99_lb.lua": LUA_PS99_LB,
-    "oneclick_ps99_track.lua": LUA_PS99_TRACK,
-    "oneclick_tabname.lua": LUA_TABNAME,
+    "xuantam_headless_ram.lua": LUA_HEADLESS_RAM,
+    "xuantam_console_bridge.lua": LUA_CONSOLE_BRIDGE,
+    "xuantam_tabname.lua": LUA_TABNAME,
 }
 
-PROTECTED_LUA_NAMES = set(LUA_SCRIPTS_MAP.keys())
-
 # ==============================================================================
-# HTTP JSON ENGINE + DISCORD EBLANS/LUARMOR AUTO RESET HWID + CLOUD WEB SYNC
+# DISCORD LUARMOR AUTO RESET HWID ENGINE (OPTION 15)
 # ==============================================================================
 DISCORD_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1587,10 +785,10 @@ def clean_discord_token(raw_token):
 
 
 def mask_token(tok):
-    t = (tok or "").strip()
+    t = clean_discord_token(tok)
     if not t:
         return "Not Set"
-    if len(t) <= 10:
+    if len(t) <= 12:
         return "***" + t[-3:]
     return t[:6] + "..." + t[-4:]
 
@@ -1649,12 +847,18 @@ def _curl_http_json(method, url, headers, body_str=None, timeout=12):
     return status, data, ""
 
 
-def _http_json_request(method, url, headers, payload=None, timeout=12):
+def _discord_http_json(method, url, token, payload=None, referer_url="https://discord.com/channels/@me", timeout=12):
+    headers = _discord_headers(token, referer_url=referer_url)
     body_str = json.dumps(payload, separators=(",", ":")) if payload is not None else None
     if not HAS_WORKING_SSL:
         return _curl_http_json(method, url, headers, body_str=body_str, timeout=timeout)
     body = body_str.encode("utf-8") if body_str is not None else None
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers=headers,
+        method=method,
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = resp.getcode()
@@ -1673,14 +877,9 @@ def _http_json_request(method, url, headers, payload=None, timeout=12):
             data = {"raw": raw[:200]}
         return e.code, data, str(e)
     except Exception as e:
-        if "ssl" in str(e).lower() or "x509" in str(e).lower() or "certificate" in str(e).lower():
+        if "ssl" in str(e).lower() or "x509" in str(e).lower():
             return _curl_http_json(method, url, headers, body_str=body_str, timeout=timeout)
         return 0, {}, str(e)
-
-
-def _discord_http_json(method, url, token, payload=None, referer_url="https://discord.com/channels/@me", timeout=12):
-    headers = _discord_headers(token, referer_url=referer_url)
-    return _http_json_request(method, url, headers, payload=payload, timeout=timeout)
 
 
 def validate_discord_token(token):
@@ -1710,14 +909,9 @@ def find_reset_hwid_button(message_obj):
             lbl = str(comp.get("label") or "").strip()
             low_lbl = lbl.lower()
             low_cid = str(cid).lower()
-            if (
-                "reset hwid" in low_lbl
-                or "reset_hwid" in low_cid
-                or "resethwid" in low_cid
-                or "eblans" in low_lbl
-            ):
+            if "reset hwid" in low_lbl or "reset_hwid" in low_cid or "resethwid" in low_cid:
                 return cid, lbl or "Reset HWID"
-            if fallback_btn is None and ("hwid" in low_lbl or "hwid" in low_cid or "reset" in low_lbl):
+            if fallback_btn is None and ("hwid" in low_lbl or "hwid" in low_cid):
                 fallback_btn = (cid, lbl or "HWID")
     return fallback_btn if fallback_btn else (None, None)
 
@@ -1725,7 +919,7 @@ def find_reset_hwid_button(message_obj):
 def trigger_discord_hwid_reset(token, message_url):
     tok = clean_discord_token(token)
     if not tok:
-        return False, "Discord token not set (configure in Menu 15 or Web Panel)."
+        return False, "Discord token not set (configure in Menu 15)."
 
     guild_id, channel_id, message_id = parse_discord_message_url(message_url)
     if not channel_id or not message_id:
@@ -1744,7 +938,7 @@ def trigger_discord_hwid_reset(token, message_url):
             target_msg = m
             break
     if not target_msg:
-        return False, f"Message {message_id} not found in channel {channel_id}."
+        return False, f"Message {message_id} not found in channel {channel_id} (check server access)."
 
     app_id = str(
         target_msg.get("application_id")
@@ -1790,341 +984,51 @@ def trigger_discord_hwid_reset(token, message_url):
 
 
 class HwidResetWorker:
-    """Queued background worker: guarantees Reset HWID fires on every tab crash & rejoin."""
+    """Non-blocking background worker so Discord HWID resets never stall the monitor loop."""
 
     def __init__(self, cfg, log_cb):
         self.cfg = cfg
         self.log_cb = log_cb
         self._lock = threading.Lock()
-        self._queue = []
+        self._pending_reason = ""
         self._last_attempt_at = 0.0
-        self._last_reason_ts = {}
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
-    def request_reset(self, reason, bypass_cooldown=False, min_dedup_sec=5.0):
-        tok = clean_discord_token(self.cfg.get("discord_token", ""))
-        if not tok:
+    def request_reset(self, reason):
+        if not self.cfg.get("auto_reset_hwid"):
             return
-        if not bypass_cooldown and not self.cfg.get("auto_reset_hwid", True):
+        if not clean_discord_token(self.cfg.get("discord_token", "")):
             return
-        now = time.time()
         with self._lock:
-            last_same = self._last_reason_ts.get(reason, 0.0)
-            if not bypass_cooldown and (now - last_same) < min_dedup_sec:
-                return
-            self._last_reason_ts[reason] = now
-            if len(self._queue) < 12:
-                self._queue.append((reason, bool(bypass_cooldown)))
-            if bypass_cooldown:
-                self._last_attempt_at = 0.0
+            self._pending_reason = reason
 
     def stop(self):
         self._running = False
 
     def _loop(self):
         while self._running:
-            item = None
+            reason = ""
             now = time.time()
-            cooldown = max(4, int(self.cfg.get("hwid_reset_cooldown_sec", 8)))
+            cooldown = max(15, int(self.cfg.get("hwid_reset_cooldown_sec", 60)))
             with self._lock:
-                if self._queue:
-                    _, is_urgent = self._queue[0]
-                    if is_urgent or (now - self._last_attempt_at) >= cooldown:
-                        item = self._queue.pop(0)
-                        self._last_attempt_at = now
-            if item:
-                reason, _ = item
+                if self._pending_reason and (now - self._last_attempt_at) >= cooldown:
+                    reason = self._pending_reason
+                    self._pending_reason = ""
+                    self._last_attempt_at = now
+            if reason:
                 ok, msg = trigger_discord_hwid_reset(
                     self.cfg.get("discord_token", ""),
                     self.cfg.get("discord_hwid_url", DEFAULT_DISCORD_HWID_URL),
                 )
-                prefix = "[HWID Eblans ✓]" if ok else "[HWID Eblans !]"
+                prefix = "[HWID ✓]" if ok else "[HWID !]"
                 self.log_cb(f"{prefix} ({reason}) {msg}")
-            time.sleep(0.5)
-
-
-def get_effective_device_name(cfg):
-    custom = (cfg.get("web_device_name") or "").strip()
-    if custom:
-        return custom
-    _, aid = get_device_hw_info()
-    suffix = aid[-4:] if (aid and aid != "Unknown" and len(aid) >= 4) else "Cloud"
-    return f"Redfinger-{suffix}"
-
-
-def _read_sys_ram_pct_quick():
-    try:
-        mem_total, mem_avail = 0.0, 0.0
-        with open("/proc/meminfo", "r") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    mem_total = float(line.split()[1])
-                elif line.startswith("MemAvailable:"):
-                    mem_avail = float(line.split()[1])
-                if mem_total > 0 and mem_avail > 0:
-                    break
-        if mem_total > 0 and mem_avail > 0:
-            return round(max(1.0, min(100.0, ((mem_total - mem_avail) / mem_total) * 100.0)), 1)
-    except Exception:
-        pass
-    return 0.0
-
-
-def build_device_meta(cfg, pkg_map):
-    dev_model, dev_aid = get_device_hw_info()
-    pkgs = sorted(pkg_map.keys()) if pkg_map else []
-    running_pids = get_running_pids(pkgs) if pkgs else {}
-    return {
-        "device_name": get_effective_device_name(cfg),
-        "device_model": dev_model,
-        "android_id": dev_aid,
-        "pkg_count": len(pkgs),
-        "running_count": len(running_pids),
-        "sys_ram_pct": _read_sys_ram_pct_quick(),
-        "tool_version": TOOL_VERSION,
-        "ts": int(time.time()),
-    }
-
-
-def build_web_report_payload(cfg, pkg_map):
-    pkgs = sorted(pkg_map.keys())
-    hb_by_uid, _, tel_by_uid, opti_by_uid, lb_by_uid = read_all_bridge_data(pkgs)
-    now = int(time.time())
-    accounts_out = {}
-
-    all_uids = set(hb_by_uid.keys()) | set(tel_by_uid.keys()) | set(opti_by_uid.keys()) | set(lb_by_uid.keys())
-    for uid in all_uids:
-        hb = dict(hb_by_uid.get(uid) or {})
-        tel = dict(tel_by_uid.get(uid) or {})
-        opti = dict(opti_by_uid.get(uid) or {})
-        lb = dict(lb_by_uid.get(uid) or {})
-
-        latest_ts = max(
-            int(hb.get("ts", 0)),
-            int(tel.get("ts", 0)),
-            int(opti.get("ts", 0)),
-            int(lb.get("ts", 0)),
-        )
-        if latest_ts > 0 and (now - latest_ts) <= 300:
-            if lb:
-                tel["lb_board"] = lb.get("board") or tel.get("lb_board", "None")
-                tel["lb_rank"] = int(lb.get("rank") or tel.get("lb_rank") or 0)
-                tel["lb_score"] = int(lb.get("score") or tel.get("lb_score") or 0)
-                tel["lb_rank_delta"] = int(lb.get("rank_delta") or tel.get("lb_rank_delta") or 0)
-                tel["lb_score_delta"] = int(lb.get("score_delta") or tel.get("lb_score_delta") or 0)
-                tel["leaderboard"] = lb
-                if not tel.get("username") and lb.get("username"):
-                    tel["username"] = lb["username"]
-                if not tel.get("user_id"):
-                    tel["user_id"] = str(uid)
-            accounts_out[str(uid)] = {
-                "heartbeat": hb,
-                "telemetry": tel,
-                "opti_state": opti,
-                "leaderboard": lb,
-            }
-
-    meta = build_device_meta(cfg, pkg_map)
-    meta["accounts"] = accounts_out
-    return meta
-
-
-def push_web_sync_once(cfg, pkg_map):
-    base_url = (cfg.get("web_panel_url") or DEFAULT_WEB_PANEL_URL).strip().rstrip("/")
-    api_key = (cfg.get("web_api_key") or "").strip()
-    if not base_url or not api_key:
-        return False, "Chua nhap Web API Key (vao Menu 16 de nhap)", {}
-
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "X-API-Key": api_key,
-        "User-Agent": f"XuantamRejoin/{TOOL_VERSION}",
-    }
-
-    dev_meta = build_device_meta(cfg, pkg_map)
-    code_s, data_s, err_s = _http_json_request(
-        "POST", f"{base_url}/api/client/sync", headers, payload=dev_meta, timeout=10
-    )
-    if code_s == 405:
-        code_s, data_s, err_s = _http_json_request("GET", f"{base_url}/api/client/sync", headers, timeout=10)
-
-    if code_s != 200 or not isinstance(data_s, dict) or not data_s.get("ok"):
-        msg = data_s.get("error", err_s) if isinstance(data_s, dict) else err_s
-        return False, f"Sync HTTP {code_s}: {msg}", {}
-
-    report_payload = build_web_report_payload(cfg, pkg_map)
-    pushed_cnt = len(report_payload["accounts"])
-    code_r, data_r, err_r = _http_json_request(
-        "POST", f"{base_url}/api/client/report", headers, payload=report_payload, timeout=10
-    )
-    if code_r != 200 or not (isinstance(data_r, dict) and data_r.get("ok")):
-        msg_r = data_r.get("error", err_r) if isinstance(data_r, dict) else err_r
-        return False, f"Report HTTP {code_r}: {msg_r}", data_s
-
-    return True, f"Cloud '{dev_meta['device_name']}' da nhan key ({pushed_cnt} acc online)", data_s
-
-
-def _dispatch_remote_lua_cmds(pending_cmds, known_pkgs=None):
-    if not isinstance(pending_cmds, dict) or not pending_cmds:
-        return 0
-    done_list = load_json(DONE_CMDS_PATH, [])
-    if not isinstance(done_list, list):
-        done_list = []
-
-    dispatched = 0
-    bridge_roots = _get_bridge_roots(known_pkgs)
-    for cmd_id, cmd_obj in pending_cmds.items():
-        if cmd_id in done_list or not isinstance(cmd_obj, dict):
-            continue
-        wrote_any = False
-        for root in bridge_roots:
-            if not os.path.isdir(root):
-                continue
-            for sub in os.listdir(root):
-                acct_dir = os.path.join(root, sub)
-                if os.path.isdir(acct_dir):
-                    try:
-                        with open(os.path.join(acct_dir, "pending_cmd.json"), "w", encoding="utf-8") as f:
-                            json.dump(cmd_obj, f)
-                        wrote_any = True
-                    except Exception:
-                        pass
-        if wrote_any:
-            done_list.append(cmd_id)
-            dispatched += 1
-
-    if dispatched > 0:
-        atomic_write_json(DONE_CMDS_PATH, done_list[-60:])
-    return dispatched
-
-
-class WebPanelSyncWorker:
-    """Background cloud sync & remote command executor for Xuantam Cloud Panel."""
-
-    def __init__(self, cfg, pkg_map, state, log_cb, hwid_worker, remote_rejoin_flag):
-        self.cfg = cfg
-        self.pkg_map = pkg_map
-        self.state = state
-        self.log_cb = log_cb
-        self.hwid_worker = hwid_worker
-        self.remote_rejoin_flag = remote_rejoin_flag
-        self._running = True
-        self._first_sync = True
-        self._last_err_logged = 0.0
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
-
-    def stop(self):
-        self._running = False
-
-    def _apply_remote_config(self, remote_cfg):
-        if not isinstance(remote_cfg, dict) or not remote_cfg:
-            return
-        cfg = self.cfg
-        cfg_changed = False
-
-        web_tok = clean_discord_token(
-            remote_cfg.get("discord_token") or remote_cfg.get("discord_user_token") or ""
-        )
-        if web_tok and web_tok != clean_discord_token(cfg.get("discord_token", "")):
-            cfg["discord_token"] = web_tok
-            cfg["auto_reset_hwid"] = True
-            cfg_changed = True
-            self.log_cb("[Web] Synced Discord User Token & enabled Auto Reset HWID Eblans.")
-
-        web_hwid_url = (
-            remote_cfg.get("discord_hwid_url")
-            or remote_cfg.get("hwid_message_url")
-            or remote_cfg.get("reset_hwid_url")
-            or ""
-        ).strip()
-        if web_hwid_url and web_hwid_url != (cfg.get("discord_hwid_url") or ""):
-            _, c_id, m_id = parse_discord_message_url(web_hwid_url)
-            if c_id and m_id:
-                cfg["discord_hwid_url"] = web_hwid_url
-                cfg_changed = True
-                self.log_cb("[Web] Updated Discord HWID Reset message link.")
-
-        svv = (remote_cfg.get("svv_link") or "").strip()
-        if svv != cfg.get("last_web_svv_link", "__INIT__"):
-            cfg["last_web_svv_link"] = svv
-            cfg_changed = True
-            pid, uri, lbl = parse_server_target(svv, cfg.get("default_place_id", PS99_PLACE_ID))
-            if uri != cfg.get("active_launch_uri"):
-                cfg["active_launch_uri"] = uri
-                cfg["active_label"] = lbl
-                for p in list(self.pkg_map.keys()):
-                    self.pkg_map[p]["place_id"] = pid
-                    self.pkg_map[p]["launch_uri"] = uri
-                    self.pkg_map[p]["label"] = lbl
-                atomic_write_json(PACKAGES_PATH, self.pkg_map)
-                self.log_cb(f"[Web] Updated Server Link -> {lbl}")
-
-        r_hash = (remote_cfg.get("script_hash") or "").strip()
-        web_lua = (remote_cfg.get("autoexe_script") or remote_cfg.get("lua_script") or "").strip()
-        if r_hash and r_hash != (cfg.get("last_web_script_hash") or ""):
-            cfg["last_web_script_hash"] = r_hash
-            cfg["web_custom_lua"] = web_lua
-            cfg_changed = True
-            d_cnt, _, _ = verify_and_repair_autoexecute(
-                list(self.pkg_map.keys()),
-                force_rewrite=True,
-                web_custom_lua=web_lua,
-                force_clean_custom=True
-            )
-            self.log_cb(f"[Web] Cleaned old AutoExe & pushed new script ({r_hash[:8]}) -> {d_cnt} dir(s)!")
-
-        r_rejoin = int(remote_cfg.get("rejoin_nonce") or remote_cfg.get("rejoin_cmd_id") or 0)
-        prev_rejoin = int(cfg.get("last_web_rejoin_cmd", 0))
-        if r_rejoin > prev_rejoin:
-            cfg["last_web_rejoin_cmd"] = r_rejoin
-            cfg_changed = True
-            if not self._first_sync:
-                self.remote_rejoin_flag[0] = True
-                self.log_cb("[Web] Received remote REJOIN ALL command from dashboard!")
-
-        r_hwid = int(remote_cfg.get("hwid_reset_nonce") or remote_cfg.get("reset_hwid_cmd_id") or 0)
-        prev_hwid = int(cfg.get("last_web_hwid_cmd", 0))
-        if r_hwid > prev_hwid:
-            cfg["last_web_hwid_cmd"] = r_hwid
-            cfg_changed = True
-            if not self._first_sync:
-                self.log_cb("[Web] Received remote RESET HWID command from dashboard!")
-                self.hwid_worker.request_reset("Web Panel Remote Trigger", bypass_cooldown=True)
-
-        sent_cmds = _dispatch_remote_lua_cmds(remote_cfg.get("pending_cmds"), list(self.pkg_map.keys()))
-        if sent_cmds > 0:
-            self.log_cb(f"[Web] Sent {sent_cmds} remote Lua command(s) to running tabs!")
-
-        if cfg_changed:
-            atomic_write_json(CONFIG_PATH, cfg)
-
-    def _loop(self):
-        while self._running:
-            interval = max(6, int(self.cfg.get("web_sync_interval_sec", 10)))
-            if (self.cfg.get("web_api_key") or "").strip():
-                ok, msg, remote_cfg = push_web_sync_once(self.cfg, self.pkg_map)
-                if ok:
-                    if self._first_sync:
-                        self.log_cb(f"[Web] {msg}")
-                    self._apply_remote_config(remote_cfg)
-                    self._first_sync = False
-                else:
-                    now = time.time()
-                    if (now - self._last_err_logged) > 60:
-                        self._last_err_logged = now
-                        self.log_cb(f"[Web !] Sync failed: {msg}")
-            for _ in range(interval * 2):
-                if not self._running:
-                    break
-                time.sleep(0.5)
+            time.sleep(1.0)
 
 
 # ==============================================================================
-# ULTRA-LIGHTWEIGHT SYSTEM MONITOR (/proc DIRECT READ)
+# ULTRA-LIGHTWEIGHT SYSTEM MONITOR (/proc DIRECT READ -> ~0.13% CPU)
 # ==============================================================================
 class SystemMonitor:
     def __init__(self):
@@ -2227,6 +1131,7 @@ def load_json(path, default):
 
 
 class _CRLFStreamWrapper:
+    """Ensures every newline written to a TTY emits \r\n even if Android su clears ONLCR."""
     def __init__(self, stream):
         self._stream = stream
 
@@ -2251,6 +1156,7 @@ class _CRLFStreamWrapper:
 
 
 def restore_tty_mode():
+    """Restores OPOST|ONLCR and ICANON|ECHO on Termux PTY after su / Android binaries."""
     if termios is None:
         return
     for stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -2309,6 +1215,7 @@ def is_root():
 
 
 def protect_termux_from_oom():
+    """Prevents Android LMKD & Phantom Process Killer from crashing Termux & this tool."""
     if not is_root():
         return
     for pid_str in [str(os.getpid()), str(os.getppid())]:
@@ -2343,6 +1250,7 @@ def protect_termux_from_oom():
 
 
 def shield_running_roblox_pids(pids_dict):
+    """Lowers oom_score_adj on already-running Roblox tabs so Android LMKD doesn't kill Tab 1 when Tab 8 launches."""
     if not is_root() or not pids_dict:
         return
     for _, pid in pids_dict.items():
@@ -2354,6 +1262,7 @@ def shield_running_roblox_pids(pids_dict):
 
 
 def relieve_system_memory():
+    """Safely drops Linux page/dentry caches under high RAM pressure without killing apps."""
     if not is_root():
         return
     try:
@@ -2365,6 +1274,7 @@ def relieve_system_memory():
 
 
 def clear_package_transient_cache(pkg):
+    """Clears volatile shader/GPU/WebView caches of a crashed package so it doesn't crash-loop on relaunch."""
     data_dir = get_pkg_data_dir(pkg)
     for sub in [
         "cache",
@@ -2419,6 +1329,7 @@ _CACHED_BRIDGE_TS = 0.0
 
 
 def _discover_autoexecute_dirs(known_pkgs=None):
+    """Finds EVERY possible executor Autoexecute/autoexec folder on shared & app-private storage (Delta + Noka)."""
     found = []
 
     def _add(path):
@@ -2483,19 +1394,11 @@ def _discover_autoexecute_dirs(known_pkgs=None):
     return found
 
 
-def verify_and_repair_autoexecute(known_pkgs=None, force_rewrite=False, web_custom_lua=None, force_clean_custom=False):
+def verify_and_repair_autoexecute(known_pkgs=None, force_rewrite=False):
     target_dirs = _discover_autoexecute_dirs(known_pkgs)
     dirs_checked = 0
     files_repaired = 0
     files_ok = 0
-
-    if web_custom_lua is None:
-        cfg_tmp = load_json(CONFIG_PATH, DEFAULT_CONFIG)
-        web_custom_lua = cfg_tmp.get("web_custom_lua") or ""
-
-    scripts_to_deploy = dict(LUA_SCRIPTS_MAP)
-    if web_custom_lua.strip():
-        scripts_to_deploy["xuantam_cloud_autoexe.lua"] = web_custom_lua
 
     media_uid, media_gid = None, None
     try:
@@ -2527,22 +1430,7 @@ def verify_and_repair_autoexecute(known_pkgs=None, force_rewrite=False, web_cust
             continue
         dirs_checked += 1
 
-        for fpath in glob.glob(os.path.join(d, "*")):
-            fname = os.path.basename(fpath)
-            if not os.path.isfile(fpath) or fname in PROTECTED_LUA_NAMES:
-                continue
-            if force_clean_custom or fname in ("xuantam_headless_ram.lua", "xuantam_console_bridge.lua", "xuantam_tabname.lua", "xuantam_web_custom.lua"):
-                try:
-                    os.remove(fpath)
-                except Exception:
-                    pass
-            elif not web_custom_lua.strip() and fname == "xuantam_cloud_autoexe.lua":
-                try:
-                    os.remove(fpath)
-                except Exception:
-                    pass
-
-        for fname, content in scripts_to_deploy.items():
+        for fname, content in LUA_SCRIPTS_MAP.items():
             fpath = os.path.join(d, fname)
             need_write = force_rewrite
             if not need_write:
@@ -2588,9 +1476,11 @@ def deploy_lua_scripts(known_pkgs=None):
     return repaired + ok
 
 
-def _get_bridge_roots(known_pkgs=None):
+def read_all_heartbeats(known_pkgs=None):
+    """Targeted O(1) heartbeat reader across shared & app-private Workspace/oc_bridge (Delta + Noka)."""
     global _CACHED_BRIDGE_ROOTS, _CACHED_BRIDGE_TS
     now = time.time()
+
     if not _CACHED_BRIDGE_ROOTS or (now - _CACHED_BRIDGE_TS) > 25.0:
         roots = []
         for sroot in STORAGE_ROOTS:
@@ -2613,89 +1503,44 @@ def _get_bridge_roots(known_pkgs=None):
                             roots.append(ext_ws)
         _CACHED_BRIDGE_ROOTS = roots
         _CACHED_BRIDGE_TS = now
-    return _CACHED_BRIDGE_ROOTS
 
-
-def _read_json_file_safe(path):
-    if not os.path.isfile(path):
-        return None
-    try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            obj = json.load(f)
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        return None
-
-
-def read_all_bridge_data(known_pkgs=None):
-    roots = _get_bridge_roots(known_pkgs)
     hb_by_uid = {}
     hb_by_user = {}
-    tel_by_uid = {}
-    opti_by_uid = {}
-    lb_by_uid = {}
-
-    for root in roots:
+    for root in _CACHED_BRIDGE_ROOTS:
         if not os.path.isdir(root):
             continue
         try:
             for sub in os.listdir(root):
-                acct_dir = os.path.join(root, sub)
-                if not os.path.isdir(acct_dir):
+                hb_file = os.path.join(root, sub, "heartbeat.json")
+                if not os.path.isfile(hb_file):
                     continue
-
-                hb = _read_json_file_safe(os.path.join(acct_dir, "heartbeat.json"))
-                if hb:
-                    uid = str(hb.get("user_id") or sub)
-                    uname = str(hb.get("username") or "").lower()
-                    ts = int(hb.get("ts", 0))
-                    prev = hb_by_uid.get(uid)
-                    if not prev or ts >= int(prev.get("ts", 0)):
-                        hb_by_uid[uid] = hb
-                    if uname:
-                        prev_u = hb_by_user.get(uname)
-                        if not prev_u or ts >= int(prev_u.get("ts", 0)):
-                            hb_by_user[uname] = hb
-
-                tel = _read_json_file_safe(os.path.join(acct_dir, "telemetry.json"))
-                if tel:
-                    uid = str(tel.get("user_id") or sub)
-                    ts = int(tel.get("ts", 0))
-                    prev_t = tel_by_uid.get(uid)
-                    if not prev_t or ts >= int(prev_t.get("ts", 0)):
-                        tel_by_uid[uid] = tel
-
-                opti = _read_json_file_safe(os.path.join(acct_dir, "opti_state.json"))
-                if opti:
-                    uid = str(opti.get("user_id") or sub)
-                    ts = int(opti.get("ts", 0))
-                    prev_o = opti_by_uid.get(uid)
-                    if not prev_o or ts >= int(prev_o.get("ts", 0)):
-                        opti_by_uid[uid] = opti
-
-                lb = _read_json_file_safe(os.path.join(acct_dir, "leaderboard.json"))
-                if lb:
-                    uid = str(lb.get("user_id") or sub)
-                    ts = int(lb.get("ts", 0))
-                    prev_l = lb_by_uid.get(uid)
-                    if not prev_l or ts >= int(prev_l.get("ts", 0)):
-                        lb_by_uid[uid] = lb
+                try:
+                    with open(hb_file, "r", encoding="utf-8") as f:
+                        obj = json.load(f)
+                    if isinstance(obj, dict):
+                        uid = str(obj.get("user_id", ""))
+                        uname = str(obj.get("username", "")).lower()
+                        ts = int(obj.get("ts", 0))
+                        if uid:
+                            prev = hb_by_uid.get(uid)
+                            if not prev or ts >= int(prev.get("ts", 0)):
+                                hb_by_uid[uid] = obj
+                        if uname:
+                            prev_u = hb_by_user.get(uname)
+                            if not prev_u or ts >= int(prev_u.get("ts", 0)):
+                                hb_by_user[uname] = obj
+                except Exception:
+                    continue
         except Exception:
             continue
-
-    return hb_by_uid, hb_by_user, tel_by_uid, opti_by_uid, lb_by_uid
-
-
-def read_all_heartbeats(known_pkgs=None):
-    hb_by_uid, hb_by_user, _, _, _ = read_all_bridge_data(known_pkgs)
     return hb_by_uid, hb_by_user
 
 
 # ==============================================================================
-# ANDROID PACKAGE, PROCESS, COOKIE & ACCOUNT HELPERS (NOKA PREMIUM + CLONES)
+# ANDROID PACKAGE, PROCESS, COOKIE & ACCOUNT HELPERS (NOKA PREMIUM + CLONES + VNG)
 # ==============================================================================
 KNOWN_EXECUTOR_CLONE_HINTS = (
-    "roblox", "rblx", "robiox", "delta", "codex", "fluxus", "arceus",
+    "roblox", "rblx", "robiox", "vnggames", "delta", "codex", "fluxus", "arceus",
     "krnl", "hydrogen", "vegax", "trigon", "evon", "cryptic", "ronix",
     "alysse", "appleware"
 )
@@ -2706,13 +1551,16 @@ SYSTEM_PKG_PREFIXES = (
     "com.huawei.", "com.oppo.", "com.vivo.", "org.lineageos.",
     "com.mediatek.", "com.samsung.", "com.osp.", "com.wssyncmldm",
     "com.facebook.", "com.whatsapp", "com.instagram.", "org.chromium.",
-    "com.opera.", "com.UCMobile", "com.vng.", "com.zing.", "com.garena."
+    "com.opera.", "com.UCMobile", "com.zing.", "com.garena."
 )
 
+# Binary AndroidManifest.xml UTF-16LE and UTF-8 signatures unique to Roblox client APKs (QT + VNG)
 _ROBLOX_MANIFEST_SIGS = (
     b"com.roblox.client",
+    b"com.roblox.client.vnggames",
     b"ActivityProtocolLaunch",
     "com.roblox.client".encode("utf-16le"),
+    "com.roblox.client.vnggames".encode("utf-16le"),
     "ActivityProtocolLaunch".encode("utf-16le"),
 )
 
@@ -2758,7 +1606,41 @@ def get_pkg_user_id(pkg):
     return "0"
 
 
+_VNG_PKG_CACHE = {}
+
+
+def is_vng_package(pkg):
+    """Detects whether a package is Roblox VNG (com.roblox.client.vnggames or VNG clone)."""
+    if not pkg:
+        return False
+    low = pkg.lower()
+    if "vng" in low:
+        return True
+    if pkg in _VNG_PKG_CACHE:
+        return _VNG_PKG_CACHE[pkg]
+    ddir = get_pkg_data_dir(pkg)
+    detected = False
+    if os.path.isfile(f"{ddir}/shared_prefs/com.roblox.client.vnggames_preferences.xml"):
+        detected = True
+    else:
+        for sp in glob.glob(f"{ddir}/shared_prefs/*.xml")[:6]:
+            if "vng" in os.path.basename(sp).lower():
+                detected = True
+                break
+            try:
+                with open(sp, "r", encoding="utf-8", errors="ignore") as f:
+                    chunk = f.read(16384).lower()
+                if "vnggames" in chunk or "roblox.vn" in chunk:
+                    detected = True
+                    break
+            except Exception:
+                continue
+    _VNG_PKG_CACHE[pkg] = detected
+    return detected
+
+
 def _read_packages_xml_codepaths():
+    """Parses /data/system/packages.xml (if plaintext XML) to map pkg -> codePath directly."""
     mapping = {}
     xml_path = "/data/system/packages.xml"
     if not os.path.isfile(xml_path):
@@ -2766,7 +1648,7 @@ def _read_packages_xml_codepaths():
     try:
         with open(xml_path, "rb") as f:
             head = f.read(16)
-            if head.startswith(b"ABX"):
+            if head.startswith(b"ABX"):  # Android 12+ binary XML
                 return mapping
             f.seek(0)
             txt = f.read().decode("utf-8", errors="ignore")
@@ -2782,6 +1664,7 @@ def _read_packages_xml_codepaths():
 
 
 def _index_data_app_dirs():
+    """Scans /data/app/ (both Android 10 flat and Android 11+ /data/app/~~hash/pkg-hash) to map pkg -> dir."""
     idx = {}
     for pattern in ("/data/app/*", "/data/app/*/*"):
         for d in glob.glob(pattern):
@@ -2800,6 +1683,11 @@ _APK_ENGINE_CACHE = {}
 
 
 def _apk_has_roblox_engine(apk_or_dir):
+    """
+    Inspects base.apk, split_*.apk, lib/*/, assets/ExtraContent, and AndroidManifest.xml
+    so in-app Noka clones (Noka PREMIUM 1..8) and VNG clones are detected even when split APKs
+    or custom package names are used, while excluding the Noka installer app itself.
+    """
     if not apk_or_dir:
         return False
     check_dirs = []
@@ -2872,7 +1760,11 @@ def _is_roblox_clone_pkg(pkg, apk_path="", app_dir_index=None):
         if any(h in os.path.basename(lib_hit).lower() for h in _ENGINE_SO_HINTS):
             return True
 
-    if os.path.isfile(f"{data_dir}/shared_prefs/com.roblox.client_preferences.xml") or os.path.isdir(f"{data_dir}/files/rbx"):
+    if (
+        os.path.isfile(f"{data_dir}/shared_prefs/com.roblox.client_preferences.xml")
+        or os.path.isfile(f"{data_dir}/shared_prefs/com.roblox.client.vnggames_preferences.xml")
+        or os.path.isdir(f"{data_dir}/files/rbx")
+    ):
         return True
 
     if apk_path and _apk_has_roblox_engine(apk_path):
@@ -2915,6 +1807,7 @@ def is_package_actually_installed(pkg, live_installed_set=None):
 
 
 def get_installed_roblox_packages():
+    """Detects official Roblox (QT + VNG) and ALL live installed clones (including Noka PREMIUM 1..8+ installed inside Noka)."""
     ensure_system_path()
     pkgs = set()
     pkg_apk_map = _read_packages_xml_codepaths()
@@ -3012,18 +1905,22 @@ def sync_package_map(cfg, pkg_map, allow_auto_add=True):
 
     if (allow_auto_add and cfg.get("auto_sync_packages", True)) or (not pkg_map and live_pkgs):
         default_pid = cfg.get("default_place_id", PS99_PLACE_ID)
-        active_uri = cfg.get("active_launch_uri") or f"roblox://placeId={default_pid}"
-        active_label = cfg.get("active_label") or f"Pet Sim 99 ({default_pid})"
+        qt_uri = cfg.get("active_launch_uri") or f"roblox://placeId={default_pid}"
+        qt_label = cfg.get("active_label") or f"Pet Sim 99 ({default_pid})"
+        vng_uri = cfg.get("active_vng_launch_uri") or qt_uri
+        vng_label = cfg.get("active_vng_label") or (f"[VNG] {qt_label}" if cfg.get("active_vng_launch_uri") else qt_label)
         for p in live_pkgs:
             if p not in pkg_map:
                 uname, uid = extract_account_info(p)
+                vng = is_vng_package(p)
                 pkg_map[p] = {
                     "package": p,
+                    "edition": "VNG" if vng else "QT",
                     "username": uname,
                     "user_id": uid,
                     "place_id": default_pid,
-                    "launch_uri": active_uri,
-                    "label": active_label
+                    "launch_uri": vng_uri if vng else qt_uri,
+                    "label": vng_label if vng else qt_label
                 }
                 added.append(p)
                 changed = True
@@ -3034,6 +1931,7 @@ def sync_package_map(cfg, pkg_map, allow_auto_add=True):
 
 
 def get_running_pids(known_pkgs=None):
+    """Detects live Roblox processes safely without confusing Android WebView/service helpers."""
     running = {}
     known_set = set(known_pkgs) if known_pkgs else set()
     try:
@@ -3047,7 +1945,7 @@ def get_running_pids(known_pkgs=None):
                     continue
                 base_pkg = raw.split(":")[0]
                 low = base_pkg.lower()
-                if base_pkg in known_set or any(k in low for k in ("roblox", "rblx", "robiox")):
+                if base_pkg in known_set or any(k in low for k in ("roblox", "rblx", "robiox", "vnggames")):
                     if ":" not in raw:
                         running[base_pkg] = int(pid_str)
                     elif base_pkg not in running:
@@ -3060,6 +1958,7 @@ def get_running_pids(known_pkgs=None):
 
 
 def _wait_for_pkg_pid(pkg, timeout_sec=8.0):
+    """Polls /proc for up to timeout_sec so slow zygote forks don't get flooded with duplicate intents."""
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         if pkg in get_running_pids([pkg]):
@@ -3114,29 +2013,82 @@ def fix_pkg_permissions(pkg, target_path):
     run_cmd(["restorecon", "-R", target_path], timeout=5)
 
 
-def parse_server_target(raw_input, default_place_id=PS99_PLACE_ID):
-    s = (raw_input or "").strip()
+def convert_share_link_to_protocol(raw_text):
+    """
+    Converts Roblox share links (https://www.roblox.com/share?code=...&type=Server or
+    roblox.vn / share-links) into roblox://navigation/share_links?code=...&type=Server
+    for both Global (QT) and VNG clients on Android.
+    """
+    text = (raw_text or "").strip().strip('"').strip("'")
+    if not text:
+        return ""
+    if any(c in text for c in "\r\n\x00"):
+        text = text.replace("\r", "").replace("\n", "").replace("\x00", "")
+
+    low = text.lower()
+    if low.startswith("roblox-player://"):
+        text = "roblox://" + text[len("roblox-player://"):]
+        low = text.lower()
+    elif low.startswith("roblox-player:"):
+        text = "roblox:" + text[len("roblox-player:"):]
+        low = text.lower()
+
+    if low.startswith("roblox:"):
+        return text
+
+    try:
+        parsed = urlparse(text)
+    except Exception:
+        return ""
+
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.rstrip("/")
+    if parsed.scheme in ("http", "https") and (
+        host.endswith("roblox.com") or host.endswith("roblox.vn")
+    ) and path in ("/share", "/share-links"):
+        query = parse_qs(parsed.query)
+        code = (query.get("code", [""])[0] or "").strip()
+        kind = (query.get("type", ["Server"])[0] or "Server").strip() or "Server"
+        if code and re.fullmatch(r"[A-Za-z0-9_-]+", code):
+            return f"roblox://navigation/share_links?code={code}&type={kind}"
+    return ""
+
+
+def parse_server_target(raw_input, default_place_id=PS99_PLACE_ID, is_vng=False):
+    """
+    Parses Place IDs, classic privateServerLinkCode/linkCode URLs, and modern
+    https://www.roblox.com/share?code=...&type=Server VIP links into deep-link
+    URIs compatible with both Global (QT) and VNG Roblox clients.
+    """
+    tag = "[VNG] " if is_vng else ""
+    s = (raw_input or "").strip().strip('"').strip("'")
     if not s:
-        return default_place_id, f"roblox://placeId={default_place_id}", f"Pet Sim 99 ({default_place_id})"
+        return default_place_id, f"roblox://placeId={default_place_id}", f"{tag}Pet Sim 99 ({default_place_id})"
 
     if s.isdigit():
-        return s, f"roblox://placeId={s}", f"PlaceID ({s})"
+        return s, f"roblox://placeId={s}", f"{tag}PlaceID ({s})"
 
     m_place = re.search(r'/games/(\d+)', s) or re.search(r'placeId=(\d+)', s, re.I)
     place_id = m_place.group(1) if m_place else default_place_id
 
+    # 1. Modern Roblox VIP Share Link -> roblox://navigation/share_links?code=...&type=Server (QT + VNG)
+    share_proto = convert_share_link_to_protocol(s)
+    if share_proto and "share_links" in share_proto:
+        m_sc = re.search(r'[?&]code=([A-Za-z0-9_-]+)', share_proto)
+        short_c = m_sc.group(1)[:8] if m_sc else "share"
+        return place_id, share_proto, f"{tag}VIP Share ({short_c}..)"
+
+    # 2. Classic Private Server Link Code (QT + VNG)
     m_code = re.search(r'(?:privateServerLinkCode|linkCode)=([A-Za-z0-9_-]+)', s, re.I)
     if m_code:
         code = m_code.group(1)
-        return place_id, f"roblox://placeId={place_id}&linkCode={code}", f"VIP ({place_id})"
+        return place_id, f"roblox://placeId={place_id}&linkCode={code}", f"{tag}VIP ({place_id})"
 
-    if "roblox.com/share" in s:
-        return place_id, s, "Share Server Link"
+    # 3. Direct roblox:// or roblox-player:// protocol URI
+    if share_proto.startswith("roblox:"):
+        return place_id, share_proto, f"{tag}{share_proto[:26]}"
 
-    if s.startswith("roblox://"):
-        return place_id, s, s[:28]
-
-    return default_place_id, f"roblox://placeId={default_place_id}", f"Pet Sim 99 ({default_place_id})"
+    return default_place_id, f"roblox://placeId={default_place_id}", f"{tag}Pet Sim 99 ({default_place_id})"
 
 
 _CACHED_HW_MODEL = None
@@ -3174,6 +2126,7 @@ def _read_build_prop_model():
 
 
 def get_device_hw_info():
+    """Reads device model & Settings.Secure.ANDROID_ID directly from XML/props in <0.1ms (no slow Java VM)."""
     dev_name = _read_build_prop_model()
     aid = ""
     for xml_sec in ["/data/system/users/0/settings_secure.xml"] + sorted(glob.glob("/data/system/users/*/settings_secure.xml")):
@@ -3210,6 +2163,11 @@ def _resolve_launcher_component(pkg, user_id="0"):
 
 
 def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, noka_auth_wait=4.0):
+    """
+    Opens the package's real LAUNCHER activity first so Noka/Delta/VNG initializes with the
+    device's genuine ANDROID_ID HWID and SDK session, then sends the roblox:// deep-link
+    (placeId, linkCode, or navigation/share_links) to join the game / VIP server directly.
+    """
     ensure_system_path()
     if not is_package_actually_installed(pkg):
         return False
@@ -3218,6 +2176,15 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, n
         return True
 
     user_id = get_pkg_user_id(pkg)
+    vng_pkg = is_vng_package(pkg)
+
+    # Normalize any raw share link or roblox-player:// URI before passing to am start
+    if launch_uri and launch_uri.lower().startswith(("http://", "https://", "roblox-player:")):
+        conv = convert_share_link_to_protocol(launch_uri)
+        if conv:
+            launch_uri = conv
+
+    is_vip_uri = ("share_links" in (launch_uri or "")) or ("linkcode=" in (launch_uri or "").lower())
 
     if change_face_id:
         new_aid = "".join(random.choices("0123456789abcdef", k=16))
@@ -3236,6 +2203,7 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, n
         "-f", "0x20000000"
     ]
 
+    # Step 1: Open real LAUNCHER entry activity so Noka / VNG verifies HWID & initializes SDK
     comp = _resolve_launcher_component(pkg, user_id)
     launched_main = False
     if comp:
@@ -3254,10 +2222,17 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, n
         launched_main = _wait_for_pkg_pid(pkg, timeout_sec=6.0)
 
     if launched_main or pkg in get_running_pids([pkg]):
-        time.sleep(max(1.5, float(noka_auth_wait)))
+        # Allow Noka / VNG native library time to initialize before sending deep-link
+        wait_s = max(4.5, float(noka_auth_wait)) if vng_pkg else max(1.5, float(noka_auth_wait))
+        time.sleep(wait_s)
         run_cmd(deeplink_cmd, timeout=10)
+        # VNG client occasionally drops the initial VIP deep-link while VNG login SDK settles; resend once
+        if vng_pkg and is_vip_uri:
+            time.sleep(2.5)
+            run_cmd(deeplink_cmd, timeout=10)
         return True
 
+    # Step 2: Fallback direct protocol intent if launcher component was unavailable
     cmd1 = [
         am_bin, "start",
         "--user", user_id,
@@ -3270,6 +2245,9 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, n
     combined = (out + " " + err).lower()
     if rc == 0 and "error:" not in combined and "unable to resolve" not in combined:
         if _wait_for_pkg_pid(pkg, timeout_sec=8.0):
+            if vng_pkg and is_vip_uri:
+                time.sleep(3.0)
+                run_cmd(deeplink_cmd, timeout=10)
             return True
 
     return pkg in get_running_pids([pkg])
@@ -3323,7 +2301,7 @@ def inject_cookie_to_package(pkg, cookie_val):
                     last_update_utc INTEGER NOT NULL
                 )
             """)
-        cur.execute("DELETE FROM cookies WHERE name='.ROBLOSECURITY' AND host_key LIKE '%roblox.com%'")
+        cur.execute("DELETE FROM cookies WHERE name='.ROBLOSECURITY' AND (host_key LIKE '%roblox.com%' OR host_key LIKE '%roblox.vn%')")
         now_webkit = int((time.time() + 11644473600) * 1000000)
         exp_webkit = now_webkit + (365 * 24 * 3600 * 1000000)
 
@@ -3375,7 +2353,7 @@ def read_cookie_from_package(pkg):
         shutil.copy2(db_path, tmp_db)
         conn = sqlite3.connect(tmp_db)
         cur = conn.cursor()
-        cur.execute("SELECT value FROM cookies WHERE name='.ROBLOSECURITY' AND host_key LIKE '%roblox.com%' LIMIT 1")
+        cur.execute("SELECT value FROM cookies WHERE name='.ROBLOSECURITY' AND (host_key LIKE '%roblox.com%' OR host_key LIKE '%roblox.vn%') LIMIT 1")
         row = cur.fetchone()
         conn.close()
         os.remove(tmp_db)
@@ -3419,7 +2397,7 @@ def print_header(cfg, cpu_pct=None, ram_pct=None):
         print(ASCII_BANNER)
     else:
         w_box = max(36, cols - 2)
-        title = "⚡ XUANTAM REJOIN v4.7 ⚡"
+        title = "⚡ XUANTAM REJOIN v4.4 ⚡"
         print(f"{C_BOLD}{C_BLUE}╔{'═'*w_box}╗{C_RESET}")
         print(f"{C_BOLD}{C_BLUE}║{C_CYAN}{title:^{w_box}}{C_BLUE}║{C_RESET}")
         print(f"{C_BOLD}{C_BLUE}╚{'═'*w_box}╝{C_RESET}")
@@ -3430,10 +2408,8 @@ def print_header(cfg, cpu_pct=None, ram_pct=None):
     print(f"{C_GREEN}Change acc captcha lock: {C_YELLOW if cfg.get('change_acc_captcha_lock') else C_RED}{'Enable' if cfg.get('change_acc_captcha_lock') else 'Disable'}{C_RESET}")
     print(f"{C_GREEN}Check UI time: {C_WHITE}{cfg.get('check_ui_time', 180)}{C_RESET}")
     print(f"{C_GREEN}Auto block: {C_YELLOW if cfg.get('auto_block') else C_RED}{'Enable' if cfg.get('auto_block') else 'Disable'}{C_RESET}")
-    hwid_on = bool(cfg.get("auto_reset_hwid", True) and clean_discord_token(cfg.get("discord_token", "")))
-    web_on = bool((cfg.get("web_api_key") or "").strip())
-    dev_lbl = get_effective_device_name(cfg)
-    print(f"{C_GREEN}Auto Reset HWID Eblans: {C_YELLOW if hwid_on else C_RED}{'Enable' if hwid_on else 'Disable (No Token)'}{C_RESET} | {C_GREEN}Web Sync: {C_YELLOW if web_on else C_RED}{'ON (' + dev_lbl + ')' if web_on else 'OFF (Nhap Key o 16)'}{C_RESET}")
+    hwid_on = bool(cfg.get("auto_reset_hwid") and clean_discord_token(cfg.get("discord_token", "")))
+    print(f"{C_GREEN}Auto Reset HWID: {C_YELLOW if hwid_on else C_RED}{'Enable' if hwid_on else 'Disable'}{C_RESET}")
     dev_model, dev_aid = get_device_hw_info()
     hw_line = f"Device HWID: {dev_model} | ID: {dev_aid}"
     if len(hw_line) > cols - 1:
@@ -3472,10 +2448,10 @@ def print_menu(cfg):
     row(1, "Start auto rejoin")
     row(2, "Start auto rejoin with bypass")
     print(mid)
-    sec("— Server Setup —")
-    row(3, "Select packages & assign server link")
+    sec("— Server Setup (QT + VNG) —")
+    row(3, "Select packages & assign VIP/server link")
     row(4, "List selected packages")
-    row(5, "Auto-select all Roblox packages with one link")
+    row(5, "Auto-select all QT & VNG packages with VIP link")
     print(mid)
     sec("— Tabs —")
     row(6, "Open all Roblox tabs")
@@ -3486,21 +2462,20 @@ def print_menu(cfg):
     row(9, "Fix login cookie (copy from existing package)")
     row(10, "Export cookies from packages")
     print(mid)
-    sec("— System & Cloud Web —")
+    sec("— System —")
     row(11, "Set Android ID")
     row(12, "Download APK from GoFile")
     print(mid)
     row(13, "⚙ Configuration", C_YELLOW)
     row(14, "Exit", C_RED)
-    row(15, "🔑 Auto Reset HWID Eblans (Discord + Token)", C_CYAN)
-    row(16, "🌐 Web Panel Sync (Nhap API Key & Cloud)", C_CYAN)
+    row(15, "🔑 Auto Reset HWID (Discord + Token)", C_CYAN)
     print(bot)
-    footer = f"Game: PS99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | 5-Module BXH Bridge + Cloud Sync"
+    footer = f"Game: PS99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | QT+VNG VIP & Noka Guard"
     print(f"{C_DIM}{_fit(footer, cols - 1)}{C_RESET}")
 
 
 # ==============================================================================
-# AUTO REJOIN ENGINE (ZERO-COLLISION + 10-TAB BOOT SETTLE + WEB PANEL SYNC)
+# AUTO REJOIN ENGINE (ZERO-COLLISION + 10-TAB BOOT SETTLE + AUTO HWID RESET)
 # ==============================================================================
 def _make_initial_tab_state(now, idx, stagger):
     return {
@@ -3537,9 +2512,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
     dirs_ok, rep_init, ok_init = 0, 0, 0
     if cfg.get("auto_deploy_lua", True):
-        dirs_ok, rep_init, ok_init = verify_and_repair_autoexecute(
-            list(pkg_map.keys()), force_rewrite=True, web_custom_lua=cfg.get("web_custom_lua", "")
-        )
+        dirs_ok, rep_init, ok_init = verify_and_repair_autoexecute(list(pkg_map.keys()), force_rewrite=True)
 
     print(f"{C_WHITE}Opening all packages to refresh login files...{C_RESET}")
     time.sleep(0.5)
@@ -3563,6 +2536,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     logs = [
         "Pre-checking captcha for all accounts...",
         "Starting captcha thread...",
+        "[captcha] No valid solver URLs configured - third-party sending disabled.",
         f"Hold Delta Mode: {cfg.get('hold_delta_mode', 'auto')}"
     ]
     if cfg.get("auto_deploy_lua", True):
@@ -3579,13 +2553,9 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
             if len(logs) > 12:
                 logs.pop(0)
 
-    remote_rejoin_flag = [False]
     hwid_worker = HwidResetWorker(cfg, add_log)
-    web_worker = WebPanelSyncWorker(cfg, pkg_map, state, add_log, hwid_worker, remote_rejoin_flag)
-
-    if clean_discord_token(cfg.get("discord_token", "")):
-        cfg["auto_reset_hwid"] = True
-        hwid_worker.request_reset("Initial Rejoin Start", bypass_cooldown=True)
+    if cfg.get("auto_reset_hwid") and clean_discord_token(cfg.get("discord_token", "")):
+        hwid_worker.request_reset("Initial Rejoin Start")
 
     running = True
     def _sig_handler(sig, frame):
@@ -3615,21 +2585,9 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
         while running:
             now = time.time()
 
-            if remote_rejoin_flag[0]:
-                remote_rejoin_flag[0] = False
-                hwid_worker.request_reset("Web Rejoin All", bypass_cooldown=True)
-                for idx, p in enumerate(pkg_list):
-                    force_stop_package(p)
-                    state[p] = _make_initial_tab_state(now, idx, stagger)
-                    state[p]["status"] = f"Web Rejoin ({idx * stagger}s)..."
-                time.sleep(0.5)
-                continue
-
             if cfg.get("auto_deploy_lua", True) and (now - last_autoexec_audit_at) >= autoexec_audit_sec:
                 last_autoexec_audit_at = now
-                d_cnt, rep_cnt, _ = verify_and_repair_autoexecute(
-                    pkg_list, force_rewrite=False, web_custom_lua=cfg.get("web_custom_lua", "")
-                )
+                d_cnt, rep_cnt, _ = verify_and_repair_autoexecute(pkg_list, force_rewrite=False)
                 if rep_cnt > 0:
                     add_log(f"[Autoexec] Missing Lua detected -> auto-reimported {rep_cnt} file(s) into {d_cnt} dir(s)!")
 
@@ -3647,7 +2605,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         pkg_map[ap]["user_id"] = uid
                     state[ap] = _make_initial_tab_state(now, 0, stagger)
                     if cfg.get("auto_deploy_lua", True):
-                        verify_and_repair_autoexecute([ap], force_rewrite=True, web_custom_lua=cfg.get("web_custom_lua", ""))
+                        verify_and_repair_autoexecute([ap], force_rewrite=True)
                     add_log(f"[Sync] Auto-added new Roblox app: {ap}")
                 pkg_list = sorted(pkg_map.keys())
                 if not pkg_list:
@@ -3710,7 +2668,6 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                     st["status"] = f"Scheduled restart ({crash_cooldown_sec}s)..."
                     st["color"] = C_YELLOW
                     any_tab_booting = True
-                    hwid_worker.request_reset(f"Scheduled restart: {p}", bypass_cooldown=True)
                     continue
 
                 if not pid:
@@ -3733,7 +2690,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                             add_log(f"[Recover] {p} crashed x{crashes_recent} -> cleared cache, wait {cooldown}s.")
                         else:
                             add_log(f"[Recover] {p} crashed/exited -> waiting {cooldown}s before clean rejoin.")
-                        hwid_worker.request_reset(f"Vang tab: {p}", bypass_cooldown=True)
+                        hwid_worker.request_reset(f"Crash recovery: {p}")
                         continue
 
                     if now < st["next_launch_at"]:
@@ -3767,16 +2724,9 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 last_cache_drop_at = now
 
                             if cfg.get("auto_deploy_lua", True):
-                                verify_and_repair_autoexecute([p], force_rewrite=False, web_custom_lua=cfg.get("web_custom_lua", ""))
+                                verify_and_repair_autoexecute([p], force_rewrite=False)
 
                             is_crash_rejoin = len(st["crash_timestamps"]) > 0
-                            if clean_discord_token(cfg.get("discord_token", "")):
-                                hwid_worker.request_reset(
-                                    f"Rejoin vo lai: {p}" if is_crash_rejoin else f"Mo tab: {p}",
-                                    bypass_cooldown=True
-                                )
-                                time.sleep(1.2)
-
                             st["status"] = "Initializing"
                             st["color"] = C_YELLOW
                             launched_this_tick = True
@@ -3798,6 +2748,9 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 st["last_force_kill"] = now_after
                                 st["launch_fail_count"] = 0
                                 st["no_hb_warned"] = False
+                                hwid_worker.request_reset(
+                                    f"Post-crash rejoin: {p}" if is_crash_rejoin else f"Rejoin launch: {p}"
+                                )
                                 for other_p in pkg_list:
                                     if other_p != p and other_p not in pids:
                                         if state[other_p]["next_launch_at"] < now_after + stagger:
@@ -3848,7 +2801,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         st["status"] = f"Disconnected ({ecode}) - Cooldown..."
                         st["color"] = C_YELLOW
                         any_tab_booting = True
-                        hwid_worker.request_reset(f"Disconnect {ecode}: {p}", bypass_cooldown=True)
+                        hwid_worker.request_reset(f"Disconnect {ecode}: {p}")
                         continue
 
                     if hb.get("world_ready") or hb.get("game_loaded"):
@@ -3875,13 +2828,13 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         st["status"] = f"Frozen - Cooldown ({crash_cooldown_sec}s)..."
                         st["color"] = C_YELLOW
                         any_tab_booting = True
-                        hwid_worker.request_reset(f"Frozen restart: {p}", bypass_cooldown=True)
+                        hwid_worker.request_reset(f"Frozen restart: {p}")
                     elif uptime <= max(boot_grace_sec, check_ui_time):
                         st["status"] = f"Initializing ({int(uptime)}s)..."
                         st["color"] = C_YELLOW
                     else:
                         if cfg.get("auto_deploy_lua", True):
-                            verify_and_repair_autoexecute([p], force_rewrite=True, web_custom_lua=cfg.get("web_custom_lua", ""))
+                            verify_and_repair_autoexecute([p], force_rewrite=True)
 
                         st["timeout_strikes"] += 1
                         if st["timeout_strikes"] == 1 and not any_tab_booting:
@@ -3897,7 +2850,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                             st["status"] = f"Re-importing Lua ({crash_cooldown_sec}s)..."
                             st["color"] = C_YELLOW
                             any_tab_booting = True
-                            hwid_worker.request_reset(f"Executor timeout rejoin: {p}", bypass_cooldown=True)
+                            hwid_worker.request_reset(f"Executor timeout rejoin: {p}")
                         else:
                             if not st["no_hb_warned"]:
                                 st["no_hb_warned"] = True
@@ -3932,7 +2885,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
             with log_lock:
                 recent_logs = list(logs[-10:])
             for line in recent_logs:
-                color = C_YELLOW if ("did not load" in line or "captcha" in line or "[Warn]" in line or "[HWID Eblans !]" in line or "[Web !]" in line) else C_CYAN
+                color = C_YELLOW if ("did not load" in line or "captcha" in line or "[Warn]" in line or "[HWID !]" in line) else C_CYAN
                 print(f"{color}{line}{C_RESET}")
 
             for _ in range(loop_sleep * 2):
@@ -3941,7 +2894,6 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 time.sleep(0.5)
 
     finally:
-        web_worker.stop()
         hwid_worker.stop()
         signal.signal(signal.SIGINT, old_sigint)
         signal.signal(signal.SIGTERM, old_sigterm)
@@ -3951,7 +2903,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
 
 # ==============================================================================
-# INTERACTIVE MENU HANDLERS (OPTIONS 3 TO 16)
+# INTERACTIVE MENU HANDLERS (OPTIONS 3 TO 15)
 # ==============================================================================
 def option_select_packages_and_link(cfg, pkg_map):
     clear_screen()
@@ -3962,16 +2914,26 @@ def option_select_packages_and_link(cfg, pkg_map):
         input("Press Enter to return...")
         return pkg_map
 
-    print(f"\n{C_CYAN}Installed Roblox Packages:{C_RESET}")
+    print(f"\n{C_CYAN}Installed Roblox Packages (QT & VNG):{C_RESET}")
     for i, p in enumerate(pkgs, 1):
         uname, _ = extract_account_info(p)
-        print(f"  {C_PURPLE}[{i}]{C_RESET} {C_WHITE}{p}{C_RESET} ({C_GREEN}{uname}{C_RESET})")
+        ed_tag = f"{C_YELLOW}[VNG]{C_RESET}" if is_vng_package(p) else f"{C_CYAN}[QT]{C_RESET}"
+        print(f"  {C_PURPLE}[{i}]{C_RESET} {ed_tag} {C_WHITE}{p}{C_RESET} ({C_GREEN}{uname}{C_RESET})")
 
-    sel = input(f"\n{C_WHITE}Select package numbers (e.g. 1,2,3 or 'all'): {C_RESET}").strip().lower()
-    chosen = pkgs if (sel == "all" or sel == "") else [
-        pkgs[int(tok.strip()) - 1] for tok in sel.split(",")
-        if tok.strip().isdigit() and 1 <= int(tok.strip()) <= len(pkgs)
-    ]
+    sel = input(
+        f"\n{C_WHITE}Select package numbers (e.g. 1,2,3 or 'qt', 'vng', 'all'): {C_RESET}"
+    ).strip().lower()
+    if sel == "qt":
+        chosen = [p for p in pkgs if not is_vng_package(p)]
+    elif sel == "vng":
+        chosen = [p for p in pkgs if is_vng_package(p)]
+    elif sel in ("all", ""):
+        chosen = pkgs
+    else:
+        chosen = [
+            pkgs[int(tok.strip()) - 1] for tok in sel.split(",")
+            if tok.strip().isdigit() and 1 <= int(tok.strip()) <= len(pkgs)
+        ]
     if not chosen:
         print(f"{C_RED}[✗] No valid packages selected.{C_RESET}")
         input("Press Enter to return...")
@@ -3979,27 +2941,40 @@ def option_select_packages_and_link(cfg, pkg_map):
 
     default_pid = cfg.get("default_place_id", PS99_PLACE_ID)
     raw_link = input(
-        f"{C_WHITE}Enter Private Server link or Place ID [Enter = Pet Sim 99 ({default_pid})]: {C_RESET}"
+        f"{C_WHITE}Enter VIP Server link (share?code=... / privateServerLinkCode) or Place ID [Enter = Pet Sim 99 ({default_pid})]: {C_RESET}"
     ).strip()
-    place_id, launch_uri, label = parse_server_target(raw_link, default_pid)
-    cfg["active_launch_uri"] = launch_uri
-    cfg["active_label"] = label
+
+    has_qt = any(not is_vng_package(p) for p in chosen)
+    has_vng = any(is_vng_package(p) for p in chosen)
+
+    if has_qt:
+        _, qt_uri, qt_label = parse_server_target(raw_link, default_pid, is_vng=False)
+        cfg["active_launch_uri"] = qt_uri
+        cfg["active_label"] = qt_label
+    if has_vng:
+        _, vng_uri, vng_label = parse_server_target(raw_link, default_pid, is_vng=True)
+        cfg["active_vng_launch_uri"] = vng_uri
+        cfg["active_vng_label"] = vng_label
     atomic_write_json(CONFIG_PATH, cfg)
 
     live_set = set(pkgs)
     new_map = {p: info for p, info in pkg_map.items() if p in live_set}
     for p in chosen:
         uname, uid = extract_account_info(p)
+        vng = is_vng_package(p)
+        p_place, p_uri, p_label = parse_server_target(raw_link, default_pid, is_vng=vng)
         new_map[p] = {
             "package": p,
+            "edition": "VNG" if vng else "QT",
             "username": uname,
             "user_id": uid,
-            "place_id": place_id,
-            "launch_uri": launch_uri,
-            "label": label
+            "place_id": p_place,
+            "launch_uri": p_uri,
+            "label": p_label
         }
     atomic_write_json(PACKAGES_PATH, new_map)
-    print(f"{C_GREEN}[✓] Saved {len(chosen)} package(s) -> {label}{C_RESET}")
+    sample_lbl = parse_server_target(raw_link, default_pid, is_vng=(has_vng and not has_qt))[2]
+    print(f"{C_GREEN}[✓] Saved {len(chosen)} package(s) -> {sample_lbl}{C_RESET}")
     input("Press Enter to return...")
     return new_map
 
@@ -4017,7 +2992,9 @@ def option_list_selected(cfg, pkg_map):
         for i, (p, info) in enumerate(sorted(pkg_map.items()), 1):
             ck = read_cookie_from_package(p)
             ck_stat = f"{C_GREEN}Cookie OK{C_RESET}" if ck else f"{C_RED}No Cookie{C_RESET}"
-            print(f"  {C_PURPLE}[{i}]{C_RESET} {C_CYAN}{p}{C_RESET} | User: {C_GREEN}{info.get('username','Unknown')}{C_RESET} | {C_WHITE}{info.get('label','Pet Sim 99')}{C_RESET} | {ck_stat}")
+            ed = info.get("edition") or ("VNG" if is_vng_package(p) else "QT")
+            ed_tag = f"{C_YELLOW}[VNG]{C_RESET}" if ed == "VNG" else f"{C_CYAN}[QT]{C_RESET}"
+            print(f"  {C_PURPLE}[{i}]{C_RESET} {ed_tag} {C_CYAN}{p}{C_RESET} | User: {C_GREEN}{info.get('username','Unknown')}{C_RESET} | {C_WHITE}{info.get('label','Pet Sim 99')}{C_RESET} | {ck_stat}")
     input("\nPress Enter to return...")
 
 
@@ -4030,28 +3007,50 @@ def option_auto_select_all(cfg):
         input("Press Enter to return...")
         return {}
 
+    qt_pkgs = [p for p in pkgs if not is_vng_package(p)]
+    vng_pkgs = [p for p in pkgs if is_vng_package(p)]
     default_pid = cfg.get("default_place_id", PS99_PLACE_ID)
-    raw_link = input(
-        f"\n{C_WHITE}Enter Server Link / Place ID for ALL {len(pkgs)} tabs [Enter = Pet Sim 99 ({default_pid})]: {C_RESET}"
+
+    print(f"\n{C_CYAN}Detected: {len(qt_pkgs)} QT (Global) tab(s) | {len(vng_pkgs)} VNG tab(s){C_RESET}")
+    raw_qt = input(
+        f"{C_WHITE}Enter VIP/Server Link or Place ID for QT/ALL [Enter = Pet Sim 99 ({default_pid})]: {C_RESET}"
     ).strip()
-    place_id, launch_uri, label = parse_server_target(raw_link, default_pid)
-    cfg["active_launch_uri"] = launch_uri
-    cfg["active_label"] = label
+
+    raw_vng = raw_qt
+    if vng_pkgs:
+        vng_in = input(
+            f"{C_WHITE}Enter separate VIP/Server Link for VNG ({len(vng_pkgs)} tab) [Enter = use same link above]: {C_RESET}"
+        ).strip()
+        if vng_in:
+            raw_vng = vng_in
+
+    qt_place, qt_uri, qt_label = parse_server_target(raw_qt, default_pid, is_vng=False)
+    vng_place, vng_uri, vng_label = parse_server_target(raw_vng, default_pid, is_vng=True)
+
+    cfg["active_launch_uri"] = qt_uri
+    cfg["active_label"] = qt_label
+    cfg["active_vng_launch_uri"] = vng_uri
+    cfg["active_vng_label"] = vng_label
     atomic_write_json(CONFIG_PATH, cfg)
 
     new_map = {}
     for p in pkgs:
         uname, uid = extract_account_info(p)
+        vng = is_vng_package(p)
         new_map[p] = {
             "package": p,
+            "edition": "VNG" if vng else "QT",
             "username": uname,
             "user_id": uid,
-            "place_id": place_id,
-            "launch_uri": launch_uri,
-            "label": label
+            "place_id": vng_place if vng else qt_place,
+            "launch_uri": vng_uri if vng else qt_uri,
+            "label": vng_label if vng else qt_label
         }
     atomic_write_json(PACKAGES_PATH, new_map)
-    print(f"{C_GREEN}[✓] Auto-selected all {len(new_map)} Roblox package(s) -> {label}{C_RESET}")
+    if qt_pkgs:
+        print(f"{C_GREEN}[✓] QT ({len(qt_pkgs)} tab) -> {qt_label}{C_RESET}")
+    if vng_pkgs:
+        print(f"{C_GREEN}[✓] VNG ({len(vng_pkgs)} tab) -> {vng_label}{C_RESET}")
     input("Press Enter to return...")
     return new_map
 
@@ -4067,20 +3066,14 @@ def option_open_all_tabs(cfg, pkg_map):
         return
 
     if cfg.get("auto_deploy_lua", True):
-        d_cnt, rep, ok = verify_and_repair_autoexecute(pkgs, force_rewrite=True, web_custom_lua=cfg.get("web_custom_lua", ""))
+        d_cnt, rep, ok = verify_and_repair_autoexecute(pkgs, force_rewrite=True)
         print(f"{C_CYAN}[Autoexec] Imported {rep + ok} Lua file(s) into {d_cnt} folder(s).{C_RESET}")
 
-    tok = clean_discord_token(cfg.get("discord_token", ""))
     delay = max(5, int(cfg.get("stagger_delay_sec", 35)))
     default_pid = cfg.get("default_place_id", PS99_PLACE_ID)
     print(f"\n{C_CYAN}Opening {len(pkgs)} tab(s) with {delay}s stagger delay...{C_RESET}")
     for i, p in enumerate(pkgs, 1):
         relieve_system_memory()
-        if tok:
-            ok_hw, msg_hw = trigger_discord_hwid_reset(tok, cfg.get("discord_hwid_url", DEFAULT_DISCORD_HWID_URL))
-            print(f"  {C_CYAN}[HWID Eblans]{C_RESET} {msg_hw}")
-            if ok_hw:
-                time.sleep(1.0)
         uri = pkg_map.get(p, {}).get("launch_uri", f"roblox://placeId={default_pid}")
         print(f"  [{i}/{len(pkgs)}] Opening {C_GREEN}{p}{C_RESET} -> {uri}")
         ok = launch_roblox_package(p, uri, bypass=False, change_face_id=cfg.get("change_acc_face_id", False), noka_auth_wait=float(cfg.get("noka_auth_wait_sec", 4)))
@@ -4298,11 +3291,10 @@ def option_configuration(cfg):
             ("change_acc_face_id", "Change acc face id", bool),
             ("change_acc_captcha_lock", "Change acc captcha lock", bool),
             ("auto_block", "Auto block", bool),
-            ("auto_deploy_lua", "Auto-deploy 5-Module PS99 BXH Lua Suite", bool),
+            ("auto_deploy_lua", "Auto-deploy Headless RAM/CPU Lua", bool),
             ("mask_usernames", "Mask Usernames (***name)", bool),
-            ("auto_reset_hwid", "Auto Reset HWID Eblans on crash & rejoin", bool),
+            ("auto_reset_hwid", "Auto Reset HWID on rejoin/crash", bool),
             ("hwid_reset_cooldown_sec", "HWID Reset cooldown (sec)", int),
-            ("web_sync_interval_sec", "Web Panel sync interval (sec)", int),
         ]
         for idx, (k, label, _) in enumerate(items, 1):
             print(f"  {C_PURPLE}[{idx:2d}]{C_RESET} {label:<42}: {C_CYAN}{cfg.get(k)}{C_RESET}")
@@ -4327,24 +3319,25 @@ def option_configuration(cfg):
 
 
 def option_auto_reset_hwid(cfg):
+    """Option 15: Configure Discord Token, Luarmor Panel Message Link & Auto Reset HWID."""
     while True:
         clear_screen()
         print_header(cfg)
         tok = clean_discord_token(cfg.get("discord_token", ""))
         url = cfg.get("discord_hwid_url", DEFAULT_DISCORD_HWID_URL)
-        enabled = bool(cfg.get("auto_reset_hwid", True))
-        cd = int(cfg.get("hwid_reset_cooldown_sec", 8))
+        enabled = bool(cfg.get("auto_reset_hwid"))
+        cd = int(cfg.get("hwid_reset_cooldown_sec", 60))
 
-        print(f"\n{C_CYAN}🔑 Auto Reset HWID Key Eblans (Discord Panel){C_RESET}")
-        print(f"  Auto Reset on Vang Tab & Rejoin : {C_GREEN if enabled else C_RED}{'ENABLED' if enabled else 'DISABLED'}{C_RESET}")
-        print(f"  Discord Account Token           : {C_WHITE}{mask_token(tok)}{C_RESET}")
-        print(f"  Target Message Link             : {C_YELLOW}{url}{C_RESET}")
-        print(f"  Reset Cooldown (sec)            : {C_WHITE}{cd}s{C_RESET}\n")
+        print(f"\n{C_CYAN}🔑 Auto Reset HWID (Discord Luarmor Panel){C_RESET}")
+        print(f"  Auto Reset on Rejoin & Crash : {C_GREEN if enabled else C_RED}{'ENABLED' if enabled else 'DISABLED'}{C_RESET}")
+        print(f"  Discord Account Token        : {C_WHITE}{mask_token(tok)}{C_RESET}")
+        print(f"  Target Message Link          : {C_YELLOW}{url}{C_RESET}")
+        print(f"  Reset Cooldown (sec)         : {C_WHITE}{cd}s{C_RESET}\n")
 
         print(f"  {C_PURPLE}[1]{C_RESET} Nhap / Doi Discord Token (tu dong kiem tra & bat Auto Reset)")
         print(f"  {C_PURPLE}[2]{C_RESET} Bat / Tat Auto Reset HWID (hien tai: {'ON' if enabled else 'OFF'})")
         print(f"  {C_PURPLE}[3]{C_RESET} Doi link tin nhan Discord [Enter = giu mac dinh]")
-        print(f"  {C_PURPLE}[4]{C_RESET} Test bam nut Reset HWID Key Eblans ngay bay gio")
+        print(f"  {C_PURPLE}[4]{C_RESET} Test bam nut Reset HWID ngay bay gio")
         print(f"  {C_PURPLE}[5]{C_RESET} Xoa Discord Token")
         print(f"  {C_PURPLE}[0]{C_RESET} Quay lai Menu chinh")
 
@@ -4397,7 +3390,7 @@ def option_auto_reset_hwid(cfg):
                 print(f"{C_RED}[✗] Chua nhap Discord Token! Chon [1] de nhap truoc.{C_RESET}")
                 input("Press Enter...")
                 continue
-            print(f"{C_CYAN}Dang gui lenh bam nut Reset HWID Key Eblans...{C_RESET}")
+            print(f"{C_CYAN}Dang gui lenh bam nut Reset HWID...{C_RESET}")
             ok, msg = trigger_discord_hwid_reset(tok, url)
             print(f"{C_GREEN if ok else C_RED}[{'✓' if ok else '✗'}] {msg}{C_RESET}")
             input("Press Enter...")
@@ -4411,79 +3404,6 @@ def option_auto_reset_hwid(cfg):
     return cfg
 
 
-def option_web_panel_sync(cfg, pkg_map):
-    """Option 16: Configure Master API Key & Device Name for Xuantam Cloud Panel."""
-    while True:
-        clear_screen()
-        print_header(cfg)
-        w_url = cfg.get("web_panel_url", DEFAULT_WEB_PANEL_URL)
-        w_key = (cfg.get("web_api_key") or "").strip()
-        w_dev = get_effective_device_name(cfg)
-
-        print(f"\n{C_CYAN}🌐 Xuantam Cloud Panel Sync (BXH + Pets/Items){C_RESET}")
-        print(f"  Web Panel URL   : {C_YELLOW}{w_url}{C_RESET}")
-        print(f"  API Key Da Nhap : {C_GREEN if w_key else C_RED}{mask_token(w_key)}{C_RESET}")
-        print(f"  Ten Cloud May Ao: {C_WHITE}{w_dev}{C_RESET}\n")
-
-        print(f"  {C_PURPLE}[1]{C_RESET} Nhap API Key (copy tu web & tu dong bao danh Cloud len web)")
-        print(f"  {C_PURPLE}[2]{C_RESET} Dat ten may ao / Cloud (VD: Redfinger-1, Cloud-2)")
-        print(f"  {C_PURPLE}[3]{C_RESET} Doi URL Web Panel [Enter = {DEFAULT_WEB_PANEL_URL}]")
-        print(f"  {C_PURPLE}[4]{C_RESET} Test dong bo Cloud + BXH & Kho len Web ngay bay gio")
-        print(f"  {C_PURPLE}[5]{C_RESET} Xoa API Key (tat dong bo Web)")
-        print(f"  {C_PURPLE}[0]{C_RESET} Quay lai Menu chinh")
-
-        sel = input(f"\n{C_WHITE}Chon muc (0-5): {C_RESET}").strip()
-        if sel == "0" or sel == "":
-            break
-        elif sel == "1":
-            new_key = input(f"{C_WHITE}Dan API Key (xt_...): {C_RESET}").strip()
-            if not new_key:
-                print(f"{C_RED}[✗] API Key trong!{C_RESET}")
-                input("Press Enter...")
-                continue
-            cfg["web_api_key"] = new_key
-            if not (cfg.get("web_device_name") or "").strip():
-                cfg["web_device_name"] = get_effective_device_name(cfg)
-            atomic_write_json(CONFIG_PATH, cfg)
-            print(f"{C_CYAN}Dang xac thuc Key va bao danh Cloud '{cfg['web_device_name']}' len Web...{C_RESET}")
-            pkg_map, _, _ = sync_package_map(cfg, pkg_map, allow_auto_add=True)
-            ok, msg, _ = push_web_sync_once(cfg, pkg_map)
-            print(f"{C_GREEN if ok else C_RED}[{'✓' if ok else '✗'}] {msg}{C_RESET}")
-            input("Press Enter...")
-        elif sel == "2":
-            new_dev = input(f"{C_WHITE}Nhap ten Cloud / may ao (VD: Redfinger-1): {C_RESET}").strip()
-            if new_dev:
-                cfg["web_device_name"] = new_dev
-                atomic_write_json(CONFIG_PATH, cfg)
-                print(f"{C_GREEN}[✓] Da doi ten Cloud thanh: {new_dev}{C_RESET}")
-                if (cfg.get("web_api_key") or "").strip():
-                    push_web_sync_once(cfg, pkg_map)
-            time.sleep(0.7)
-        elif sel == "3":
-            new_url = input(f"{C_WHITE}Nhap URL Web [Enter = {DEFAULT_WEB_PANEL_URL}]: {C_RESET}").strip()
-            cfg["web_panel_url"] = (new_url or DEFAULT_WEB_PANEL_URL).rstrip("/")
-            atomic_write_json(CONFIG_PATH, cfg)
-            print(f"{C_GREEN}[✓] Da luu URL: {cfg['web_panel_url']}{C_RESET}")
-            time.sleep(0.7)
-        elif sel == "4":
-            if not w_key:
-                print(f"{C_RED}[✗] Chua nhap API Key! Chon [1] de nhap key truoc.{C_RESET}")
-                input("Press Enter...")
-                continue
-            print(f"{C_CYAN}Dang day du lieu Cloud + BXH & Pets/Items len {w_url}...{C_RESET}")
-            pkg_map, _, _ = sync_package_map(cfg, pkg_map, allow_auto_add=True)
-            ok, msg, _ = push_web_sync_once(cfg, pkg_map)
-            print(f"{C_GREEN if ok else C_RED}[{'✓' if ok else '✗'}] {msg}{C_RESET}")
-            input("Press Enter...")
-        elif sel == "5":
-            cfg["web_api_key"] = ""
-            atomic_write_json(CONFIG_PATH, cfg)
-            print(f"{C_YELLOW}[✓] Da xoa API Key.{C_RESET}")
-            time.sleep(0.7)
-
-    return cfg
-
-
 # ==============================================================================
 # MAIN LOOP
 # ==============================================================================
@@ -4492,7 +3412,7 @@ def _background_boot_tasks(cfg, initial_pkgs):
         if is_root():
             protect_termux_from_oom()
         if cfg.get("auto_deploy_lua", True):
-            verify_and_repair_autoexecute(initial_pkgs, force_rewrite=False, web_custom_lua=cfg.get("web_custom_lua", ""))
+            verify_and_repair_autoexecute(initial_pkgs, force_rewrite=False)
     except Exception:
         pass
 
@@ -4501,7 +3421,7 @@ def main():
     install_tty_guard()
     ensure_system_path()
     ensure_dirs()
-    sys.stdout.write(f"{C_CYAN}[*] Loading XUANTAM REJOIN v4.7...{C_RESET}\n")
+    sys.stdout.write(f"{C_CYAN}[*] Loading XUANTAM REJOIN...{C_RESET}\n")
     sys.stdout.flush()
 
     if not is_root():
@@ -4558,8 +3478,6 @@ def main():
             break
         elif choice == "15":
             cfg = option_auto_reset_hwid(cfg)
-        elif choice == "16":
-            cfg = option_web_panel_sync(cfg, pkg_map)
 
 
 if __name__ == "__main__":
