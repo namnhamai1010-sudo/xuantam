@@ -2,15 +2,16 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  XUANTAM REJOIN v5.4 - Multi-Account Roblox Auto-Rejoin + Web Cloud Sync
+  XUANTAM REJOIN v5.5 - Multi-Account Roblox Auto-Rejoin + Web Cloud Sync
   Platform   : Android / Redfinger Cloud Phone (Termux + Root)
   Default    : Pet Simulator 99 (Place ID: 8737899170)
   Features   :
+    - Interactive Setup Menu FIRST (Never auto-launches tabs before setup)
     - Noka Premium, Clone APK, Global (QT) & VNG Detection + Auto-Purge Deleted
     - Anti-Crash Multi-Tab Stagger Launch + LMKD OOM Shield (~0.13% CPU)
     - Self-Healing Autoexecute Bridge (Full Inventory + Asset IDs + Personal Rank)
-    - Option 15: Discord Luarmor Auto Reset HWID
-    - Option 16: Web Cloud Sync via API Key (Tracks, Pets/Items, Devices/Tabs, Rank)
+    - Option 4: Web Cloud Sync via API Key (Tracks, Pets/Items, Devices/Tabs, Rank)
+    - Option 5: Discord Luarmor Auto Reset HWID (Auto Key)
 ================================================================================
 """
 
@@ -23,7 +24,6 @@ import glob
 import uuid
 import base64
 import shutil
-import signal
 import random
 import sqlite3
 import zipfile
@@ -49,7 +49,7 @@ except Exception:
 # CONSTANTS & DEFAULT CONFIGURATION (PET SIMULATOR 99 PRE-SET)
 # ==============================================================================
 APP_TITLE = "XUANTAM"
-APP_VERSION = "v5.4"
+APP_VERSION = "v5.5"
 PS99_PLACE_ID = "8737899170"
 PS99_UNIVERSE_ID = 3317771874
 
@@ -99,9 +99,8 @@ DEFAULT_CONFIG = {
     "discord_token": "",
     "discord_hwid_url": DEFAULT_DISCORD_HWID_URL,
     "hwid_reset_cooldown_sec": 60,
-    # Option 16: Web Cloud Sync (Linked via API Key)
     "web_sync_enabled": False,
-    "web_panel_url": "http://127.0.0.1:5000",
+    "web_panel_url": "",
     "web_api_key": "",
     "device_name": "",
     "web_sync_interval_sec": 12,
@@ -132,8 +131,8 @@ ASCII_BANNER = f"""{C_BOLD}{C_BLUE}
 # ==============================================================================
 # EMBEDDED LUA AUTOEXECUTE SUITE (FULL INVENTORY + PERSONAL RANK + HEARTBEAT)
 # ==============================================================================
-LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.4: Full PS99 Inventory + Personal Leaderboard + Heartbeat Bridge
-local BRIDGE_VER = 22
+LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.5: Full PS99 Inventory + Personal Leaderboard + Heartbeat Bridge
+local BRIDGE_VER = 23
 if getgenv and getgenv().__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then
     getgenv().__XUANTAM_CONSOLE_BRIDGE = true
@@ -210,7 +209,7 @@ task.spawn(function()
     end
 
     -- ==========================================================================
-    -- PS99 PERSONAL LEADERBOARD SCANNER + RIGHT HUD (USER'S EXACT LOGIC)
+    -- PS99 PERSONAL LEADERBOARD SCANNER + RIGHT HUD
     -- ==========================================================================
     local env = (type(getgenv) == "function" and getgenv()) or _G
     local userCfg = type(env.LeaderboardConfig) == "table" and env.LeaderboardConfig or {}
@@ -620,7 +619,6 @@ task.spawn(function()
         return primary, exportList
     end
 
-    -- Right-side HUD for Personal Leaderboard
     local function CreateRightHud()
         if tonumber(game.GameId) ~= 3317771874 then return end
         local guiParent = nil
@@ -808,7 +806,6 @@ task.spawn(function()
         local inv = saveData.Inventory
         local nowTs = os.time()
 
-        -- Gems
         local gems = 0
         if CurrencyCmds and type(CurrencyCmds.Get) == "function" then
             local okG, gVal = pcall(CurrencyCmds.Get, "Diamonds")
@@ -823,16 +820,13 @@ task.spawn(function()
             end
         end
 
-        -- Eggs Hatched
         local eggsHatched = tonumber(saveData.EggsHatched or saveData.TotalEggsHatched) or 0
         local gemPerMin = ComputePerMin(gemHistory, gems, nowTs)
         local eggPerMin = ComputePerMin(eggHistory, eggsHatched, nowTs)
 
-        -- Rank & Rebirth
         local rankVal = math.floor(tonumber(saveData.Rank) or 0)
         local rebirthVal = math.floor(tonumber(saveData.Rebirths) or 0)
 
-        -- Zone
         local zoneNum = 0
         local zoneName = "-"
         if ZoneCmds and type(ZoneCmds.GetMaxOwnedZone) == "function" then
@@ -847,7 +841,6 @@ task.spawn(function()
             end
         end
 
-        -- Equipped Pets
         local equippedCnt = 0
         if type(saveData.EquippedPets) == "table" then
             for _ in pairs(saveData.EquippedPets) do equippedCnt = equippedCnt + 1 end
@@ -858,7 +851,6 @@ task.spawn(function()
             if okM and type(mVal) == "number" then maxEquipped = math.floor(mVal) end
         end
 
-        -- Scan ALL Inventory Categories & Aggregate Stacks
         local aggMap = {}
         local hugeCnt = 0
         local titanicCnt = 0
@@ -1080,7 +1072,7 @@ task.spawn(function()
 end)
 """
 
-LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v5.4: High-Contrast Account Name Overlay
+LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v5.5: High-Contrast Account Name Overlay
 if getgenv and getgenv().__XUANTAM_TAB_OVERLAY then return end
 if getgenv then getgenv().__XUANTAM_TAB_OVERLAY = true end
 
@@ -1124,7 +1116,7 @@ task.spawn(function()
 end)
 """
 
-# Note: Headless script intentionally omitted so user's existing headless setup is untouched
+# Headless script intentionally excluded so user's existing headless setup remains intact
 LUA_SCRIPTS_MAP = {
     "xuantam_console_bridge.lua": LUA_CONSOLE_BRIDGE,
     "xuantam_tabname.lua": LUA_TABNAME,
@@ -1193,7 +1185,7 @@ def generic_http_json(method, url, headers, payload=None, timeout=12):
 
 
 # ==============================================================================
-# DISCORD LUARMOR AUTO RESET HWID ENGINE (OPTION 15)
+# DISCORD LUARMOR AUTO RESET HWID ENGINE
 # ==============================================================================
 DISCORD_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1234,7 +1226,7 @@ def clean_discord_token(raw_token):
 def mask_token(tok):
     t = clean_discord_token(tok)
     if not t:
-        return "Not Set"
+        return "Chưa nhập"
     if len(t) <= 12:
         return "***" + t[-3:]
     return t[:6] + "..." + t[-4:]
@@ -1273,7 +1265,7 @@ def _discord_http_json(method, url, token, payload=None, referer_url="https://di
 def validate_discord_token(token):
     tok = clean_discord_token(token)
     if not tok:
-        return False, "Empty token"
+        return False, "Token trống"
     code, data, err = _discord_http_json("GET", "https://discord.com/api/v9/users/@me", tok)
     if code == 200 and isinstance(data, dict) and data.get("id"):
         uname = data.get("username", "unknown")
@@ -1307,18 +1299,18 @@ def find_reset_hwid_button(message_obj):
 def trigger_discord_hwid_reset(token, message_url):
     tok = clean_discord_token(token)
     if not tok:
-        return False, "Discord token not set (configure in Menu 15)."
+        return False, "Chưa nhập Discord token."
 
     guild_id, channel_id, message_id = parse_discord_message_url(message_url)
     if not channel_id or not message_id:
-        return False, f"Invalid Discord message URL: {message_url}"
+        return False, f"Link tin nhắn Discord không hợp lệ: {message_url}"
 
     referer = f"https://discord.com/channels/{guild_id}/{channel_id}"
     fetch_url = f"https://discord.com/api/v9/channels/{channel_id}/messages?around={message_id}&limit=5"
     code, msgs, err = _discord_http_json("GET", fetch_url, tok, referer_url=referer)
     if code != 200 or not isinstance(msgs, list):
         detail = msgs.get("message", err) if isinstance(msgs, dict) else err
-        return False, f"Fetch message failed (HTTP {code}: {detail})"
+        return False, f"Lỗi lấy tin nhắn (HTTP {code}: {detail})"
 
     target_msg = None
     for m in msgs:
@@ -1326,7 +1318,7 @@ def trigger_discord_hwid_reset(token, message_url):
             target_msg = m
             break
     if not target_msg:
-        return False, f"Message {message_id} not found in channel {channel_id}."
+        return False, f"Không tìm thấy tin nhắn {message_id} trong kênh {channel_id}."
 
     app_id = str(
         target_msg.get("application_id")
@@ -1334,11 +1326,11 @@ def trigger_discord_hwid_reset(token, message_url):
         or ""
     )
     if not app_id:
-        return False, "Could not resolve application_id from target message."
+        return False, "Không xác định được application_id của bot."
 
     custom_id, btn_label = find_reset_hwid_button(target_msg)
     if not custom_id:
-        return False, f"No 'Reset HWID' button found on message {message_id}."
+        return False, f"Không tìm thấy nút 'Reset HWID' trên tin nhắn {message_id}."
 
     nonce = str(((int(time.time() * 1000) - 1420070400000) << 22) | random.randint(0, 0x3FFFFF))
     payload = {
@@ -1363,17 +1355,15 @@ def trigger_discord_hwid_reset(token, message_url):
         referer_url=referer,
     )
     if post_code in (200, 204):
-        return True, f"Clicked '{btn_label}' OK (HTTP {post_code})"
+        return True, f"Đã bấm '{btn_label}' OK (HTTP {post_code})"
     if post_code == 429 and isinstance(post_data, dict):
         wait_s = post_data.get("retry_after", "?")
-        return False, f"Discord rate-limited (429), retry after {wait_s}s"
+        return False, f"Discord giới hạn tốc độ (429), đợi {wait_s}s"
     detail = post_data.get("message", post_err) if isinstance(post_data, dict) else post_err
-    return False, f"Interaction failed (HTTP {post_code}: {detail})"
+    return False, f"Bấm nút thất bại (HTTP {post_code}: {detail})"
 
 
 class HwidResetWorker:
-    """Non-blocking background worker so Discord HWID resets never stall the monitor loop."""
-
     def __init__(self, cfg, log_cb):
         self.cfg = cfg
         self.log_cb = log_cb
@@ -1519,7 +1509,6 @@ def load_json(path, default):
 
 
 class _CRLFStreamWrapper:
-    """Ensures every newline written to a TTY emits \r\n even if Android su clears ONLCR."""
     def __init__(self, stream):
         self._stream = stream
 
@@ -1968,7 +1957,7 @@ def read_all_telemetry(known_pkgs=None):
 
 
 # ==============================================================================
-# WEB CLOUD SYNC ENGINE (OPTION 16 - TIGHTLY LINKED WITH WEB PANEL VIA API KEY)
+# WEB CLOUD SYNC ENGINE (API KEY LINKED WITH WEB PANEL)
 # ==============================================================================
 def normalize_web_url(raw_url):
     u = (raw_url or "").strip().rstrip("/")
@@ -2004,20 +1993,22 @@ def ping_web_panel(web_url, api_key):
 
 
 class WebCloudSyncWorker:
-    """Background sync worker pushing tabs, full inventory & personal rank to the web panel."""
-
     def __init__(self, cfg, sys_mon, get_snapshot_cb, log_cb):
         self.cfg = cfg
         self.sys_mon = sys_mon
         self.get_snapshot_cb = get_snapshot_cb
         self.log_cb = log_cb
         self._running = True
+        self._active = False
         self.last_sync_ok = False
         self.last_sync_ts = 0.0
         self.last_sync_msg = "Chưa đồng bộ"
         self.last_synced_accs = 0
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
+
+    def set_active(self, active):
+        self._active = bool(active)
 
     def stop(self):
         self._running = False
@@ -2069,10 +2060,10 @@ class WebCloudSyncWorker:
         return False, self.last_sync_msg
 
     def _loop(self):
-        time.sleep(3.0)
+        time.sleep(2.0)
         while self._running:
             interval = max(6, int(self.cfg.get("web_sync_interval_sec", 12)))
-            if self.cfg.get("web_sync_enabled") and (self.cfg.get("web_api_key") or "").strip():
+            if self._active and self.cfg.get("web_sync_enabled") and (self.cfg.get("web_api_key") or "").strip():
                 try:
                     self.push_now()
                 except Exception as e:
@@ -2266,7 +2257,6 @@ def _apk_has_roblox_engine(apk_or_dir):
                 if not found_in_zip and "AndroidManifest.xml" in names:
                     raw_m = zf.read("AndroidManifest.xml")[:262144]
                     if any(sig in raw_m for sig in _ROBLOX_MANIFEST_SIGS):
-                        # Exclude Noka installer app itself (has no libroblox.so)
                         if b"com.noka" not in raw_m and "com.noka".encode("utf-16le") not in raw_m:
                             found_in_zip = True
 
@@ -2280,7 +2270,6 @@ def _apk_has_roblox_engine(apk_or_dir):
 
 
 def discover_roblox_packages():
-    """Detects all installed Roblox QT, VNG, Delta, and Noka Premium clone packages."""
     candidates = {}
     xml_paths = _read_packages_xml_codepaths()
     app_dirs = _index_data_app_dirs()
@@ -2321,7 +2310,6 @@ def discover_roblox_packages():
         if not pkg or pkg.startswith(SYSTEM_PKG_PREFIXES):
             continue
         low = pkg.lower()
-        # Skip Noka installer itself
         if low in ("com.noka", "com.noka.app", "com.noka.installer", "com.nokapremium"):
             continue
 
@@ -2352,7 +2340,6 @@ def discover_roblox_packages():
 
 
 def get_running_roblox_processes(known_pkgs):
-    """Returns dict {pkg: (pid, ram_mb)} by scanning /proc directly."""
     running = {}
     pkg_set = set(known_pkgs or [])
     if not pkg_set:
@@ -2383,13 +2370,11 @@ def get_running_roblox_processes(known_pkgs):
 
 
 def extract_account_info_from_pkg(pkg):
-    """Reads user_id, username, and .ROBLOSECURITY cookie from a Roblox package's local storage."""
     ddir = get_pkg_data_dir(pkg)
     uid = ""
     uname = ""
     cookie = ""
 
-    # 1. Scan shared_prefs XMLs for userId & username
     for sp in glob.glob(f"{ddir}/shared_prefs/*.xml"):
         try:
             with open(sp, "r", encoding="utf-8", errors="ignore") as f:
@@ -2407,7 +2392,6 @@ def extract_account_info_from_pkg(pkg):
         except Exception:
             continue
 
-    # 2. Scan WebView SQLite Cookies DB for .ROBLOSECURITY
     for db_rel in ("app_webview/Default/Cookies", "app_webview/Cookies"):
         db_path = f"{ddir}/{db_rel}"
         if not os.path.isfile(db_path):
@@ -2439,7 +2423,6 @@ def extract_account_info_from_pkg(pkg):
         if cookie:
             break
 
-    # 3. Scan appStorage JSON files if still missing uid/uname
     if not uid or not uname:
         for app_st in glob.glob(f"{ddir}/files/appData/LocalStorage/appStorage.json"):
             try:
@@ -2457,7 +2440,6 @@ def extract_account_info_from_pkg(pkg):
 
 
 def inject_cookie_into_pkg(pkg, cookie_str):
-    """Injects a .ROBLOSECURITY cookie into a package's WebView Cookies SQLite DB."""
     ddir = get_pkg_data_dir(pkg)
     ck = cookie_str.strip()
     if not ck:
@@ -2490,7 +2472,6 @@ def inject_cookie_into_pkg(pkg, cookie_str):
 
 
 def parse_vip_or_place_input(raw_input):
-    """Parses Place ID, VIP private server link, or share link into a valid roblox:// URI."""
     s = (raw_input or "").strip()
     if not s:
         return f"roblox://placeId={PS99_PLACE_ID}", f"Pet Sim 99 ({PS99_PLACE_ID})"
@@ -2517,11 +2498,9 @@ def parse_vip_or_place_input(raw_input):
 
 
 def launch_roblox_package(pkg, uri, noka_wait_sec=4):
-    """Launches a Roblox QT/VNG/Noka package reliably without duplicate intent flooding."""
     user_id = get_pkg_user_id(pkg)
     low = pkg.lower()
 
-    # For Noka clones, open main launcher first so Noka verifies device HWID before deep-link
     if "noka" in low and noka_wait_sec > 0:
         run_cmd(["monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=6)
         time.sleep(min(8, max(2, int(noka_wait_sec))))
@@ -2537,7 +2516,6 @@ def launch_roblox_package(pkg, uri, noka_wait_sec=4):
     if rc != 0:
         run_cmd(["monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=6)
 
-    # Poll /proc up to 8s to confirm process started (prevents duplicate intent floods)
     for _ in range(8):
         time.sleep(1.0)
         procs = get_running_roblox_processes([pkg])
@@ -2552,7 +2530,7 @@ def stop_roblox_package(pkg):
 
 
 # ==============================================================================
-# MAIN ENGINE & INTERACTIVE TERMINAL UI
+# MAIN ENGINE & INTERACTIVE TERMINAL UI (MENU-FIRST DESIGN)
 # ==============================================================================
 class XuantamRejoinManager:
     def __init__(self):
@@ -2564,11 +2542,11 @@ class XuantamRejoinManager:
         self._state_lock = threading.Lock()
         self._latest_snapshot = {"tabs": [], "accounts": {}}
 
-        self.tab_runtime = {}  # pkg -> runtime tracking dict
+        self.tab_runtime = {}
         self.last_launch_global = 0.0
         self.last_sync_at = 0.0
         self.last_audit_at = 0.0
-        self.running = True
+        self.monitoring_active = False
 
         self.hwid_worker = HwidResetWorker(self.cfg, self.add_log)
         self.web_worker = WebCloudSyncWorker(
@@ -2598,14 +2576,12 @@ class XuantamRejoinManager:
         stored_map = self.pkg_store.setdefault("packages", {})
 
         if self.cfg.get("auto_sync_packages", True) or initial:
-            # Remove uninstalled/deleted APKs so stale packages never block other tabs
             for old_pkg in list(stored_map.keys()):
                 if old_pkg not in installed:
                     del stored_map[old_pkg]
                     self.tab_runtime.pop(old_pkg, None)
                     self.add_log(f"Đã gỡ package đã xóa: {old_pkg}")
 
-            # Add newly discovered packages
             for pkg in installed:
                 if pkg not in stored_map:
                     ed = "VNG" if is_vng_package(pkg) else "QT"
@@ -2651,6 +2627,76 @@ class XuantamRejoinManager:
             pass
         return False
 
+    def collect_passive_snapshot(self):
+        """Reads running tabs & Lua bridge data without launching or stopping any apps."""
+        stored_map = self.pkg_store.get("packages", {})
+        all_pkgs = list(stored_map.keys())
+        running_procs = get_running_roblox_processes(all_pkgs)
+        hb_by_uid, hb_by_user = read_all_heartbeats(known_pkgs=all_pkgs)
+        tel_by_uid, tel_by_user = read_all_telemetry(known_pkgs=all_pkgs)
+
+        snapshot_tabs = []
+        snapshot_accounts = {}
+
+        for pkg, info in stored_map.items():
+            ed = info.get("edition", "QT")
+            uid = str(info.get("user_id") or "")
+            uname = str(info.get("username") or "Unknown")
+            hb = hb_by_uid.get(uid) or hb_by_user.get(uname.lower())
+            tel = tel_by_uid.get(uid) or tel_by_user.get(uname.lower())
+            if hb:
+                if hb.get("user_id"):
+                    uid = str(hb["user_id"])
+                    info["user_id"] = uid
+                if hb.get("username"):
+                    uname = str(hb["username"])
+                    info["username"] = uname
+            is_run = pkg in running_procs
+            ram_mb = running_procs[pkg][1] if is_run else 0
+            fps = int(hb.get("fps") or 0) if hb else 0
+            ping_ms = int(hb.get("ping_ms") or 0) if hb else 0
+            w_ready = bool(hb.get("world_ready")) if hb else False
+
+            snapshot_tabs.append({
+                "package": pkg,
+                "edition": ed,
+                "username": uname,
+                "user_id": uid,
+                "status": "Joined" if w_ready else ("Running" if is_run else "Idle"),
+                "running": is_run,
+                "fps": fps,
+                "ping_ms": ping_ms,
+                "ram_mb": ram_mb,
+                "world_ready": w_ready,
+            })
+            acc_key = uid if uid else pkg
+            if tel or hb or is_run:
+                snapshot_accounts[acc_key] = {
+                    "heartbeat": hb or {
+                        "user_id": acc_key,
+                        "username": uname,
+                        "fps": fps,
+                        "ping_ms": ping_ms,
+                        "ram_mb": ram_mb,
+                    },
+                    "tab_info": {
+                        "package": pkg,
+                        "edition": ed,
+                        "username": uname,
+                        "ram_mb": ram_mb,
+                    },
+                    "telemetry": tel or {
+                        "user_id": acc_key,
+                        "username": uname,
+                    },
+                }
+
+        with self._state_lock:
+            self._latest_snapshot = {
+                "tabs": snapshot_tabs,
+                "accounts": snapshot_accounts,
+            }
+
     def monitor_tick(self):
         now = time.time()
         self.sys_mon.get_cpu_ram()
@@ -2674,7 +2720,6 @@ class XuantamRejoinManager:
         hb_by_uid, hb_by_user = read_all_heartbeats(known_pkgs=all_pkgs)
         tel_by_uid, tel_by_user = read_all_telemetry(known_pkgs=all_pkgs)
 
-        # Check if any tab is currently booting (Boot-Settle Gate for 10-tab stability)
         any_booting = False
         boot_settle_sec = int(self.cfg.get("boot_settle_sec", 50))
         for pkg, info in stored_map.items():
@@ -2708,7 +2753,6 @@ class XuantamRejoinManager:
             uid = str(info.get("user_id") or "")
             uname = str(info.get("username") or "Unknown")
 
-            # Match heartbeat & telemetry
             hb = hb_by_uid.get(uid) or hb_by_user.get(uname.lower())
             tel = tel_by_uid.get(uid) or tel_by_user.get(uname.lower())
 
@@ -2739,7 +2783,6 @@ class XuantamRejoinManager:
                 elapsed_boot = now - rt.get("launched_at", 0)
                 hb_age = now - rt.get("last_hb_ts", 0) if rt.get("last_hb_ts", 0) > 0 else 9999
 
-                # Check disconnect ErrorPrompt from Lua bridge
                 if hb and hb.get("error_prompt") and hb_age < 30:
                     err_c = hb.get("error_code") or "ERR"
                     rt["status"] = f"Disconnected ({err_c})"
@@ -2762,7 +2805,6 @@ class XuantamRejoinManager:
                 else:
                     rt["status"] = "Loading"
             else:
-                # Process is not running -> needs launch if cooldown & stagger allow
                 if rt.get("launched_at", 0) > 0 and (now - rt["launched_at"]) > 15 and rt.get("cooldown_until", 0) < now:
                     rt["crashes"] += 1
                     rt["cooldown_until"] = now + int(self.cfg.get("crash_cooldown_sec", 18))
@@ -2784,7 +2826,6 @@ class XuantamRejoinManager:
                     rem = int(self.cfg.get("stagger_delay_sec", 35) - (now - self.last_launch_global))
                     rt["status"] = f"Queue ({rem}s)"
                 else:
-                    # Check auto-block or cookie rotation
                     blocked_list = set(self.cfg.get("blocked_accounts") or [])
                     if (self.cfg.get("auto_block") and uname in blocked_list) or self.cfg.get("change_accounts") or self.cfg.get("change_accounts_custom"):
                         self.rotate_account_from_pool(pkg)
@@ -2799,7 +2840,6 @@ class XuantamRejoinManager:
                     launch_roblox_package(pkg, uri, noka_wait_sec=self.cfg.get("noka_auth_wait_sec", 4))
                     rt["status"] = "Booting"
 
-            # Build snapshot entry for Web Cloud Sync
             tab_entry = {
                 "package": pkg,
                 "edition": ed,
@@ -2842,19 +2882,21 @@ class XuantamRejoinManager:
                 "accounts": snapshot_accounts,
             }
 
-    def render_dashboard(self):
+    # --------------------------------------------------------------------------
+    # RUNNING DASHBOARD (ONLY SHOWN AFTER USER PRESSES 1 TO START)
+    # --------------------------------------------------------------------------
+    def render_running_dashboard(self):
         clear_screen()
         cols = get_term_cols()
         cpu, ram = self.sys_mon.get_cpu_ram()
         sys_ram = self.sys_mon.sys_ram_pct
 
         print(ASCII_BANNER)
-        print(f"{C_BOLD}{C_CYAN}  {APP_TITLE} REJOIN {APP_VERSION}{C_RESET} | {C_WHITE}Target: {self.cfg.get('active_label')}{C_RESET}")
+        print(f"{C_BOLD}{C_CYAN}  {APP_TITLE} REJOIN {APP_VERSION}{C_RESET} | {C_GREEN}● ĐANG CHẠY{C_RESET} | {C_WHITE}{self.cfg.get('active_label')}{C_RESET}")
         print(f"{C_DIM}  CPU: {cpu:.2f}% | Tool RAM: {ram:.1f}% | Sys RAM: {sys_ram:.1f}% | Root: {'YES' if is_root() else 'NO'}{C_RESET}")
 
-        # Web Sync & HWID Status Line
         web_on = self.cfg.get("web_sync_enabled") and bool((self.cfg.get("web_api_key") or "").strip())
-        web_tag = f"{C_GREEN}ON ({self.web_worker.last_sync_msg}){C_RESET}" if web_on else f"{C_YELLOW}OFF (Nhấn M -> 16){C_RESET}"
+        web_tag = f"{C_GREEN}ON ({self.web_worker.last_sync_msg}){C_RESET}" if web_on else f"{C_DIM}OFF{C_RESET}"
         hwid_tag = f"{C_GREEN}ON{C_RESET}" if self.cfg.get("auto_reset_hwid") else f"{C_DIM}OFF{C_RESET}"
         print(f"  Web Cloud Sync: {web_tag} | Auto Reset HWID: {hwid_tag}")
         print(f"{C_BLUE}{'─' * min(cols, 68)}{C_RESET}")
@@ -2880,26 +2922,70 @@ class XuantamRejoinManager:
             for lg in self.logs[-5:]:
                 print(f"{C_DIM}  {lg}{C_RESET}")
             print(f"{C_BLUE}{'─' * min(cols, 68)}{C_RESET}")
-        print(f"{C_BOLD}{C_CYAN}  [M] Mở Menu Cài Đặt (API Key Web, Link VIP, HWID, Quản lý Tab) | [Q] Thoát{C_RESET}")
+        print(f"{C_BOLD}{C_YELLOW}  [M + Enter] Tạm dừng & Quay lại Menu Cài Đặt | [Q + Enter] Thoát{C_RESET}")
 
+    def run_monitor_loop(self):
+        self.monitoring_active = True
+        self.web_worker.set_active(True)
+        cmd_queue = []
+
+        def _stdin_reader():
+            while self.monitoring_active:
+                try:
+                    line = sys.stdin.readline()
+                    if line:
+                        cmd_queue.append(line.strip().lower())
+                except Exception:
+                    time.sleep(0.5)
+
+        t_in = threading.Thread(target=_stdin_reader, daemon=True)
+        t_in.start()
+
+        try:
+            while self.monitoring_active:
+                self.monitor_tick()
+                self.render_running_dashboard()
+
+                sleep_steps = max(1, int(self.cfg.get("loop_interval_sec", 5)))
+                for _ in range(sleep_steps * 2):
+                    if cmd_queue:
+                        cmd = cmd_queue.pop(0)
+                        if cmd == "m":
+                            self.monitoring_active = False
+                            self.web_worker.set_active(False)
+                            return "menu"
+                        elif cmd == "q":
+                            self.monitoring_active = False
+                            self.web_worker.set_active(False)
+                            return "quit"
+                    time.sleep(0.5)
+        except KeyboardInterrupt:
+            self.monitoring_active = False
+            self.web_worker.set_active(False)
+            return "menu"
+        return "menu"
+
+    # --------------------------------------------------------------------------
+    # INTERACTIVE CONFIGURATION SUB-MENUS
+    # --------------------------------------------------------------------------
     def handle_web_sync_menu(self):
         while True:
             clear_screen()
             def_dev, _, _ = get_device_identity()
             cur_dev = (self.cfg.get("device_name") or "").strip() or def_dev
-            cur_url = normalize_web_url(self.cfg.get("web_panel_url", "")) or "Chưa đặt"
+            cur_url = normalize_web_url(self.cfg.get("web_panel_url", "")) or "Chưa nhập"
             cur_key = (self.cfg.get("web_api_key") or "").strip()
             masked_key = (cur_key[:8] + "..." + cur_key[-4:]) if len(cur_key) > 12 else (cur_key or "Chưa nhập")
             enabled = bool(self.cfg.get("web_sync_enabled"))
 
-            print(f"{C_BOLD}{C_CYAN}=== CÀI ĐẶT WEB CLOUD SYNC (LIÊN KẾT API KEY) ==={C_RESET}")
+            print(f"{C_BOLD}{C_CYAN}=== CÀI ĐẶT WEB CLOUD SYNC (API KEY) ==={C_RESET}")
             print(f"  1. Trạng thái đồng bộ : {C_GREEN + 'ĐANG BẬT (ON)' if enabled else C_RED + 'ĐANG TẮT (OFF)'}{C_RESET}")
             print(f"  2. Nhập API Key Web   : {C_CYAN}{masked_key}{C_RESET}")
             print(f"  3. Nhập Link Web      : {C_WHITE}{cur_url}{C_RESET}")
             print(f"  4. Đặt tên thiết bị   : {C_WHITE}{cur_dev}{C_RESET}")
             print(f"  5. Chu kỳ đồng bộ     : {C_WHITE}{self.cfg.get('web_sync_interval_sec', 12)} giây{C_RESET}")
             print(f"  6. {C_GREEN}Test kết nối & Đồng bộ ngay lập tức{C_RESET}")
-            print(f"  0. Quay lại")
+            print(f"  0. Quay lại Menu chính")
             print(f"{C_DIM}  Trạng thái gần nhất: {self.web_worker.last_sync_msg}{C_RESET}")
 
             ch = input(f"\n{C_BOLD}Chọn mục (0-6): {C_RESET}").strip()
@@ -2915,14 +3001,14 @@ class XuantamRejoinManager:
                     self.cfg["web_sync_enabled"] = True
                     self.save_all()
                     print(f"{C_GREEN}✓ Đã lưu API Key và tự bật Web Sync!{C_RESET}")
-                    time.sleep(1.0)
+                    time.sleep(0.8)
             elif ch == "3":
-                new_u = input("Nhập Link Web (vd: https://nxuantam.pythonanywhere.com hoặc http://IP:5000): ").strip()
+                new_u = input("Nhập Link Web (vd: https://nxuantam.pythonanywhere.com): ").strip()
                 if new_u:
                     self.cfg["web_panel_url"] = normalize_web_url(new_u)
                     self.save_all()
                     print(f"{C_GREEN}✓ Đã lưu Link Web: {self.cfg['web_panel_url']}{C_RESET}")
-                    time.sleep(1.0)
+                    time.sleep(0.8)
             elif ch == "4":
                 new_d = input("Nhập tên máy (vd: Redfinger-1): ").strip()
                 if new_d:
@@ -2938,7 +3024,7 @@ class XuantamRejoinManager:
                 ok_p, msg_p = ping_web_panel(self.cfg.get("web_panel_url", ""), self.cfg.get("web_api_key", ""))
                 print(f"  Ping: {C_GREEN if ok_p else C_RED}{msg_p}{C_RESET}")
                 if ok_p:
-                    self.monitor_tick()
+                    self.collect_passive_snapshot()
                     ok_s, msg_s = self.web_worker.push_now()
                     print(f"  Sync: {C_GREEN if ok_s else C_RED}{msg_s}{C_RESET}")
                 input("\nNhấn Enter để tiếp tục...")
@@ -2949,12 +3035,12 @@ class XuantamRejoinManager:
             en = bool(self.cfg.get("auto_reset_hwid"))
             tok = mask_token(self.cfg.get("discord_token", ""))
             url = self.cfg.get("discord_hwid_url", DEFAULT_DISCORD_HWID_URL)
-            print(f"{C_BOLD}{C_CYAN}=== MỤC 15: DISCORD AUTO RESET HWID ==={C_RESET}")
+            print(f"{C_BOLD}{C_CYAN}=== DISCORD AUTO RESET HWID / AUTO KEY ==={C_RESET}")
             print(f"  1. Tự động Reset HWID : {C_GREEN + 'ON' if en else C_RED + 'OFF'}{C_RESET}")
             print(f"  2. Nhập Discord Token : {C_WHITE}{tok}{C_RESET}")
-            print(f"  3. Link Tin Nhắn HWID : {C_DIM}{url[:48]}...{C_RESET}")
+            print(f"  3. Link Tin Nhắn HWID : {C_DIM}{url[:50]}...{C_RESET}")
             print(f"  4. Test Token & Bấm Reset HWID ngay")
-            print(f"  0. Quay lại")
+            print(f"  0. Quay lại Menu chính")
             ch = input(f"\n{C_BOLD}Chọn (0-4): {C_RESET}").strip()
             if ch == "0":
                 break
@@ -2979,33 +3065,160 @@ class XuantamRejoinManager:
                     print(f"  Reset: {C_GREEN if ok_r else C_RED}{msg_r}{C_RESET}")
                 input("\nNhấn Enter để tiếp tục...")
 
-    def open_settings_menu(self):
+    def handle_packages_menu(self):
         while True:
             clear_screen()
-            print(f"{C_BOLD}{C_CYAN}================ MENU CÀI ĐẶT XUANTAM ================ {C_RESET}")
-            print(f"  1. Cài đặt Place ID / Link VIP Server (Bản Quốc Tế QT)")
-            print(f"  2. Cài đặt Link VIP Server riêng cho bản VNG")
-            print(f"  3. Quét lại danh sách app Roblox / Noka Clone")
-            print(f"  4. Cài lại file Autoexecute (Bridge Kho Pet/Item + Rank BXH)")
-            print(f"  5. Bật/Tắt ẩn tên tài khoản (***hps1): {'ON' if self.cfg.get('mask_usernames') else 'OFF'}")
-            print(f"  6. Chỉnh thời gian giãn cách mở tab (Stagger): {self.cfg.get('stagger_delay_sec')}s")
-            print(f"  7. Khởi động lại toàn bộ tab đang chạy")
-            print(f" 15. Discord Auto Reset HWID ({'ON' if self.cfg.get('auto_reset_hwid') else 'OFF'})")
-            print(f" 16. {C_GREEN}{C_BOLD}Web Cloud Sync — Nhập API Key & Kết nối Web ({'ON' if self.cfg.get('web_sync_enabled') else 'OFF'}){C_RESET}")
-            print(f"  0. Quay lại màn hình theo dõi")
+            stored_map = self.pkg_store.get("packages", {})
+            pkg_list = list(stored_map.items())
+            print(f"{C_BOLD}{C_CYAN}=== QUẢN LÝ DANH SÁCH APP / TAB ROBLOX ({len(pkg_list)}) ==={C_RESET}")
+            if not pkg_list:
+                print(f"{C_YELLOW}  Chưa tìm thấy app Roblox nào.{C_RESET}")
+            else:
+                for idx, (pkg, info) in enumerate(pkg_list, 1):
+                    st = f"{C_GREEN}ON {C_RESET}" if info.get("enabled", True) else f"{C_RED}OFF{C_RESET}"
+                    ed = info.get("edition", "QT")
+                    un = info.get("username", "Unknown")
+                    print(f"  {idx}. [{st}] [{ed}] {un} ({pkg})")
+            print(f"\n  Nhập số thứ tự (1-{len(pkg_list)}) để Bật/Tắt tab đó")
+            print(f"  R. Quét lại danh sách app trên máy")
+            print(f"  A. Bật tất cả | D. Tắt tất cả")
+            print(f"  0. Quay lại Menu chính")
 
-            ch = input(f"\n{C_BOLD}Nhập lựa chọn: {C_RESET}").strip()
+            ch = input(f"\n{C_BOLD}Chọn: {C_RESET}").strip().lower()
+            if ch == "0":
+                break
+            elif ch == "r":
+                self.sync_packages(initial=True)
+            elif ch == "a":
+                for _, info in pkg_list:
+                    info["enabled"] = True
+                self.save_all()
+            elif ch == "d":
+                for _, info in pkg_list:
+                    info["enabled"] = False
+                self.save_all()
+            elif ch.isdigit():
+                i = int(ch) - 1
+                if 0 <= i < len(pkg_list):
+                    _, info = pkg_list[i]
+                    info["enabled"] = not info.get("enabled", True)
+                    self.save_all()
+
+    def handle_account_rotation_menu(self):
+        while True:
+            clear_screen()
+            print(f"{C_BOLD}{C_CYAN}=== ĐỔI TÀI KHOẢN & CHỐNG BLOCK ==={C_RESET}")
+            print(f"  1. Change Accounts (cookies.txt)     : {'ON' if self.cfg.get('change_accounts') else 'OFF'}")
+            print(f"  2. Custom Accounts (custom_accounts) : {'ON' if self.cfg.get('change_accounts_custom') else 'OFF'}")
+            print(f"  3. Auto Block Account                : {'ON' if self.cfg.get('auto_block') else 'OFF'}")
+            print(f"  0. Quay lại Menu chính")
+            ch = input(f"\n{C_BOLD}Chọn (0-3): {C_RESET}").strip()
             if ch == "0":
                 break
             elif ch == "1":
+                self.cfg["change_accounts"] = not self.cfg.get("change_accounts", False)
+                self.save_all()
+            elif ch == "2":
+                self.cfg["change_accounts_custom"] = not self.cfg.get("change_accounts_custom", False)
+                self.save_all()
+            elif ch == "3":
+                self.cfg["auto_block"] = not self.cfg.get("auto_block", False)
+                self.save_all()
+
+    def handle_timing_crash_menu(self):
+        while True:
+            clear_screen()
+            print(f"{C_BOLD}{C_CYAN}=== CÀI ĐẶT THỜI GIAN & CHỐNG CRASH ĐA TAB ==={C_RESET}")
+            print(f"  1. Giãn cách mở từng tab (Stagger) : {self.cfg.get('stagger_delay_sec')} giây")
+            print(f"  2. Thời gian chờ khởi động (Boot)   : {self.cfg.get('boot_grace_sec')} giây")
+            print(f"  3. Nghỉ sau khi crash (Cooldown)    : {self.cfg.get('crash_cooldown_sec')} giây")
+            print(f"  4. Giới hạn RAM tạm dừng mở tab     : {self.cfg.get('ram_pause_threshold')}%")
+            print(f"  5. Tự xóa cache khi crash           : {'ON' if self.cfg.get('auto_clear_cache_on_crash') else 'OFF'}")
+            print(f"  0. Quay lại Menu chính")
+            ch = input(f"\n{C_BOLD}Chọn (0-5): {C_RESET}").strip()
+            if ch == "0":
+                break
+            elif ch == "1":
+                v = input("Giãn cách mở tab (giây, mặc định 35): ").strip()
+                if v.isdigit() and int(v) >= 5:
+                    self.cfg["stagger_delay_sec"] = int(v)
+                    self.save_all()
+            elif ch == "2":
+                v = input("Thời gian chờ boot (giây, mặc định 130): ").strip()
+                if v.isdigit() and int(v) >= 30:
+                    self.cfg["boot_grace_sec"] = int(v)
+                    self.save_all()
+            elif ch == "3":
+                v = input("Thời gian nghỉ sau crash (giây, mặc định 18): ").strip()
+                if v.isdigit() and int(v) >= 5:
+                    self.cfg["crash_cooldown_sec"] = int(v)
+                    self.save_all()
+            elif ch == "4":
+                v = input("Ngưỡng RAM % tạm dừng mở thêm tab (mặc định 90): ").strip()
+                if v.isdigit() and 50 <= int(v) <= 99:
+                    self.cfg["ram_pause_threshold"] = float(v)
+                    self.save_all()
+            elif ch == "5":
+                self.cfg["auto_clear_cache_on_crash"] = not self.cfg.get("auto_clear_cache_on_crash", True)
+                self.save_all()
+
+    # --------------------------------------------------------------------------
+    # MAIN MENU (OPENS IMMEDIATELY ON LAUNCH — NO AUTO-RUN)
+    # --------------------------------------------------------------------------
+    def run(self):
+        ensure_system_path()
+        install_tty_guard()
+        protect_termux_from_oom()
+        pkgs = self.sync_packages(initial=True)
+        if self.cfg.get("auto_deploy_lua", True):
+            deploy_lua_scripts(known_pkgs=pkgs)
+
+        while True:
+            clear_screen()
+            cols = get_term_cols()
+            stored_map = self.pkg_store.get("packages", {})
+            enabled_cnt = sum(1 for v in stored_map.values() if v.get("enabled", True))
+            total_cnt = len(stored_map)
+
+            web_on = self.cfg.get("web_sync_enabled") and bool((self.cfg.get("web_api_key") or "").strip())
+            web_status = f"{C_GREEN}ON{C_RESET}" if web_on else f"{C_RED}OFF{C_RESET}"
+            hwid_status = f"{C_GREEN}ON{C_RESET}" if self.cfg.get("auto_reset_hwid") else f"{C_RED}OFF{C_RESET}"
+            vng_lbl = self.cfg.get("active_vng_label") or "Dùng chung QT"
+
+            print(ASCII_BANNER)
+            print(f"{C_BOLD}{C_CYAN}  {APP_TITLE} REJOIN {APP_VERSION}{C_RESET} | {C_YELLOW}CHẾ ĐỘ CÀI ĐẶT (CHƯA CHẠY){C_RESET}")
+            print(f"{C_DIM}  App phát hiện: {enabled_cnt}/{total_cnt} tab bật | Root: {'YES' if is_root() else 'NO'}{C_RESET}")
+            print(f"{C_BLUE}{'─' * min(cols, 66)}{C_RESET}")
+            print(f"  {C_GREEN}{C_BOLD}1. ▶ BẮT ĐẦU CHẠY AUTO-REJOIN (Start){C_RESET}")
+            print(f"  2. Link VIP / Place ID (QT)   : {C_WHITE}{self.cfg.get('active_label')}{C_RESET}")
+            print(f"  3. Link VIP Server riêng VNG  : {C_WHITE}{vng_lbl}{C_RESET}")
+            print(f"  4. {C_CYAN}Web Cloud Sync (API Key)   : [{web_status}{C_CYAN}] ({self.web_worker.last_sync_msg}){C_RESET}")
+            print(f"  5. Auto Reset HWID Discord    : [{hwid_status}] ({mask_token(self.cfg.get('discord_token', ''))})")
+            print(f"  6. Quản lý App / Tab Roblox   : {C_WHITE}{enabled_cnt}/{total_cnt} tab đang bật{C_RESET}")
+            print(f"  7. Đổi tài khoản (Cookie Pool): {'ON' if (self.cfg.get('change_accounts') or self.cfg.get('change_accounts_custom')) else 'OFF'}")
+            print(f"  8. Thời gian & Chống Crash    : Stagger {self.cfg.get('stagger_delay_sec')}s | RAM {self.cfg.get('ram_pause_threshold')}%")
+            print(f"  9. Cài lại file Autoexecute (Bridge Kho Pet + Rank BXH)")
+            print(f" 10. Ẩn tên tài khoản (***hps1): {'ON' if self.cfg.get('mask_usernames') else 'OFF'}")
+            print(f" 11. Dừng toàn bộ tab Roblox đang chạy (Force Stop All)")
+            print(f"  0. Thoát Tool")
+            print(f"{C_BLUE}{'─' * min(cols, 66)}{C_RESET}")
+
+            try:
+                ch = input(f"{C_BOLD}Nhập lựa chọn của bạn: {C_RESET}").strip()
+            except (KeyboardInterrupt, EOFError):
+                break
+
+            if ch == "1":
+                res = self.run_monitor_loop()
+                if res == "quit":
+                    break
+            elif ch == "2":
                 raw = input("Nhập Place ID hoặc Link VIP Server QT (Enter = PS99 8737899170): ").strip()
                 uri, lbl = parse_vip_or_place_input(raw)
                 self.cfg["active_launch_uri"] = uri
                 self.cfg["active_label"] = lbl
                 self.save_all()
-                print(f"{C_GREEN}✓ Đã đặt QT: {lbl}{C_RESET}")
-                time.sleep(1.0)
-            elif ch == "2":
+            elif ch == "3":
                 raw = input("Nhập Link VIP Server VNG (Enter để xóa dùng chung QT): ").strip()
                 if not raw:
                     self.cfg["active_vng_launch_uri"] = ""
@@ -3015,82 +3228,35 @@ class XuantamRejoinManager:
                     self.cfg["active_vng_launch_uri"] = uri
                     self.cfg["active_vng_label"] = lbl
                 self.save_all()
-            elif ch == "3":
-                pkgs = self.sync_packages(initial=True)
-                print(f"{C_GREEN}✓ Đã tìm thấy {len(pkgs)} app Roblox/Clone.{C_RESET}")
-                time.sleep(1.0)
             elif ch == "4":
-                pkgs = list(self.pkg_store.get("packages", {}).keys())
-                cnt = deploy_lua_scripts(known_pkgs=pkgs)
-                print(f"{C_GREEN}✓ Đã cài/cập nhật {cnt} file script vào Autoexecute.{C_RESET}")
-                time.sleep(1.2)
+                self.handle_web_sync_menu()
             elif ch == "5":
+                self.handle_discord_hwid_menu()
+            elif ch == "6":
+                self.handle_packages_menu()
+            elif ch == "7":
+                self.handle_account_rotation_menu()
+            elif ch == "8":
+                self.handle_timing_crash_menu()
+            elif ch == "9":
+                cnt = deploy_lua_scripts(known_pkgs=list(stored_map.keys()))
+                print(f"{C_GREEN}✓ Đã cài/cập nhật {cnt} file script vào Autoexecute.{C_RESET}")
+                time.sleep(1.0)
+            elif ch == "10":
                 self.cfg["mask_usernames"] = not self.cfg.get("mask_usernames", True)
                 self.save_all()
-            elif ch == "6":
-                s = input("Nhập số giây giãn cách giữa mỗi lần mở tab (mặc định 35): ").strip()
-                if s.isdigit() and int(s) >= 5:
-                    self.cfg["stagger_delay_sec"] = int(s)
-                    self.save_all()
-            elif ch == "7":
-                for pkg in list(self.pkg_store.get("packages", {}).keys()):
+            elif ch == "11":
+                for pkg in list(stored_map.keys()):
                     stop_roblox_package(pkg)
-                    if pkg in self.tab_runtime:
-                        self.tab_runtime[pkg]["launched_at"] = 0.0
-                        self.tab_runtime[pkg]["cooldown_until"] = 0.0
-                print(f"{C_YELLOW}✓ Đã dừng toàn bộ tab, tool sẽ tự mở lại tuần tự.{C_RESET}")
-                time.sleep(1.2)
-            elif ch == "15":
-                self.handle_discord_hwid_menu()
-            elif ch == "16":
-                self.handle_web_sync_menu()
+                print(f"{C_YELLOW}✓ Đã dừng toàn bộ tab Roblox.{C_RESET}")
+                time.sleep(1.0)
+            elif ch == "0":
+                break
 
-    def run(self):
-        ensure_system_path()
-        install_tty_guard()
-        protect_termux_from_oom()
-        pkgs = self.sync_packages(initial=True)
-        if self.cfg.get("auto_deploy_lua", True):
-            deploy_lua_scripts(known_pkgs=pkgs)
-
-        # Non-blocking stdin listener for 'M' (Menu) and 'Q' (Quit)
-        cmd_queue = []
-
-        def _stdin_reader():
-            while self.running:
-                try:
-                    line = sys.stdin.readline()
-                    if line:
-                        cmd_queue.append(line.strip().lower())
-                except Exception:
-                    time.sleep(0.5)
-
-        t_in = threading.Thread(target=_stdin_reader, daemon=True)
-        t_in.start()
-
-        try:
-            while self.running:
-                self.monitor_tick()
-                self.render_dashboard()
-
-                sleep_steps = max(1, int(self.cfg.get("loop_interval_sec", 5)))
-                for _ in range(sleep_steps * 2):
-                    if cmd_queue:
-                        cmd = cmd_queue.pop(0)
-                        if cmd == "m":
-                            self.open_settings_menu()
-                            break
-                        elif cmd == "q":
-                            self.running = False
-                            break
-                    time.sleep(0.5)
-        except KeyboardInterrupt:
-            self.running = False
-        finally:
-            self.hwid_worker.stop()
-            self.web_worker.stop()
-            restore_tty_mode()
-            print(f"\n{C_YELLOW}Đã thoát XUANTAM REJOIN.{C_RESET}")
+        self.hwid_worker.stop()
+        self.web_worker.stop()
+        restore_tty_mode()
+        print(f"\n{C_YELLOW}Đã thoát XUANTAM REJOIN.{C_RESET}")
 
 
 if __name__ == "__main__":
