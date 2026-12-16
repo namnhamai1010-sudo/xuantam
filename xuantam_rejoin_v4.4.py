@@ -739,10 +739,695 @@ task.spawn(function()
 end)
 """
 
+LUA_LEADERBOARD_HUD = r"""if not game:IsLoaded() then
+    pcall(function()
+        game.Loaded:Wait()
+    end)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+-- ==================== CẤU HÌNH ====================
+local function ParseStringList(val)
+    local list = {}
+    if type(val) == "string" then
+        for part in val:gmatch("[^,]+") do
+            local trimmed = part:match("^%s*(.-)%s*$")
+            if trimmed ~= "" then
+                table.insert(list, trimmed)
+            end
+        end
+    elseif type(val) == "table" then
+        for _, v in ipairs(val) do
+            if type(v) == "string" then
+                local trimmed = v:match("^%s*(.-)%s*$")
+                if trimmed ~= "" then
+                    table.insert(list, trimmed)
+                end
+            end
+        end
+    end
+    return list
+end
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+local userCfg = type(env.LeaderboardConfig) == "table" and env.LeaderboardConfig or {}
+
+local CONFIG = {
+    PREFERRED_KEYWORDS = ParseStringList(userCfg.PreferredKeyword or userCfg.PREFERRED_KEYWORDS),
+}
+
+local EXCLUDED_BOARDS = {
+    RAP = true,
+    Power = true,
+    Clans = true,
+    BestPet = true,
+    Achievements = true,
+    Quests = true,
+    MysteryStoreSales = true,
+}
+
+for _, extraExclude in ipairs(ParseStringList(userCfg.ExcludeBoards)) do
+    EXCLUDED_BOARDS[extraExclude] = true
+end
+
+local COLOR_UP_HEX = "#3CE87A"
+local COLOR_DOWN_HEX = "#FF4D4F"
+local MAX_DISPLAY_ORDER = 2147483647
+local GUI_NAME = "Auto_Leaderboard_HUD"
+
+local function GetLocalPlayer()
+    local lp = Players.LocalPlayer
+    if not lp then
+        lp = Players:GetPropertyChangedSignal("LocalPlayer"):Wait() and Players.LocalPlayer
+    end
+    return lp
+end
+
+-- ==================== HÀM TIỆN ÍCH ====================
+local function GetSafeGuiParent()
+    if type(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and hui then return hui end
+    end
+    local okCore = pcall(function()
+        return CoreGui.Name
+    end)
+    if okCore then
+        return CoreGui
+    end
+    local lp = GetLocalPlayer()
+    return lp and (lp:FindFirstChild("PlayerGui") or lp:WaitForChild("PlayerGui", 15))
+end
+
+local function ForceHudAboveOverlays(sg)
+    if not sg or not sg.Parent then return end
+    sg.Enabled = true
+    sg.DisplayOrder = MAX_DISPLAY_ORDER
+
+    local containers = {}
+    if type(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and hui then table.insert(containers, hui) end
+    end
+    table.insert(containers, CoreGui)
+    local lp = Players.LocalPlayer
+    if lp and lp:FindFirstChild("PlayerGui") then
+        table.insert(containers, lp.PlayerGui)
+    end
+
+    for _, container in ipairs(containers) do
+        pcall(function()
+            for _, child in ipairs(container:GetChildren()) do
+                if child:IsA("ScreenGui") and child ~= sg and child.Name ~= GUI_NAME then
+                    if child.DisplayOrder >= MAX_DISPLAY_ORDER then
+                        child.DisplayOrder = MAX_DISPLAY_ORDER - 5
+                    end
+                end
+            end
+        end)
+    end
+end
+
+local function EscapeRichText(str)
+    return tostring(str or "")
+        :gsub("&", "&amp;")
+        :gsub("<", "&lt;")
+        :gsub(">", "&gt;")
+end
+
+local function FormatCommas(value, fallback)
+    if type(value) ~= "number" or value ~= value or value == math.huge or value == -math.huge then
+        return fallback or "0"
+    end
+    local digits = string.format("%.0f", math.floor(math.abs(value)))
+    local formatted = (digits:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
+    if value < 0 then
+        return "-" .. formatted
+    end
+    return formatted
+end
+
+local function FormatDeltaBadge(delta)
+    if type(delta) ~= "number" or delta == 0 then
+        return ""
+    end
+    if delta > 0 then
+        return string.format(' | <font color="%s"><b>↑ %s</b></font>', COLOR_UP_HEX, FormatCommas(delta))
+    else
+        return string.format(' | <font color="%s"><b>↓ %s</b></font>', COLOR_DOWN_HEX, FormatCommas(math.abs(delta)))
+    end
+end
+
+local function SafeRequire(parent, ...)
+    local cur = parent
+    for _, name in ipairs({ ... }) do
+        if not cur then return nil end
+        cur = cur:FindFirstChild(name)
+    end
+    if not cur or not cur:IsA("ModuleScript") then return nil end
+    local ok, mod = pcall(require, cur)
+    return ok and mod or nil
+end
+
+local function GetVietnamTime()
+    return os.date("!%H:%M:%S", os.time() + 7 * 3600)
+end
+
+-- ==================== QUÉT BXH PS99 MỚI NHẤT (BỎ PSX) ====================
+local LeaderboardCmds = nil
+local boardMetaCache = {}
+local boardContestFlag = {}
+local boardSourceHint = {}
+
+local function GetLibrary()
+    return ReplicatedStorage:FindFirstChild("Library")
+end
+
+local function GetLeaderboardCmds()
+    if LeaderboardCmds then return LeaderboardCmds end
+    local lib = GetLibrary()
+    if lib then
+        LeaderboardCmds = SafeRequire(lib, "Client", "LeaderboardCmds")
+    end
+    return LeaderboardCmds
+end
+
+local function CollectCandidateBoardIds()
+    local ids = {}
+    local seen = {}
+
+    local function AddId(id, meta, isContest, sourceHint)
+        if type(id) == "string" and id ~= "" and not seen[id] then
+            seen[id] = true
+            table.insert(ids, id)
+        end
+        if type(id) == "string" then
+            if type(meta) == "table" and not boardMetaCache[id] then
+                boardMetaCache[id] = meta
+            end
+            if isContest then
+                boardContestFlag[id] = true
+            end
+            if type(sourceHint) == "string" and sourceHint ~= "" then
+                boardSourceHint[id] = sourceHint
+            end
+        end
+    end
+
+    local dirNames = { "LeaderboardContests", "LeaderboardsV2", "Leaderboards" }
+    local lib = GetLibrary()
+
+    local dir = lib and lib:FindFirstChild("Directory")
+    if dir then
+        for _, dName in ipairs(dirNames) do
+            local isContest = (dName == "LeaderboardContests")
+            local mod = SafeRequire(dir, dName)
+            if type(mod) == "table" then
+                for k, v in pairs(mod) do
+                    AddId(k, v, isContest, dName)
+                end
+            end
+        end
+    end
+
+    local rawDir = ReplicatedStorage:FindFirstChild("__DIRECTORY")
+    if rawDir then
+        for _, dName in ipairs(dirNames) do
+            local isContest = (dName == "LeaderboardContests")
+            local folder = rawDir:FindFirstChild(dName)
+            if folder then
+                if folder:IsA("ModuleScript") then
+                    local ok, mod = pcall(require, folder)
+                    if ok and type(mod) == "table" then
+                        for k, v in pairs(mod) do
+                            AddId(k, v, isContest, folder:GetFullName())
+                        end
+                    end
+                else
+                    for _, child in ipairs(folder:GetChildren()) do
+                        if child:IsA("ModuleScript") then
+                            local ok, mod = pcall(require, child)
+                            AddId(child.Name, ok and mod or nil, isContest, child:GetFullName())
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local cmds = GetLeaderboardCmds()
+    if cmds and type(cmds.GetAll) == "function" then
+        local okAll, allBoards = pcall(cmds.GetAll)
+        if okAll and type(allBoards) == "table" then
+            for k, v in pairs(allBoards) do
+                if type(k) == "string" then
+                    AddId(k, v, false, nil)
+                elseif type(v) == "string" then
+                    AddId(v, nil, false, nil)
+                end
+            end
+        end
+    end
+
+    return ids
+end
+
+local function ExtractRankAndScore(state)
+    if type(state) ~= "table" then return nil, 0 end
+
+    local myData = type(state.LocalPlayer) == "table" and state.LocalPlayer or state
+    local rank, score = nil, 0
+
+    local r = tonumber(myData.GlobalRank or myData.Rank or myData.Position or myData.Placement)
+    if r and r >= 1 and r == r and r < math.huge then
+        rank = math.floor(r)
+    end
+
+    local s = tonumber(myData.Score or myData.Points or myData.Value)
+    if s and s >= 0 and s == s and s < math.huge then
+        score = math.floor(s)
+    end
+
+    return rank, score
+end
+
+local function QueryBoard(boardId)
+    local cmds = GetLeaderboardCmds()
+    if not cmds then return nil, 0, nil end
+
+    local rank, score, rawState = nil, 0, nil
+
+    if type(cmds.Get) == "function" then
+        local okGet, state = pcall(cmds.Get, boardId)
+        if okGet and type(state) == "table" then
+            rawState = state
+            rank, score = ExtractRankAndScore(state)
+        end
+    end
+
+    if not rank and score == 0 and type(cmds.GetData) == "function" then
+        local okData, stateData = pcall(cmds.GetData, boardId)
+        if okData and type(stateData) == "table" then
+            rawState = rawState or stateData
+            rank, score = ExtractRankAndScore(stateData)
+        end
+    end
+
+    return rank, score, rawState
+end
+
+local function GetBoardTimestamps(meta, state)
+    local startTs, endTs = 0, 0
+    local function Scan(tbl)
+        if type(tbl) ~= "table" then return end
+        local s = tonumber(tbl.StartTime or tbl.StartTimestamp or tbl.StartsAt)
+        if s and s > 1000000000 and s > startTs then
+            startTs = s
+        end
+        local e = tonumber(tbl.EndTime or tbl.EndTimestamp or tbl.ExpireTime or tbl.EndsAt or tbl.FinishTime)
+        if e and e > 1000000000 and e > endTs then
+            endTs = e
+        end
+    end
+    Scan(meta)
+    Scan(state)
+    if type(state) == "table" then
+        Scan(state.Config)
+        Scan(state.Metadata)
+    end
+    return startTs, endTs
+end
+
+local function IsPsxBoard(boardId, meta, state)
+    local idLower = string.lower(tostring(boardId or ""))
+    if string.find(idLower, "psx", 1, true) or string.find(idLower, "petsimx", 1, true) then
+        return true
+    end
+
+    local hintLower = string.lower(tostring(boardSourceHint[boardId] or ""))
+    if hintLower ~= "" and string.find(hintLower, "psx", 1, true) then
+        return true
+    end
+
+    local function CheckTable(tbl)
+        if type(tbl) ~= "table" then return false end
+        if tbl.IsPSX == true or tbl.PSX == true then
+            return true
+        end
+        for _, field in ipairs({ tbl.World, tbl.Game, tbl.Category, tbl.Group, tbl.Tag, tbl.Title, tbl.DisplayName }) do
+            if type(field) == "string" then
+                local fl = string.lower(field)
+                if string.find(fl, "psx", 1, true) or string.find(fl, "pet simulator x", 1, true) then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    if CheckTable(meta) or CheckTable(state) then
+        return true
+    end
+    if type(state) == "table" and (CheckTable(state.Config) or CheckTable(state.Metadata)) then
+        return true
+    end
+
+    return false
+end
+
+local function IsBoardExpiredOrInactive(boardId, meta, state)
+    if EXCLUDED_BOARDS[boardId] then
+        return true
+    end
+
+    if IsPsxBoard(boardId, meta, state) then
+        return true
+    end
+
+    local nowUnix = os.time()
+
+    local function CheckFlags(tbl)
+        if type(tbl) ~= "table" then return false end
+        if tbl.Ended == true or tbl.Expired == true or tbl.Archived == true or tbl.Disabled == true or tbl.Hidden == true then
+            return true
+        end
+        if tbl.Active == false or tbl.Enabled == false then
+            return true
+        end
+        return false
+    end
+
+    if CheckFlags(meta) or CheckFlags(state) then
+        return true
+    end
+    if type(state) == "table" and (CheckFlags(state.Config) or CheckFlags(state.Metadata)) then
+        return true
+    end
+
+    local startTs, endTs = GetBoardTimestamps(meta, state)
+    if endTs > 0 and endTs <= nowUnix then
+        return true
+    end
+    if startTs > 0 and startTs > (nowUnix + 60) then
+        return true
+    end
+
+    return false
+end
+
+local cachedBoardList = nil
+local lastListScan = 0
+
+local function GetLatestPS99Board()
+    local now = os.clock()
+    if not cachedBoardList or #cachedBoardList == 0 or (now - lastListScan) >= 15 then
+        lastListScan = now
+        cachedBoardList = CollectCandidateBoardIds()
+    end
+
+    local nowUnix = os.time()
+    local validBoards = {}
+
+    for idx, boardId in ipairs(cachedBoardList) do
+        local meta = boardMetaCache[boardId]
+        local rank, score, rawState = QueryBoard(boardId)
+
+        if not IsBoardExpiredOrInactive(boardId, meta, rawState) then
+            local hasActivity = (rank ~= nil) or (score > 0)
+            local startTs, endTs = GetBoardTimestamps(meta, rawState)
+            local isTimedActive = (endTs > nowUnix)
+            local isContest = boardContestFlag[boardId] or (type(meta) == "table" and meta.Rewards ~= nil)
+            local metaOrder = (type(meta) == "table" and tonumber(meta.Order or meta.Index)) or 0
+
+            local priority = 1
+            if isTimedActive then
+                priority = priority + 8
+            elseif isContest then
+                priority = priority + 5
+            end
+
+            if hasActivity then
+                priority = priority + 2
+            end
+
+            local idLower = string.lower(boardId)
+            for _, kw in ipairs(CONFIG.PREFERRED_KEYWORDS) do
+                if kw ~= "" and string.find(idLower, string.lower(kw), 1, true) then
+                    priority = priority + 20
+                    break
+                end
+            end
+
+            table.insert(validBoards, {
+                boardId = boardId,
+                rank = rank,
+                score = score,
+                priority = priority,
+                startTs = startTs,
+                endTs = endTs,
+                metaOrder = metaOrder,
+                order = idx,
+            })
+        end
+    end
+
+    -- Luôn chọn BXH PS99 mới nhất (StartTime / EndTime / Order mới nhất)
+    table.sort(validBoards, function(a, b)
+        if a.priority ~= b.priority then
+            return a.priority > b.priority
+        end
+        if a.startTs ~= b.startTs then
+            return a.startTs > b.startTs
+        end
+        if a.endTs ~= b.endTs then
+            return a.endTs > b.endTs
+        end
+        if a.metaOrder ~= b.metaOrder then
+            return a.metaOrder > b.metaOrder
+        end
+        return a.order > b.order
+    end)
+
+    return validBoards[1] or {
+        boardId = "None",
+        rank = nil,
+        score = 0,
+    }
+end
+
+-- ==================== GIAO DIỆN HUD GÓC PHẢI ====================
+local function MakeDraggable(frame)
+    local dragging = false
+    local activeInput = nil
+    local dragStart = Vector2.zero
+    local startPos = frame.Position
+
+    frame.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch
+        then
+            dragging = true
+            activeInput = input
+            dragStart = Vector2.new(input.Position.X, input.Position.Y)
+            startPos = frame.Position
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if not dragging or input ~= activeInput then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch
+        then
+            local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+            frame.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input)
+        if input == activeInput then
+            dragging = false
+            activeInput = nil
+        end
+    end)
+end
+
+local function CreateRightHud()
+    local guiParent = GetSafeGuiParent()
+    if not guiParent then return end
+
+    local old = guiParent:FindFirstChild(GUI_NAME)
+    if old then
+        pcall(old.Destroy, old)
+    end
+    local lp = Players.LocalPlayer
+    if lp and lp:FindFirstChild("PlayerGui") then
+        local oldPg = lp.PlayerGui:FindFirstChild(GUI_NAME)
+        if oldPg then pcall(oldPg.Destroy, oldPg) end
+    end
+
+    local W, H = 275, 114
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = GUI_NAME
+    sg.ResetOnSpawn = false
+    sg.DisplayOrder = MAX_DISPLAY_ORDER
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.IgnoreGuiInset = true
+    sg.Parent = guiParent
+
+    ForceHudAboveOverlays(sg)
+
+    local frame = Instance.new("Frame")
+    frame.Name = "LeaderboardBox"
+    frame.Size = UDim2.new(0, W, 0, H)
+    frame.Position = UDim2.new(1, -(W + 12), 0, 56)
+    frame.BackgroundColor3 = Color3.fromRGB(16, 18, 22)
+    frame.BackgroundTransparency = 0.15
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.ZIndex = 100
+    frame.Parent = sg
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = frame
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(36, 196, 255)
+    stroke.Thickness = 1.4
+    stroke.Transparency = 0.1
+    stroke.Parent = frame
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -18, 0, 20)
+    title.Position = UDim2.new(0, 10, 0, 5)
+    title.BackgroundTransparency = 1
+    title.Text = "AUTO LB PS99"
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 12
+    title.TextColor3 = Color3.fromRGB(48, 208, 255)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.ZIndex = 101
+    title.Parent = frame
+
+    local body = Instance.new("TextLabel")
+    body.Size = UDim2.new(1, -18, 1, -26)
+    body.Position = UDim2.new(0, 10, 0, 25)
+    body.BackgroundTransparency = 1
+    body.RichText = true
+    body.Text = "Đang quét BXH PS99..."
+    body.Font = Enum.Font.GothamMedium
+    body.TextSize = 11
+    body.LineHeight = 1.18
+    body.TextColor3 = Color3.fromRGB(242, 246, 250)
+    body.TextXAlignment = Enum.TextXAlignment.Left
+    body.TextYAlignment = Enum.TextYAlignment.Top
+    body.TextWrapped = true
+    body.ZIndex = 101
+    body.Parent = frame
+
+    MakeDraggable(frame)
+
+    local lastLbFetch = 0
+    local lastLayerCheck = 0
+    local cachedBoard = GetLatestPS99Board()
+    local lastText = ""
+
+    local hudTracker = {}
+
+    local function UpdateHudDeltas(b)
+        local id = b and b.boardId
+        if not id or id == "None" then return end
+
+        local st = hudTracker[id]
+        if not st then
+            st = {
+                lastRank = b.rank,
+                rankDelta = 0,
+                lastScore = (b.score and b.score > 0) and b.score or nil,
+                scoreDelta = 0,
+            }
+            hudTracker[id] = st
+        else
+            if type(b.rank) == "number" then
+                if type(st.lastRank) == "number" and b.rank ~= st.lastRank then
+                    st.rankDelta = st.lastRank - b.rank
+                end
+                st.lastRank = b.rank
+            end
+
+            if type(b.score) == "number" and b.score > 0 then
+                if type(st.lastScore) == "number" and b.score ~= st.lastScore then
+                    st.scoreDelta = b.score - st.lastScore
+                end
+                st.lastScore = b.score
+            end
+        end
+    end
+
+    UpdateHudDeltas(cachedBoard)
+
+    local function Render()
+        local now = os.clock()
+
+        if (now - lastLayerCheck) >= 1.2 then
+            lastLayerCheck = now
+            ForceHudAboveOverlays(sg)
+        end
+
+        if (now - lastLbFetch) >= 0.8 then
+            lastLbFetch = now
+            cachedBoard = GetLatestPS99Board()
+            UpdateHudDeltas(cachedBoard)
+        end
+
+        local curPlayer = Players.LocalPlayer
+        local accName = EscapeRichText((curPlayer and curPlayer.Name) or "Unknown")
+        local st = hudTracker[cachedBoard.boardId]
+
+        local rankStr = cachedBoard.rank and ("#" .. FormatCommas(cachedBoard.rank)) or "Unranked"
+        local scoreStr = FormatCommas(cachedBoard.score)
+        local rankDeltaBadge = st and FormatDeltaBadge(st.rankDelta) or ""
+        local scoreDeltaBadge = st and FormatDeltaBadge(st.scoreDelta) or ""
+
+        local nextText = table.concat({
+            "Tên: " .. accName .. " | " .. GetVietnamTime(),
+            "Board: " .. EscapeRichText(cachedBoard.boardId),
+            "Rank: " .. rankStr .. rankDeltaBadge,
+            "Score: " .. scoreStr .. scoreDeltaBadge,
+        }, "\n")
+
+        if nextText ~= lastText then
+            lastText = nextText
+            body.Text = nextText
+        end
+    end
+
+    Render()
+    RunService.Heartbeat:Connect(function()
+        if not sg.Parent then return end
+        pcall(Render)
+    end)
+end
+
+CreateRightHud()
+"""
+
 LUA_SCRIPTS_MAP = {
     "xuantam_headless_ram.lua": LUA_HEADLESS_RAM,
     "xuantam_console_bridge.lua": LUA_CONSOLE_BRIDGE,
     "xuantam_tabname.lua": LUA_TABNAME,
+    "xuantam_leaderboard_hud.lua": LUA_LEADERBOARD_HUD,
 }
 
 # ==============================================================================
