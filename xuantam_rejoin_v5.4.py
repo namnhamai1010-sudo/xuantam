@@ -2,16 +2,17 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  XUANTAM REJOIN v5.5 - Multi-Account Roblox Auto-Rejoin + Web Cloud Sync
+  XUANTAM REJOIN v5.6 - Multi-Account Roblox Auto-Rejoin + Web Cloud Sync
   Platform   : Android / Redfinger Cloud Phone (Termux + Root)
   Default    : Pet Simulator 99 (Place ID: 8737899170)
-  Features   :
+  Fixes v5.6 :
     - Interactive Setup Menu FIRST (Never auto-launches tabs before setup)
-    - Noka Premium, Clone APK, Global (QT) & VNG Detection + Auto-Purge Deleted
-    - Anti-Crash Multi-Tab Stagger Launch + LMKD OOM Shield (~0.13% CPU)
-    - Self-Healing Autoexecute Bridge (Full Inventory + Asset IDs + Personal Rank)
-    - Option 4: Web Cloud Sync via API Key (Tracks, Pets/Items, Devices/Tabs, Rank)
-    - Option 5: Discord Luarmor Auto Reset HWID (Auto Key)
+    - Anti-Rejoin-Loop & Anti-Crash Shield (Purges stale heartbeat on launch,
+      reuses /proc snapshot, lowers Roblox 3D memory footprint, LMKD guard)
+    - Fixed PS99 Personal Leaderboard Scanner (Checks GetLocal, GetLocalData,
+      GetPlayer, Get array entries by UserId, Save.LeaderboardContests & HUD)
+    - Fixed PS99 Full Inventory + RAP + Asset IDs (Dot-call Types[cls].From,
+      per-type caching, non-blocking yield, Pets/Items/Potions/Enchants/Misc)
 ================================================================================
 """
 
@@ -49,7 +50,7 @@ except Exception:
 # CONSTANTS & DEFAULT CONFIGURATION (PET SIMULATOR 99 PRE-SET)
 # ==============================================================================
 APP_TITLE = "XUANTAM"
-APP_VERSION = "v5.5"
+APP_VERSION = "v5.6"
 PS99_PLACE_ID = "8737899170"
 PS99_UNIVERSE_ID = 3317771874
 
@@ -78,21 +79,21 @@ DEFAULT_CONFIG = {
     "change_acc_face_id": False,
     "change_acc_captcha_lock": True,
     "check_ui_time": 180,
-    "boot_grace_sec": 130,
-    "boot_settle_sec": 50,
+    "boot_grace_sec": 160,
+    "boot_settle_sec": 60,
     "noka_auth_wait_sec": 4,
-    "crash_cooldown_sec": 18,
+    "crash_cooldown_sec": 22,
     "auto_clear_cache_on_crash": True,
     "auto_block": False,
     "hold_delta_mode": "auto",
-    "stagger_delay_sec": 35,
-    "loop_interval_sec": 5,
-    "sync_interval_sec": 15,
-    "autoexec_audit_sec": 12,
+    "stagger_delay_sec": 40,
+    "loop_interval_sec": 6,
+    "sync_interval_sec": 18,
+    "autoexec_audit_sec": 15,
     "auto_sync_packages": True,
-    "ram_pause_threshold": 90.0,
-    "ram_kill_threshold": 96.0,
-    "heartbeat_timeout_sec": 105,
+    "ram_pause_threshold": 92.0,
+    "ram_kill_threshold": 97.0,
+    "heartbeat_timeout_sec": 135,
     "auto_deploy_lua": True,
     "mask_usernames": True,
     "auto_reset_hwid": False,
@@ -129,10 +130,10 @@ ASCII_BANNER = f"""{C_BOLD}{C_BLUE}
  ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚═╝     ╚═╝{C_RESET}"""
 
 # ==============================================================================
-# EMBEDDED LUA AUTOEXECUTE SUITE (FULL INVENTORY + PERSONAL RANK + HEARTBEAT)
+# EMBEDDED LUA AUTOEXECUTE SUITE (FULL INVENTORY + RAP + PERSONAL RANK + LOW RAM)
 # ==============================================================================
-LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.5: Full PS99 Inventory + Personal Leaderboard + Heartbeat Bridge
-local BRIDGE_VER = 23
+LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.6: Full PS99 Inventory + Personal Leaderboard + Heartbeat + Low-RAM
+local BRIDGE_VER = 26
 if getgenv and getgenv().__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then
     getgenv().__XUANTAM_CONSOLE_BRIDGE = true
@@ -158,7 +159,22 @@ task.spawn(function()
 
     if not writefile then return end
 
+    -- Lightweight RAM & GPU saver (prevents Redfinger OOM crash without touching user scripts)
+    pcall(function()
+        local Lighting = game:GetService("Lighting")
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 9e9
+    end)
+    pcall(function()
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+    end)
+    pcall(function()
+        local ugs = UserSettings():GetService("UserGameSettings")
+        ugs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+    end)
+
     local uid = tostring(lp.UserId)
+    local myUserIdNum = tonumber(lp.UserId) or 0
     local rootDir = "oc_bridge"
     local acctDir = rootDir .. "/" .. uid
     local function ensureDirs()
@@ -293,12 +309,25 @@ task.spawn(function()
     end
 
     local LeaderboardCmds = nil
+    local SaveModule = nil
     local boardMetaCache = {}
     local boardContestFlag = {}
     local boardSourceHint = {}
 
     local function GetLibrary()
         return ReplicatedStorage and ReplicatedStorage:FindFirstChild("Library")
+    end
+
+    local function GetSaveData()
+        if not SaveModule then
+            local lib = GetLibrary()
+            if lib then SaveModule = SafeRequire(lib, "Client", "Save") end
+        end
+        if SaveModule and type(SaveModule.Get) == "function" then
+            local ok, d = pcall(SaveModule.Get)
+            if ok and type(d) == "table" then return d end
+        end
+        return nil
     end
 
     local function GetLeaderboardCmds()
@@ -341,7 +370,8 @@ task.spawn(function()
                 local mod = SafeRequire(dir, dName)
                 if type(mod) == "table" then
                     for k, v in pairs(mod) do
-                        AddId(k, v, isContest, dName)
+                        local bKey = type(k) == "string" and k or (type(v) == "table" and tostring(v.Id or v.BoardId or "")) or ""
+                        if bKey ~= "" then AddId(bKey, v, isContest, dName) end
                     end
                 end
             end
@@ -365,6 +395,13 @@ task.spawn(function()
                             if child:IsA("ModuleScript") then
                                 local ok, mod = pcall(require, child)
                                 AddId(child.Name, ok and mod or nil, isContest, child:GetFullName())
+                            elseif child:IsA("Folder") then
+                                for _, sub in ipairs(child:GetChildren()) do
+                                    if sub:IsA("ModuleScript") then
+                                        local ok, mod = pcall(require, sub)
+                                        AddId(sub.Name, ok and mod or nil, isContest, sub:GetFullName())
+                                    end
+                                end
                             end
                         end
                     end
@@ -378,9 +415,24 @@ task.spawn(function()
             if okAll and type(allBoards) == "table" then
                 for k, v in pairs(allBoards) do
                     if type(k) == "string" then
-                        AddId(k, v, false, nil)
+                        AddId(k, type(v) == "table" and v or nil, false, nil)
                     elseif type(v) == "string" then
                         AddId(v, nil, false, nil)
+                    elseif type(v) == "table" and (v.Id or v.BoardId or v.Name) then
+                        AddId(tostring(v.Id or v.BoardId or v.Name), v, false, nil)
+                    end
+                end
+            end
+        end
+
+        local saveData = GetSaveData()
+        if type(saveData) == "table" then
+            for _, sKey in ipairs({ "LeaderboardContests", "Leaderboards" }) do
+                if type(saveData[sKey]) == "table" then
+                    for k, v in pairs(saveData[sKey]) do
+                        if type(k) == "string" then
+                            AddId(k, type(v) == "table" and v or nil, sKey == "LeaderboardContests", sKey)
+                        end
                     end
                 end
             end
@@ -389,46 +441,177 @@ task.spawn(function()
         return ids
     end
 
-    local function ExtractRankAndScore(state)
-        if type(state) ~= "table" then return nil, 0 end
-        local myData = type(state.LocalPlayer) == "table" and state.LocalPlayer or state
-        local rank, score = nil, 0
+    local function ParseRankNum(val)
+        if type(val) == "number" then
+            if val >= 1 and val == val and val < math.huge then return math.floor(val) end
+        elseif type(val) == "string" then
+            local clean = val:gsub("[,#%s]", "")
+            local n = tonumber(clean)
+            if n and n >= 1 and n < math.huge then return math.floor(n) end
+        end
+        return nil
+    end
 
-        local r = tonumber(myData.GlobalRank or myData.Rank or myData.Position or myData.Placement)
-        if r and r >= 1 and r == r and r < math.huge then
-            rank = math.floor(r)
+    local function ParseScoreNum(val)
+        if type(val) == "number" then
+            if val >= 0 and val == val and val < math.huge then return math.floor(val) end
+        elseif type(val) == "string" then
+            local clean = val:gsub("[,%s]", "")
+            local n = tonumber(clean)
+            if n and n >= 0 and n < math.huge then return math.floor(n) end
+        end
+        return 0
+    end
+
+    local function ExtractRankAndScoreFromObj(obj, depth)
+        depth = depth or 0
+        if type(obj) ~= "table" or depth > 2 then return nil, 0 end
+
+        -- 1. Direct fields on LocalPlayer / MyData / Player / Root
+        for _, subKey in ipairs({ "LocalPlayer", "MyData", "Player", "Personal", "Self" }) do
+            if type(obj[subKey]) == "table" then
+                local r = ParseRankNum(obj[subKey].GlobalRank or obj[subKey].Rank or obj[subKey].Position or obj[subKey].Placement)
+                local s = ParseScoreNum(obj[subKey].Score or obj[subKey].Points or obj[subKey].Value)
+                if r or s > 0 then return r, s end
+            end
         end
 
-        local s = tonumber(myData.Score or myData.Points or myData.Value)
-        if s and s >= 0 and s == s and s < math.huge then
-            score = math.floor(s)
+        local directR = ParseRankNum(obj.GlobalRank or obj.MyRank or obj.Rank or obj.Position or obj.Placement)
+        local directS = ParseScoreNum(obj.MyScore or obj.Score or obj.Points or obj.Value)
+        if directR or directS > 0 then
+            -- Verify it's not another player's row
+            local rowUid = tonumber(obj.UserId or obj.PlayerId or obj.OwnerId or obj.User)
+            if not rowUid or rowUid == myUserIdNum then
+                return directR, directS
+            end
         end
 
-        return rank, score
+        -- 2. Array of top entries (PS99 LeaderboardCmds.Get returns array of {UserId, Score, Rank})
+        for idx, entry in ipairs(obj) do
+            if type(entry) == "table" then
+                local eUid = tonumber(entry.UserId or entry.PlayerId or entry.Id or entry.User or entry.uid)
+                local eName = tostring(entry.Username or entry.Name or "")
+                if (eUid and eUid == myUserIdNum) or (eName ~= "" and eName == lp.Name) then
+                    local r = ParseRankNum(entry.GlobalRank or entry.Rank or entry.Position or entry.Placement) or idx
+                    local s = ParseScoreNum(entry.Score or entry.Points or entry.Value)
+                    return r, s
+                end
+            end
+        end
+
+        -- 3. Nested list containers (Entries, Leaderboard, Top, List, Data)
+        for _, listKey in ipairs({ "Entries", "Leaderboard", "Top", "List", "Data", "Players" }) do
+            if type(obj[listKey]) == "table" then
+                local r, s = ExtractRankAndScoreFromObj(obj[listKey], depth + 1)
+                if r or s > 0 then return r, s end
+            end
+        end
+
+        return nil, 0
     end
 
     local function QueryBoard(boardId)
         local cmds = GetLeaderboardCmds()
-        if not cmds then return nil, 0, nil end
         local rank, score, rawState = nil, 0, nil
 
-        if type(cmds.Get) == "function" then
-            local okGet, state = pcall(cmds.Get, boardId)
-            if okGet and type(state) == "table" then
-                rawState = state
-                rank, score = ExtractRankAndScore(state)
+        if cmds then
+            -- Try dedicated local-player query methods first
+            for _, fnName in ipairs({ "GetLocal", "GetLocalData", "GetPersonal" }) do
+                if type(cmds[fnName]) == "function" then
+                    local okL, stL = pcall(cmds[fnName], boardId)
+                    if okL and stL ~= nil then
+                        if type(stL) == "number" then
+                            local r = ParseRankNum(stL)
+                            if r then rank = r end
+                        elseif type(stL) == "table" then
+                            rawState = stL
+                            rank, score = ExtractRankAndScoreFromObj(stL, 0)
+                        end
+                        if rank or score > 0 then return rank, score, rawState end
+                    end
+                end
+            end
+
+            if type(cmds.GetPlayer) == "function" then
+                local okP, stP = pcall(cmds.GetPlayer, boardId, myUserIdNum)
+                if okP and type(stP) == "table" then
+                    rawState = rawState or stP
+                    rank, score = ExtractRankAndScoreFromObj(stP, 0)
+                    if rank or score > 0 then return rank, score, rawState end
+                end
+            end
+
+            if type(cmds.GetRank) == "function" then
+                local okR, rVal = pcall(cmds.GetRank, boardId)
+                if okR then rank = ParseRankNum(rVal) or rank end
+            end
+            if type(cmds.GetScore) == "function" then
+                local okS, sVal = pcall(cmds.GetScore, boardId)
+                if okS then score = math.max(score, ParseScoreNum(sVal)) end
+            end
+            if rank or score > 0 then return rank, score, rawState end
+
+            -- Standard Get / GetData returning full leaderboard list
+            for _, fnName in ipairs({ "Get", "GetData" }) do
+                if type(cmds[fnName]) == "function" then
+                    local okG, stG = pcall(cmds[fnName], boardId)
+                    if okG and type(stG) == "table" then
+                        rawState = rawState or stG
+                        local r, s = ExtractRankAndScoreFromObj(stG, 0)
+                        if r then rank = r end
+                        if s > score then score = s end
+                        if rank or score > 0 then return rank, score, rawState end
+                    end
+                end
             end
         end
 
-        if not rank and score == 0 and type(cmds.GetData) == "function" then
-            local okData, stateData = pcall(cmds.GetData, boardId)
-            if okData and type(stateData) == "table" then
-                rawState = rawState or stateData
-                rank, score = ExtractRankAndScore(stateData)
+        -- Check Save.Get() cached contest/leaderboard data
+        local saveData = GetSaveData()
+        if type(saveData) == "table" then
+            for _, sKey in ipairs({ "LeaderboardContests", "Leaderboards" }) do
+                local bucket = saveData[sKey]
+                if type(bucket) == "table" and type(bucket[boardId]) == "table" then
+                    local r, s = ExtractRankAndScoreFromObj(bucket[boardId], 0)
+                    if r then rank = r end
+                    if s > score then score = s end
+                end
             end
         end
 
         return rank, score, rawState
+    end
+
+    local function ScanWorkspaceLeaderboardFallback()
+        local bestR, bestS, bestName = nil, 0, nil
+        pcall(function()
+            local things = workspace:FindFirstChild("__THINGS")
+            local lbFolder = things and things:FindFirstChild("Leaderboards")
+            if not lbFolder then return end
+            for _, model in ipairs(lbFolder:GetChildren()) do
+                local bName = model.Name
+                if not EXCLUDED_BOARDS[bName] then
+                    for _, desc in ipairs(model:GetDescendants()) do
+                        if desc:IsA("TextLabel") then
+                            local txt = desc.Text or ""
+                            -- Match local player's personal footer label e.g. "#142" or "Rank #142"
+                            local par = desc.Parent
+                            if par and (string.find(string.lower(par.Name), "local") or string.find(string.lower(par.Name), "your") or string.find(string.lower(par.Name), "player")) then
+                                local m = string.match(txt, "#([%d,]+)")
+                                if m then
+                                    local r = ParseRankNum(m)
+                                    if r and (not bestR or r < bestR) then
+                                        bestR = r
+                                        bestName = bName
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+        return bestR, bestS, bestName
     end
 
     local function GetBoardTimestamps(meta, state)
@@ -478,9 +661,10 @@ task.spawn(function()
         return false
     end
 
-    local function IsBoardExpiredOrInactive(boardId, meta, state)
+    local function IsBoardExpiredOrInactive(boardId, meta, state, hasMyRank)
         if EXCLUDED_BOARDS[boardId] then return true end
         if IsPsxBoard(boardId, meta, state) then return true end
+        if hasMyRank then return false end
 
         local nowUnix = os.time()
         local function CheckFlags(tbl)
@@ -552,9 +736,10 @@ task.spawn(function()
         for idx, boardId in ipairs(cachedBoardList) do
             local meta = boardMetaCache[boardId]
             local rank, score, rawState = QueryBoard(boardId)
+            local hasMyRank = (type(rank) == "number" and rank >= 1)
 
-            if not IsBoardExpiredOrInactive(boardId, meta, rawState) then
-                local hasActivity = (rank ~= nil) or (score > 0)
+            if not IsBoardExpiredOrInactive(boardId, meta, rawState, hasMyRank) then
+                local hasActivity = hasMyRank or (score > 0)
                 local startTs, endTs = GetBoardTimestamps(meta, rawState)
                 local isTimedActive = (endTs > nowUnix)
                 local isContest = boardContestFlag[boardId] or (type(meta) == "table" and meta.Rewards ~= nil)
@@ -562,6 +747,7 @@ task.spawn(function()
                 local dispName = (type(meta) == "table" and tostring(meta.DisplayName or meta.Title or boardId)) or boardId
 
                 local priority = 1
+                if hasMyRank then priority = priority + 25 end
                 if isTimedActive then priority = priority + 8
                 elseif isContest then priority = priority + 5 end
                 if hasActivity then priority = priority + 2 end
@@ -588,8 +774,26 @@ task.spawn(function()
             end
         end
 
+        if #validBoards == 0 or not validBoards[1].rank then
+            local wsR, wsS, wsName = ScanWorkspaceLeaderboardFallback()
+            if wsR and wsName then
+                table.insert(validBoards, 1, {
+                    boardId = wsName,
+                    name = wsName,
+                    rank = wsR,
+                    score = wsS,
+                    priority = 50,
+                    startTs = 0,
+                    endTs = 0,
+                    metaOrder = 0,
+                    order = 999,
+                })
+            end
+        end
+
         table.sort(validBoards, function(a, b)
             if a.priority ~= b.priority then return a.priority > b.priority end
+            if a.rank and b.rank and a.rank ~= b.rank then return a.rank < b.rank end
             if a.startTs ~= b.startTs then return a.startTs > b.startTs end
             if a.endTs ~= b.endTs then return a.endTs > b.endTs end
             if a.metaOrder ~= b.metaOrder then return a.metaOrder > b.metaOrder end
@@ -735,13 +939,13 @@ task.spawn(function()
                     lastText = nextText
                     body.Text = nextText
                 end
-                task.wait(1.2)
+                task.wait(1.5)
             end
         end)
     end
 
     -- ==========================================================================
-    -- FULL PS99 INVENTORY, PETS, ASSET IDs & ACCOUNT STATS SCANNER
+    -- FULL PS99 INVENTORY, PETS, ASSET IDs & ACCOUNT STATS SCANNER (CACHED + ZERO LAG)
     -- ==========================================================================
     local DIR_MAP = {
         Pet = "Pets",
@@ -767,8 +971,22 @@ task.spawn(function()
         return tostring(val):gsub("%D", "")
     end
 
+    local function ResolveAssetIcon(rawIcon, tn)
+        if not rawIcon then return "" end
+        if type(rawIcon) == "function" then
+            local ok, res = pcall(rawIcon, tn or 1)
+            if ok and res then return ExtractDigits(res) end
+            return ""
+        elseif type(rawIcon) == "table" then
+            local pick = rawIcon[tn] or rawIcon[tostring(tn)] or rawIcon[1]
+            return ExtractDigits(pick)
+        end
+        return ExtractDigits(rawIcon)
+    end
+
     local gemHistory = {}
     local eggHistory = {}
+    local itemMetaCache = {}
 
     local function ComputePerMin(histTable, curVal, nowTs)
         table.insert(histTable, { ts = nowTs, val = curVal })
@@ -790,9 +1008,7 @@ task.spawn(function()
         local lib = GetLibrary()
         if not lib then return end
 
-        local Save = SafeRequire(lib, "Client", "Save")
-        if not Save or type(Save.Get) ~= "function" then return end
-        local saveData = Save.Get()
+        local saveData = GetSaveData()
         if type(saveData) ~= "table" or type(saveData.Inventory) ~= "table" then return end
 
         local Directory = SafeRequire(lib, "Directory")
@@ -856,6 +1072,7 @@ task.spawn(function()
         local titanicCnt = 0
         local gargantuanCnt = 0
         local totalInvRap = 0
+        local stepCount = 0
 
         for clsName, bucket in pairs(inv) do
             if type(bucket) == "table" then
@@ -863,6 +1080,9 @@ task.spawn(function()
                 local dirBucket = (type(Directory) == "table" and Directory[dirKey]) or nil
 
                 for itemUid, itemData in pairs(bucket) do
+                    stepCount = stepCount + 1
+                    if stepCount % 80 == 0 then task.wait() end
+
                     if type(itemData) == "table" and itemData.id ~= nil then
                         local itemId = tostring(itemData.id)
                         if not (clsName == "Currency" and itemId == "Diamonds") then
@@ -871,81 +1091,110 @@ task.spawn(function()
                                 local pt = math.floor(tonumber(itemData.pt) or 0)
                                 local sh = (itemData.sh == true)
                                 local tn = math.floor(tonumber(itemData.tn or itemData._tier or itemData.tier) or 0)
+                                local akey = clsName .. "|" .. itemId .. "|" .. tostring(pt) .. "|" .. (sh and "1" or "0") .. "|" .. tostring(tn)
 
-                                local dirEntry = (type(dirBucket) == "table" and dirBucket[itemId]) or nil
-                                local dispName = itemId
-                                local assetId = ""
+                                local cached = itemMetaCache[akey]
+                                if not cached or (nowTs - cached.ts) > 180 then
+                                    local dirEntry = (type(dirBucket) == "table" and dirBucket[itemId]) or nil
+                                    local dispName = itemId
+                                    local assetId = ""
+                                    local isGarg, isTit, isHuge = false, false, false
 
-                                if type(dirEntry) == "table" then
-                                    dispName = tostring(dirEntry.name or dirEntry.DisplayName or itemId)
-                                    local rawThumb = (pt == 1 and dirEntry.goldenThumbnail) or dirEntry.thumbnail or dirEntry.icon or dirEntry.Icon
-                                    assetId = ExtractDigits(rawThumb)
-                                end
+                                    if type(dirEntry) == "table" then
+                                        dispName = tostring(dirEntry.name or dirEntry.DisplayName or itemId)
+                                        local rawThumb = (pt == 1 and dirEntry.goldenThumbnail) or dirEntry.thumbnail or dirEntry.icon or dirEntry.Icon
+                                        assetId = ResolveAssetIcon(rawThumb, tn)
+                                        isGarg = (dirEntry.gargantuan == true)
+                                        isTit = (dirEntry.titanic == true)
+                                        isHuge = (dirEntry.huge == true)
+                                    end
 
-                                local itemObj = nil
-                                if dispName == itemId or assetId == "" or RAPCmds then
-                                    if AbstractItem and type(AbstractItem.Get) == "function" then
-                                        local okA, absO = pcall(AbstractItem.Get, AbstractItem, itemUid)
+                                    local itemObj = nil
+                                    if type(Types) == "table" and type(Types[clsName]) == "table" and type(Types[clsName].From) == "function" then
+                                        -- Dot-call Types[clsName].From(itemData) so itemData is passed cleanly
+                                        local okF, fObj = pcall(Types[clsName].From, itemData)
+                                        if okF and fObj then itemObj = fObj end
+                                    end
+                                    if not itemObj and AbstractItem and type(AbstractItem.Get) == "function" then
+                                        local okA, absO = pcall(AbstractItem.Get, itemUid)
                                         if okA and absO then itemObj = absO end
                                     end
-                                    if not itemObj and Types and type(Types.TypeUnchecked) == "function" then
-                                        local okT, tCls = pcall(Types.TypeUnchecked, clsName)
-                                        if okT and tCls and type(tCls.From) == "function" then
-                                            local okF, fObj = pcall(tCls.From, tCls, itemData)
-                                            if okF and fObj then itemObj = fObj end
+
+                                    if itemObj then
+                                        if dispName == itemId and type(itemObj.GetName) == "function" then
+                                            local okN, nm = pcall(itemObj.GetName, itemObj)
+                                            if okN and type(nm) == "string" and nm ~= "" then dispName = nm end
+                                        end
+                                        if assetId == "" and type(itemObj.GetIcon) == "function" then
+                                            local okI, ic = pcall(itemObj.GetIcon, itemObj)
+                                            if okI and ic then assetId = ResolveAssetIcon(ic, tn) end
                                         end
                                     end
-                                end
 
-                                if itemObj then
-                                    if dispName == itemId and type(itemObj.GetName) == "function" then
-                                        local okN, nm = pcall(itemObj.GetName, itemObj)
-                                        if okN and type(nm) == "string" and nm ~= "" then dispName = nm end
+                                    local unitRap = 0
+                                    if RAPCmds and type(RAPCmds.Get) == "function" then
+                                        if itemObj then
+                                            local okR, rVal = pcall(RAPCmds.Get, itemObj)
+                                            if okR and type(rVal) == "number" and rVal > 0 then
+                                                unitRap = math.floor(rVal)
+                                            end
+                                        end
+                                        if unitRap <= 0 then
+                                            local okR2, rVal2 = pcall(RAPCmds.Get, clsName, itemData)
+                                            if okR2 and type(rVal2) == "number" and rVal2 > 0 then
+                                                unitRap = math.floor(rVal2)
+                                            end
+                                        end
                                     end
-                                    if assetId == "" and type(itemObj.GetIcon) == "function" then
-                                        local okI, ic = pcall(itemObj.GetIcon, itemObj)
-                                        if okI and ic then assetId = ExtractDigits(ic) end
-                                    end
-                                end
 
-                                local unitRap = 0
-                                if itemObj and RAPCmds and type(RAPCmds.Get) == "function" then
-                                    local okR, rVal = pcall(RAPCmds.Get, itemObj)
-                                    if okR and type(rVal) == "number" and rVal > 0 then
-                                        unitRap = math.floor(rVal)
+                                    if clsName == "Pet" then
+                                        local idLow = string.lower(itemId)
+                                        isGarg = isGarg or (string.find(idLow, "^gargantuan ") ~= nil)
+                                        isTit = isTit or (string.find(idLow, "^titanic ") ~= nil)
+                                        isHuge = isHuge or (string.find(idLow, "^huge ") ~= nil)
                                     end
+
+                                    cached = {
+                                        name = dispName,
+                                        asset_id = assetId,
+                                        rap = unitRap,
+                                        is_garg = isGarg,
+                                        is_tit = isTit,
+                                        is_huge = isHuge,
+                                        ts = nowTs,
+                                    }
+                                    itemMetaCache[akey] = cached
                                 end
 
                                 if clsName == "Pet" then
-                                    local idLow = string.lower(itemId)
-                                    local isGarg = (type(dirEntry) == "table" and dirEntry.gargantuan == true) or string.find(idLow, "^gargantuan ") ~= nil
-                                    local isTit = (type(dirEntry) == "table" and dirEntry.titanic == true) or string.find(idLow, "^titanic ") ~= nil
-                                    local isHuge = (type(dirEntry) == "table" and dirEntry.huge == true) or string.find(idLow, "^huge ") ~= nil
-                                    if isGarg then gargantuanCnt = gargantuanCnt + am
-                                    elseif isTit then titanicCnt = titanicCnt + am
-                                    elseif isHuge then hugeCnt = hugeCnt + am end
+                                    if cached.is_garg then gargantuanCnt = gargantuanCnt + am
+                                    elseif cached.is_tit then titanicCnt = titanicCnt + am
+                                    elseif cached.is_huge then hugeCnt = hugeCnt + am end
                                 end
 
-                                totalInvRap = totalInvRap + (unitRap * am)
+                                totalInvRap = totalInvRap + (cached.rap * am)
 
-                                local akey = clsName .. "|" .. itemId .. "|" .. tostring(pt) .. "|" .. (sh and "1" or "0") .. "|" .. tostring(tn)
                                 local rec = aggMap[akey]
                                 if not rec then
                                     aggMap[akey] = {
                                         c = clsName,
+                                        class = clsName,
+                                        category = clsName,
                                         id = itemId,
-                                        name = dispName,
+                                        name = cached.name,
                                         pt = pt,
                                         sh = sh,
                                         tn = tn,
                                         am = am,
-                                        rap = unitRap,
-                                        asset_id = assetId,
+                                        amount = am,
+                                        count = am,
+                                        rap = cached.rap,
+                                        asset_id = cached.asset_id,
                                     }
                                 else
                                     rec.am = rec.am + am
-                                    if rec.asset_id == "" and assetId ~= "" then rec.asset_id = assetId end
-                                    if unitRap > rec.rap then rec.rap = unitRap end
+                                    rec.amount = rec.am
+                                    rec.count = rec.am
                                 end
                             end
                         end
@@ -958,10 +1207,23 @@ task.spawn(function()
         for _, rec in pairs(aggMap) do
             table.insert(itemsFlat, rec)
         end
+        table.sort(itemsFlat, function(a, b)
+            local va = (a.rap or 0) * (a.am or 1)
+            local vb = (b.rap or 0) * (b.am or 1)
+            if va ~= vb then return va > vb end
+            return (a.am or 1) > (b.am or 1)
+        end)
+        if #itemsFlat > 250 then
+            local trimmed = {}
+            for i = 1, 250 do trimmed[i] = itemsFlat[i] end
+            itemsFlat = trimmed
+        end
 
         local primaryLb, allLbs = ScanPS99PersonalLeaderboards()
         local pSt = hudTracker[primaryLb.boardId]
         local pRank = type(primaryLb.rank) == "number" and primaryLb.rank or 0
+        local pRankText = pRank > 0 and ("#" .. FormatCommas(pRank)) or "Unranked"
+        local pBoardName = primaryLb.name or primaryLb.boardId or "None"
 
         local telPayload = {
             user_id = uid,
@@ -979,17 +1241,22 @@ task.spawn(function()
             gargantuan = gargantuanCnt,
             equipped = equippedCnt,
             max_equipped = maxEquipped,
+            lb_rank = pRank,
+            lb_rank_text = pRankText,
+            lb_name = pBoardName,
+            lb_score = primaryLb.score or 0,
             personal_lb = {
                 board_id = primaryLb.boardId or "None",
-                name = primaryLb.name or primaryLb.boardId or "None",
+                name = pBoardName,
                 rank = pRank,
-                rank_text = pRank > 0 and ("#" .. FormatCommas(pRank)) or "Unranked",
+                rank_text = pRankText,
                 rank_delta = pSt and pSt.rankDelta or 0,
                 score = primaryLb.score or 0,
                 score_delta = pSt and pSt.scoreDelta or 0,
             },
             leaderboards = allLbs,
             items_flat = itemsFlat,
+            items = itemsFlat,
             ts = nowTs,
         }
 
@@ -1057,11 +1324,11 @@ task.spawn(function()
     pcall(WriteHeartbeat)
     task.spawn(function()
         if not game:IsLoaded() then pcall(function() game.Loaded:Wait() end) end
-        task.wait(3.0)
+        task.wait(4.0)
         pcall(CreateRightHud)
         while getgenv and getgenv().__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER do
             pcall(WriteFullTelemetry)
-            task.wait(12.0)
+            task.wait(18.0)
         end
     end)
 
@@ -1072,7 +1339,7 @@ task.spawn(function()
 end)
 """
 
-LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v5.5: High-Contrast Account Name Overlay
+LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v5.6: High-Contrast Account Name Overlay
 if getgenv and getgenv().__XUANTAM_TAB_OVERLAY then return end
 if getgenv then getgenv().__XUANTAM_TAB_OVERLAY = true end
 
@@ -1406,14 +1673,14 @@ class HwidResetWorker:
 
 
 # ==============================================================================
-# ULTRA-LIGHTWEIGHT SYSTEM MONITOR (/proc DIRECT READ -> ~0.13% CPU)
+# ULTRA-LIGHTWEIGHT SYSTEM MONITOR (/proc DIRECT READ -> ~0.10% CPU)
 # ==============================================================================
 class SystemMonitor:
     def __init__(self):
         self._prev_proc_ticks = None
         self._prev_sys_ticks = None
         self._ncpu = max(1, os.cpu_count() or 1)
-        self._last_cpu = 0.13
+        self._last_cpu = 0.10
         self._last_ram = 1.2
         self.sys_ram_pct = 50.0
 
@@ -1616,6 +1883,17 @@ def protect_termux_from_oom():
 
     run_cmd(["settings", "put", "global", "settings_enable_monitor_phantom_procs", "false"], timeout=4)
     run_cmd(["device_config", "put", "activity_manager", "max_phantom_processes", "2147483647"], timeout=4)
+
+    # Tune Android VM memory reclamation to reduce multi-tab OOM kills
+    for sysctl_path, val in (
+        ("/proc/sys/vm/swappiness", "100"),
+        ("/proc/sys/vm/vfs_cache_pressure", "200"),
+    ):
+        try:
+            with open(sysctl_path, "w") as f:
+                f.write(val)
+        except Exception:
+            pass
 
     try:
         with open("/sys/power/wake_lock", "w") as f:
@@ -1888,6 +2166,19 @@ def _get_bridge_roots(known_pkgs=None):
         _CACHED_BRIDGE_ROOTS = roots
         _CACHED_BRIDGE_TS = now
     return _CACHED_BRIDGE_ROOTS
+
+
+def purge_stale_heartbeat_for_uid(uid, known_pkgs=None):
+    """Deletes old heartbeat.json before relaunching a tab so stale disconnects never trigger an instant loop."""
+    if not uid:
+        return
+    for root in _get_bridge_roots(known_pkgs):
+        hb_file = os.path.join(root, str(uid), "heartbeat.json")
+        if os.path.isfile(hb_file):
+            try:
+                os.remove(hb_file)
+            except Exception:
+                pass
 
 
 def read_all_heartbeats(known_pkgs=None):
@@ -2701,14 +2992,14 @@ class XuantamRejoinManager:
         now = time.time()
         self.sys_mon.get_cpu_ram()
 
-        if (now - self.last_sync_at) >= int(self.cfg.get("sync_interval_sec", 15)):
+        if (now - self.last_sync_at) >= int(self.cfg.get("sync_interval_sec", 18)):
             self.last_sync_at = now
             self.sync_packages(initial=False)
 
         stored_map = self.pkg_store.get("packages", {})
         all_pkgs = list(stored_map.keys())
 
-        if self.cfg.get("auto_deploy_lua", True) and (now - self.last_audit_at) >= int(self.cfg.get("autoexec_audit_sec", 12)):
+        if self.cfg.get("auto_deploy_lua", True) and (now - self.last_audit_at) >= int(self.cfg.get("autoexec_audit_sec", 15)):
             self.last_audit_at = now
             _, repaired, _ = verify_and_repair_autoexecute(known_pkgs=all_pkgs, force_rewrite=False)
             if repaired > 0:
@@ -2721,7 +3012,7 @@ class XuantamRejoinManager:
         tel_by_uid, tel_by_user = read_all_telemetry(known_pkgs=all_pkgs)
 
         any_booting = False
-        boot_settle_sec = int(self.cfg.get("boot_settle_sec", 50))
+        boot_settle_sec = int(self.cfg.get("boot_settle_sec", 60))
         for pkg, info in stored_map.items():
             if not info.get("enabled", True):
                 continue
@@ -2756,17 +3047,23 @@ class XuantamRejoinManager:
             hb = hb_by_uid.get(uid) or hb_by_user.get(uname.lower())
             tel = tel_by_uid.get(uid) or tel_by_user.get(uname.lower())
 
+            launched_at = rt.get("launched_at", 0.0)
+            fresh_hb = False
             if hb:
-                if hb.get("user_id"):
-                    uid = str(hb["user_id"])
-                    info["user_id"] = uid
-                if hb.get("username"):
-                    uname = str(hb["username"])
-                    info["username"] = uname
-                rt["fps"] = int(hb.get("fps") or 0)
-                rt["ping_ms"] = int(hb.get("ping_ms") or 0)
-                rt["world_ready"] = bool(hb.get("world_ready"))
-                rt["last_hb_ts"] = int(hb.get("ts") or 0)
+                hb_ts = int(hb.get("ts") or 0)
+                # Only trust heartbeat written AFTER this tab was launched
+                if launched_at <= 0 or hb_ts >= int(launched_at) - 2:
+                    fresh_hb = True
+                    if hb.get("user_id"):
+                        uid = str(hb["user_id"])
+                        info["user_id"] = uid
+                    if hb.get("username"):
+                        uname = str(hb["username"])
+                        info["username"] = uname
+                    rt["fps"] = int(hb.get("fps") or 0)
+                    rt["ping_ms"] = int(hb.get("ping_ms") or 0)
+                    rt["world_ready"] = bool(hb.get("world_ready"))
+                    rt["last_hb_ts"] = hb_ts
 
             is_proc_running = pkg in running_procs
             if is_proc_running:
@@ -2780,34 +3077,45 @@ class XuantamRejoinManager:
             if not enabled:
                 rt["status"] = "Disabled"
             elif is_proc_running:
-                elapsed_boot = now - rt.get("launched_at", 0)
+                elapsed_boot = now - launched_at if launched_at > 0 else 999
                 hb_age = now - rt.get("last_hb_ts", 0) if rt.get("last_hb_ts", 0) > 0 else 9999
 
-                if hb and hb.get("error_prompt") and hb_age < 30:
+                if fresh_hb and hb.get("error_prompt") and hb_age < 35:
                     err_c = hb.get("error_code") or "ERR"
                     rt["status"] = f"Disconnected ({err_c})"
                     self.add_log(f"{mask_name(uname, self.cfg.get('mask_usernames'))} mất kết nối ({err_c}) -> Rejoin")
                     stop_roblox_package(pkg)
-                    rt["cooldown_until"] = now + int(self.cfg.get("crash_cooldown_sec", 18))
+                    purge_stale_heartbeat_for_uid(uid, known_pkgs=all_pkgs)
+                    rt["last_hb_ts"] = 0
+                    rt["world_ready"] = False
+                    rt["launched_at"] = 0.0
+                    rt["cooldown_until"] = now + int(self.cfg.get("crash_cooldown_sec", 22))
                     self.hwid_worker.request_reset(f"Disconnect {err_c}")
-                elif rt["world_ready"] and hb_age <= int(self.cfg.get("heartbeat_timeout_sec", 105)):
+                    is_proc_running = False
+                elif rt["world_ready"] and hb_age <= int(self.cfg.get("heartbeat_timeout_sec", 135)):
                     rt["status"] = "Joined"
-                elif elapsed_boot < int(self.cfg.get("boot_grace_sec", 130)):
+                elif elapsed_boot < int(self.cfg.get("boot_grace_sec", 160)):
                     rt["status"] = "Booting"
-                elif hb_age > int(self.cfg.get("heartbeat_timeout_sec", 105)):
+                elif hb_age > int(self.cfg.get("heartbeat_timeout_sec", 135)):
                     rt["status"] = "Frozen -> Restart"
                     self.add_log(f"{mask_name(uname, self.cfg.get('mask_usernames'))} treo heartbeat > {hb_age:.0f}s -> Khởi động lại")
                     stop_roblox_package(pkg)
+                    purge_stale_heartbeat_for_uid(uid, known_pkgs=all_pkgs)
                     if self.cfg.get("auto_clear_cache_on_crash", True):
                         clear_package_transient_cache(pkg)
-                    rt["cooldown_until"] = now + int(self.cfg.get("crash_cooldown_sec", 18))
+                    rt["last_hb_ts"] = 0
+                    rt["world_ready"] = False
+                    rt["launched_at"] = 0.0
+                    rt["cooldown_until"] = now + int(self.cfg.get("crash_cooldown_sec", 22))
                     self.hwid_worker.request_reset("Tab Frozen")
+                    is_proc_running = False
                 else:
                     rt["status"] = "Loading"
             else:
-                if rt.get("launched_at", 0) > 0 and (now - rt["launched_at"]) > 15 and rt.get("cooldown_until", 0) < now:
+                if launched_at > 0 and (now - launched_at) > 15 and rt.get("cooldown_until", 0) < now:
                     rt["crashes"] += 1
-                    rt["cooldown_until"] = now + int(self.cfg.get("crash_cooldown_sec", 18))
+                    rt["cooldown_until"] = now + int(self.cfg.get("crash_cooldown_sec", 22))
+                    purge_stale_heartbeat_for_uid(uid, known_pkgs=all_pkgs)
                     if self.cfg.get("auto_clear_cache_on_crash", True):
                         clear_package_transient_cache(pkg)
                     self.add_log(f"{mask_name(uname, self.cfg.get('mask_usernames'))} bị thoát/crash -> Đợi {self.cfg.get('crash_cooldown_sec')}s")
@@ -2817,13 +3125,13 @@ class XuantamRejoinManager:
                 if now < rt.get("cooldown_until", 0):
                     rem = int(rt["cooldown_until"] - now)
                     rt["status"] = f"Cooldown ({rem}s)"
-                elif self.sys_mon.sys_ram_pct >= float(self.cfg.get("ram_pause_threshold", 90.0)):
+                elif self.sys_mon.sys_ram_pct >= float(self.cfg.get("ram_pause_threshold", 92.0)):
                     rt["status"] = f"RAM High ({self.sys_mon.sys_ram_pct:.0f}%)"
                     relieve_system_memory()
                 elif any_booting:
                     rt["status"] = "Waiting Boot"
-                elif (now - self.last_launch_global) < int(self.cfg.get("stagger_delay_sec", 35)):
-                    rem = int(self.cfg.get("stagger_delay_sec", 35) - (now - self.last_launch_global))
+                elif (now - self.last_launch_global) < int(self.cfg.get("stagger_delay_sec", 40)):
+                    rem = int(self.cfg.get("stagger_delay_sec", 40) - (now - self.last_launch_global))
                     rt["status"] = f"Queue ({rem}s)"
                 else:
                     blocked_list = set(self.cfg.get("blocked_accounts") or [])
@@ -2831,13 +3139,17 @@ class XuantamRejoinManager:
                         self.rotate_account_from_pool(pkg)
 
                     uri = self.cfg.get("active_vng_launch_uri") if (ed == "VNG" and self.cfg.get("active_vng_launch_uri")) else self.cfg.get("active_launch_uri")
+                    purge_stale_heartbeat_for_uid(uid, known_pkgs=all_pkgs)
+                    rt["last_hb_ts"] = 0
+                    rt["world_ready"] = False
                     rt["status"] = "Launching..."
                     rt["launched_at"] = time.time()
                     self.last_launch_global = rt["launched_at"]
                     any_booting = True
                     self.hwid_worker.request_reset(f"Launch {pkg}")
                     self.add_log(f"Mở [{ed}] {mask_name(uname, self.cfg.get('mask_usernames'))} ({pkg})")
-                    launch_roblox_package(pkg, uri, noka_wait_sec=self.cfg.get("noka_auth_wait_sec", 4))
+                    if launch_roblox_package(pkg, uri, noka_wait_sec=self.cfg.get("noka_auth_wait_sec", 4)):
+                        is_proc_running = True
                     rt["status"] = "Booting"
 
             tab_entry = {
@@ -2846,7 +3158,7 @@ class XuantamRejoinManager:
                 "username": uname,
                 "user_id": uid,
                 "status": rt["status"],
-                "running": bool(pkg in get_running_roblox_processes([pkg])),
+                "running": bool(is_proc_running),
                 "fps": rt["fps"],
                 "ping_ms": rt["ping_ms"],
                 "ram_mb": rt["ram_mb"],
@@ -2855,7 +3167,7 @@ class XuantamRejoinManager:
             snapshot_tabs.append(tab_entry)
 
             acc_key = uid if uid else pkg
-            if tel or hb or tab_entry["running"]:
+            if tel or hb or is_proc_running:
                 snapshot_accounts[acc_key] = {
                     "heartbeat": hb or {
                         "user_id": acc_key,
@@ -2946,7 +3258,7 @@ class XuantamRejoinManager:
                 self.monitor_tick()
                 self.render_running_dashboard()
 
-                sleep_steps = max(1, int(self.cfg.get("loop_interval_sec", 5)))
+                sleep_steps = max(1, int(self.cfg.get("loop_interval_sec", 6)))
                 for _ in range(sleep_steps * 2):
                     if cmd_queue:
                         cmd = cmd_queue.pop(0)
@@ -3139,22 +3451,22 @@ class XuantamRejoinManager:
             if ch == "0":
                 break
             elif ch == "1":
-                v = input("Giãn cách mở tab (giây, mặc định 35): ").strip()
+                v = input("Giãn cách mở tab (giây, mặc định 40): ").strip()
                 if v.isdigit() and int(v) >= 5:
                     self.cfg["stagger_delay_sec"] = int(v)
                     self.save_all()
             elif ch == "2":
-                v = input("Thời gian chờ boot (giây, mặc định 130): ").strip()
+                v = input("Thời gian chờ boot (giây, mặc định 160): ").strip()
                 if v.isdigit() and int(v) >= 30:
                     self.cfg["boot_grace_sec"] = int(v)
                     self.save_all()
             elif ch == "3":
-                v = input("Thời gian nghỉ sau crash (giây, mặc định 18): ").strip()
+                v = input("Thời gian nghỉ sau crash (giây, mặc định 22): ").strip()
                 if v.isdigit() and int(v) >= 5:
                     self.cfg["crash_cooldown_sec"] = int(v)
                     self.save_all()
             elif ch == "4":
-                v = input("Ngưỡng RAM % tạm dừng mở thêm tab (mặc định 90): ").strip()
+                v = input("Ngưỡng RAM % tạm dừng mở thêm tab (mặc định 92): ").strip()
                 if v.isdigit() and 50 <= int(v) <= 99:
                     self.cfg["ram_pause_threshold"] = float(v)
                     self.save_all()
