@@ -201,13 +201,13 @@ DEFAULT_CONFIG = {
     "change_acc_captcha_lock": True,
     "check_ui_time": 180,
     "boot_grace_sec": 130,
-    "boot_settle_sec": 50,
+    "boot_settle_sec": 120,            # Max wait fallback for previous tab world_ready signal
     "noka_auth_wait_sec": 4,
     "crash_cooldown_sec": 18,
     "auto_clear_cache_on_crash": True,
     "auto_block": False,
     "hold_delta_mode": "auto",
-    "stagger_delay_sec": 35,
+    "stagger_delay_sec": 15,           # Post-ready delay (s) after previous tab enters game stably
     "loop_interval_sec": 8,            # 8s event-driven sleep -> <0.03% Termux CPU on Android 10
     "sync_interval_sec": 45,           # O(1) stat-checked package sync
     "autoexec_audit_sec": 45,          # O(1) stat-checked Autoexecute audit
@@ -2015,9 +2015,9 @@ LEGACY_LUA_FILENAMES = (
 )
 
 LUA_CONSOLE_BRIDGE = r"""--!optimize 2
--- Managed by XUANTAM REJOIN v5.1 SVIP: Ultra-Light Staggered Local Heartbeat Bridge (v17)
--- Zero idle per-frame Heartbeat listener | Private-server safe | Strict disconnect debounce
-local BRIDGE_VER = 17
+-- Managed by XUANTAM REJOIN v5.2 SVIP: Ultra-Light Staggered Local Heartbeat Bridge (v18)
+-- Zero idle per-frame Heartbeat listener | Fast 2.5s boot ready probe | Strict disconnect debounce
+local BRIDGE_VER = 18
 local okG, genv = pcall(function()
     return type(getgenv) == "function" and getgenv() or nil
 end)
@@ -2251,7 +2251,7 @@ task.spawn(function()
         local libRef = nil
 
         local function writeHb()
-            if not isAlive() then return end
+            if not isAlive() then return false end
 
             -- Refresh UserId if it was 0 during very early boot
             if uidNum <= 0 then
@@ -2275,7 +2275,7 @@ task.spawn(function()
             end
 
             local fps = sampleFps()
-            if not isAlive() then return end
+            if not isAlive() then return false end
 
             local pingMs = 0
             pcall(function()
@@ -2300,6 +2300,7 @@ task.spawn(function()
             local gameLoaded = (game:IsLoaded() == true)
             local worldReady = gameLoaded
             if gameLoaded and isPs99 and ReplicatedStorage then
+                worldReady = false
                 pcall(function()
                     if not libRef or not libRef.Parent then
                         libRef = ReplicatedStorage:FindFirstChild("Library")
@@ -2328,24 +2329,41 @@ task.spawn(function()
                 pkg_hint = pkgHint,
                 ts = tsNow,
             }
+            local wroteOk = false
             local okEnc, enc = pcall(HttpService.JSONEncode, HttpService, payload)
             if okEnc and type(enc) == "string" and enc ~= "" then
                 local okW = pcall(wf, hbPath, enc)
-                if not okW then
+                if okW then
+                    wroteOk = true
+                else
                     ensureDirs()
-                    pcall(wf, hbPath, enc)
+                    wroteOk = (pcall(wf, hbPath, enc)) == true
                 end
             end
+            return (worldReady == true) and wroteOk
         end
 
-        -- Stagger multi-tab disk writes so 10 tabs don't write on the same millisecond
-        local phase = (uidNum > 0 and (uidNum % 5)) or 0
-        pcall(writeHb)
-        if phase > 0 and isAlive() then task.wait(phase) end
+        -- Fast 2.5s probe during initial load (skip phase sleep); once world_ready, apply phase stagger once + 10s steady-state
+        local phaseApplied = false
+        local okHb, lastWorldReady = pcall(writeHb)
+        lastWorldReady = (okHb and lastWorldReady == true)
         while isAlive() do
-            task.wait(10.0)
+            if not lastWorldReady then
+                task.wait(2.5)
+            else
+                if not phaseApplied then
+                    phaseApplied = true
+                    local phase = (uidNum > 0 and (uidNum % 5)) or 0
+                    if phase > 0 then
+                        task.wait(phase)
+                        if not isAlive() then break end
+                    end
+                end
+                task.wait(10.0)
+            end
             if not isAlive() then break end
-            pcall(writeHb)
+            okHb, lastWorldReady = pcall(writeHb)
+            lastWorldReady = (okHb and lastWorldReady == true)
         end
     end)
 
@@ -6933,9 +6951,9 @@ def print_menu(cfg):
 def _make_initial_tab_state(now, idx, stagger):
     fk_step = max(stagger, 90)
     return {
-        "status": "Initializing" if idx == 0 else f"Waiting turn ({idx * stagger}s)...",
+        "status": "Initializing" if idx == 0 else "Wait prev tab ready...",
         "color": C_YELLOW,
-        "next_launch_at": now + (idx * stagger),
+        "next_launch_at": now,
         "launched_at": 0.0,
         "last_force_kill": now + (idx * fk_step),
         "was_running": False,
@@ -6993,10 +7011,11 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
         return pkg_map
 
     # Parse and validate ALL numeric settings BEFORE installing signal handlers / spawning workers
-    stagger = _safe_int(cfg.get("stagger_delay_sec", 35), 35, lo=12, hi=600)
+    stagger = _safe_int(cfg.get("stagger_delay_sec", 15), 15, lo=3, hi=600)
     check_ui_time = _safe_int(cfg.get("check_ui_time", 180), 180, lo=90, hi=1800)
     boot_grace_sec = _safe_int(cfg.get("boot_grace_sec", 130), 130, lo=60, hi=1800)
-    boot_settle_sec = _safe_int(cfg.get("boot_settle_sec", 50), 50, lo=25, hi=600)
+    boot_settle_sec = _safe_int(cfg.get("boot_settle_sec", 120), 120, lo=30, hi=600)
+    bridge_enabled = bool(cfg.get("auto_deploy_lua", True) and cfg.get("deploy_console_bridge", True))
     crash_cooldown_sec = _safe_int(cfg.get("crash_cooldown_sec", 18), 18, lo=10, hi=300)
     hb_timeout = _safe_int(cfg.get("heartbeat_timeout_sec", 105), 105, lo=55, hi=1200)
     loop_sleep = _safe_int(cfg.get("loop_interval_sec", 8), 8, lo=3, hi=60)
@@ -7086,6 +7105,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     last_trim_at = 0.0
     last_pkg_save_at = now
     next_global_launch_at = now
+    active_launch_pkg = None
     need_autoexec_sync = False
     restarting_pkg = None
     restarting_since = 0.0
@@ -7116,6 +7136,9 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         state.pop(rp, None)
                         if restarting_pkg == rp:
                             restarting_pkg = None
+                        if active_launch_pkg == rp:
+                            active_launch_pkg = None
+                            next_global_launch_at = max(next_global_launch_at, now + min(stagger, 5))
                         add_log(f"[Sync] Auto-removed uninstalled app: {rp}")
                     for add_idx, ap in enumerate(add_pkgs):
                         uname, uid = extract_account_info(ap)
@@ -7143,16 +7166,39 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 pids = get_running_pids(pkg_list)
                 shield_running_roblox_pids(pids)
 
-                # Exclude preexisting_running tabs from blocking new launches/recoveries
-                booting_pkgs = {
-                    q for q in pkg_list
-                    if (q in pids)
-                    and (q in state)
-                    and (not state[q]["preexisting_running"])
-                    and (not state[q]["session_world_ready"])
-                    and (state[q]["launched_at"] > 0.0)
-                    and ((now - state[q]["launched_at"]) < boot_settle_sec)
-                }
+                # Exclude preexisting_running tabs from blocking new launches/recoveries;
+                # when console bridge is disabled, avoid 120s boot stall and use stagger fallback.
+                if bridge_enabled:
+                    booting_pkgs = {
+                        q for q in pkg_list
+                        if (q in pids)
+                        and (q in state)
+                        and (not state[q]["preexisting_running"])
+                        and (not state[q]["session_world_ready"])
+                        and (state[q]["launched_at"] > 0.0)
+                        and ((now - state[q]["launched_at"]) < boot_settle_sec)
+                    }
+                else:
+                    booting_pkgs = set()
+
+                if active_launch_pkg is not None:
+                    a_st = state.get(active_launch_pkg)
+                    if a_st is None or active_launch_pkg not in pids or a_st["launched_at"] <= 0.0:
+                        booting_pkgs.discard(active_launch_pkg)
+                        active_launch_pkg = None
+                        next_global_launch_at = max(next_global_launch_at, now + min(stagger, 5))
+                    elif a_st["session_world_ready"]:
+                        booting_pkgs.discard(active_launch_pkg)
+                        active_launch_pkg = None
+                    elif (now - a_st["launched_at"]) >= boot_settle_sec:
+                        p_prev = active_launch_pkg
+                        active_launch_pkg = None
+                        booting_pkgs.discard(p_prev)
+                        next_global_launch_at = max(next_global_launch_at, now + stagger)
+                        add_log(
+                            f"[Queue] {p_prev} no ready signal after {boot_settle_sec}s -> next tab in {stagger}s."
+                        )
+
                 any_tab_booting = bool(booting_pkgs)
                 restart_started_this_tick = False
 
@@ -7169,6 +7215,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 if (
                     (need_autoexec_sync or (now - last_autoexec_audit_at) >= autoexec_audit_sec)
                     and not any_tab_booting
+                    and active_launch_pkg is None
                 ):
                     last_autoexec_audit_at = now
                     need_autoexec_sync = False
@@ -7313,7 +7360,11 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                             pkg_map_dirty = True
 
                     pid = pids.get(p)
-                    other_tab_booting = restart_started_this_tick or any(q != p for q in booting_pkgs)
+                    other_tab_booting = (
+                        restart_started_this_tick
+                        or any(q != p for q in booting_pkgs)
+                        or (active_launch_pkg is not None and active_launch_pkg != p)
+                    )
 
                     # Case-insensitive auto_block evaluated AFTER HB lookup; also stops running blocked tabs
                     if cfg.get("auto_block") and (
@@ -7327,6 +7378,9 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                             booting_pkgs.discard(p)
                             any_tab_booting = bool(booting_pkgs) or restart_started_this_tick
                             now = time.time()
+                            if active_launch_pkg == p:
+                                active_launch_pkg = None
+                                next_global_launch_at = max(next_global_launch_at, now + min(stagger, 5))
                             _reset_tab_stopped_state(st, now + 60.0, "Blocked", C_RED)
                             add_log(f"[Block] Stopped blocked tab {p} ({uname}).")
                         else:
@@ -7338,13 +7392,16 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                     if (
                         force_kill_min > 0
                         and pid
-                        and (not (any_tab_booting or restart_started_this_tick))
+                        and (not (any_tab_booting or restart_started_this_tick or active_launch_pkg is not None))
                         and (restarting_pkg is None)
                         and (now - st["last_force_kill"]) >= (force_kill_min * 60)
                     ):
                         force_stop_package(p)
                         pids.pop(p, None)
                         now = time.time()
+                        if active_launch_pkg == p:
+                            active_launch_pkg = None
+                            next_global_launch_at = max(next_global_launch_at, now + min(stagger, 5))
                         st["last_force_kill"] = now
                         _reset_tab_stopped_state(
                             st, now + crash_cooldown_sec, f"Scheduled restart ({crash_cooldown_sec}s)...", C_YELLOW
@@ -7358,6 +7415,9 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
                     if not pid:
                         if st["was_running"]:
+                            if active_launch_pkg == p:
+                                active_launch_pkg = None
+                                next_global_launch_at = max(next_global_launch_at, now + min(stagger, 5))
                             st["crash_timestamps"].append(now)
                             crashes_recent = len(st["crash_timestamps"])
                             cooldown = crash_cooldown_sec if crashes_recent < 2 else min(75, crash_cooldown_sec * crashes_recent)
@@ -7449,6 +7509,9 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 force_stop_package(p)
                             pids.pop(p, None)
                             now = time.time()
+                            if active_launch_pkg == p:
+                                active_launch_pkg = None
+                                next_global_launch_at = max(next_global_launch_at, now + min(stagger, 5))
                             _reset_tab_stopped_state(
                                 st, now + crash_cooldown_sec, f"DC ({ecode}) - Cooldown...", C_YELLOW
                             )
@@ -7463,9 +7526,17 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         if world_is_ready:
                             if not st["session_world_ready"]:
                                 st["world_ready_since"] = now
-                            st["session_world_ready"] = True
-                            booting_pkgs.discard(p)
-                            any_tab_booting = bool(booting_pkgs) or restart_started_this_tick
+                                st["session_world_ready"] = True
+                                booting_pkgs.discard(p)
+                                any_tab_booting = bool(booting_pkgs) or restart_started_this_tick
+                                if not st["preexisting_running"]:
+                                    next_global_launch_at = max(next_global_launch_at, now + stagger)
+                                    if active_launch_pkg == p:
+                                        active_launch_pkg = None
+                                    add_log(f"[Ready] {p} stable in-game -> next tab in {stagger}s.")
+                            else:
+                                booting_pkgs.discard(p)
+                                any_tab_booting = bool(booting_pkgs) or restart_started_this_tick
                             if restarting_pkg == p:
                                 restarting_pkg = None
                             fps_v = hb.get("fps", "?")
@@ -7485,6 +7556,9 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                             force_stop_package(p)
                             pids.pop(p, None)
                             now = time.time()
+                            if active_launch_pkg == p:
+                                active_launch_pkg = None
+                                next_global_launch_at = max(next_global_launch_at, now + min(stagger, 5))
                             _reset_tab_stopped_state(
                                 st, now + crash_cooldown_sec, f"Frozen - Cooldown ({crash_cooldown_sec}s)...", C_YELLOW
                             )
@@ -7509,6 +7583,9 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 force_stop_package(p)
                                 pids.pop(p, None)
                                 now = time.time()
+                                if active_launch_pkg == p:
+                                    active_launch_pkg = None
+                                    next_global_launch_at = max(next_global_launch_at, now + min(stagger, 5))
                                 _reset_tab_stopped_state(
                                     st, now + crash_cooldown_sec, f"Re-syncing Lua ({crash_cooldown_sec}s)...", C_YELLOW
                                 )
@@ -7524,16 +7601,22 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 st["color"] = C_CYAN
 
                 # 7. Pass 2: Fair FIFO/priority launch selection (anti-starvation)
+                waiting_launch_candidates = list(launch_candidates)
                 if launch_candidates and not stop_event.is_set():
                     now = time.time()
-                    if any_tab_booting or restart_started_this_tick:
+                    if any_tab_booting or restart_started_this_tick or active_launch_pkg is not None:
+                        if active_launch_pkg is not None:
+                            short_ap = active_launch_pkg.rsplit(".", 1)[-1][:10]
+                            wait_lbl = f"Wait prev ready ({short_ap})..."
+                        else:
+                            wait_lbl = "Wait prev ready..."
                         for cp in launch_candidates:
-                            state[cp]["status"] = "Queue holding (settling tab)..."
+                            state[cp]["status"] = wait_lbl
                             state[cp]["color"] = C_YELLOW
                     elif now < next_global_launch_at:
-                        rem_g = max(1, int(next_global_launch_at - now))
+                        rem_g = max(1, int(math.ceil(next_global_launch_at - now)))
                         for cp in launch_candidates:
-                            state[cp]["status"] = f"Queue wait ({rem_g}s)..."
+                            state[cp]["status"] = f"Prev ready - wait ({rem_g}s)..."
                             state[cp]["color"] = C_YELLOW
                     elif mon.sys_ram_pct >= ram_pause:
                         if (now - last_light_drop_at) >= 30.0:
@@ -7552,8 +7635,9 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                             )
                         )
                         p_win = launch_candidates[0]
-                        for cp in launch_candidates[1:]:
-                            state[cp]["status"] = "Queue holding (waiting turn)..."
+                        waiting_launch_candidates = launch_candidates[1:]
+                        for cp in waiting_launch_candidates:
+                            state[cp]["status"] = "Wait prev ready..."
                             state[cp]["color"] = C_YELLOW
 
                         # O(1) stat-cached installed verification
@@ -7594,8 +7678,19 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
                             now = time.time()
                             if launched_ok:
-                                any_tab_booting = True
-                                next_global_launch_at = now + stagger
+                                if bridge_enabled:
+                                    active_launch_pkg = p_win
+                                    booting_pkgs.add(p_win)
+                                    any_tab_booting = True
+                                    short_w = p_win.rsplit(".", 1)[-1][:10]
+                                    for cp in waiting_launch_candidates:
+                                        state[cp]["status"] = f"Wait prev ready ({short_w})..."
+                                else:
+                                    active_launch_pkg = None
+                                    next_global_launch_at = now + stagger
+                                    rem_g = max(1, int(math.ceil(next_global_launch_at - now)))
+                                    for cp in waiting_launch_candidates:
+                                        state[cp]["status"] = f"Prev ready - wait ({rem_g}s)..."
                                 rr_counter += 1
                                 st_w["rr_order"] = rr_counter
                                 st_w["was_running"] = True
@@ -7683,8 +7778,15 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 sys.stdout.write(prefix + "\033[K\n".join(buf) + "\033[K\033[J\n")
                 sys.stdout.flush()
 
-                # Event-driven sleep (0 wasted wakeups, <1ms Ctrl+C reaction)
-                stop_event.wait(loop_sleep)
+                # Adaptive event-driven sleep (0 wasted wakeups in steady state, fast ready detection & exact post-ready wake)
+                wait_s = float(loop_sleep)
+                if active_launch_pkg is not None or any_tab_booting:
+                    wait_s = min(wait_s, 3.0)
+                elif waiting_launch_candidates:
+                    now_end = time.time()
+                    if next_global_launch_at > now_end:
+                        wait_s = min(wait_s, max(1.0, (next_global_launch_at - now_end) + 0.15))
+                stop_event.wait(wait_s)
 
             except Exception as exc:
                 add_log(f"[Err] Tick recovered: {type(exc).__name__}: {exc}")
@@ -7973,7 +8075,9 @@ def option_open_all_tabs(cfg, pkg_map):
     else:
         print(f"{C_YELLOW}[Autoexec] Tool Lua OFF (Safe-Mode).{C_RESET}")
 
-    delay = _safe_int(cfg.get("stagger_delay_sec", 35), 35, lo=5, hi=600)
+    delay = _safe_int(cfg.get("stagger_delay_sec", 15), 15, lo=3, hi=600)
+    ready_max_wait = _safe_int(cfg.get("boot_settle_sec", 120), 120, lo=30, hi=600)
+    bridge_enabled = bool(cfg.get("auto_deploy_lua", True) and cfg.get("deploy_console_bridge", True))
     noka_wait = _safe_float(cfg.get("noka_auth_wait_sec", 4.0), 4.0, lo=0.5, hi=30.0)
     ram_pause = _safe_float(cfg.get("ram_pause_threshold", 88.0), 88.0, lo=55.0, hi=98.0)
     default_pid = str(cfg.get("default_place_id") or PS99_PLACE_ID).strip() or PS99_PLACE_ID
@@ -7981,7 +8085,13 @@ def option_open_all_tabs(cfg, pkg_map):
     ab_on = bool(cfg.get("auto_block"))
 
     mon = SystemMonitor()
-    print(f"\n{C_CYAN}Opening {len(pkgs)} tab(s) with {delay}s stagger delay (Ctrl+C to stop)...{C_RESET}")
+    if bridge_enabled:
+        print(
+            f"\n{C_CYAN}Opening {len(pkgs)} tab(s): wait prev tab stable in-game (max {ready_max_wait}s) "
+            f"-> {delay}s delay (Ctrl+C to stop)...{C_RESET}"
+        )
+    else:
+        print(f"\n{C_CYAN}Opening {len(pkgs)} tab(s) with {delay}s stagger delay (bridge OFF, Ctrl+C to stop)...{C_RESET}")
     try:
         for i, p in enumerate(pkgs, 1):
             info = pkg_map.get(p, {})
@@ -8014,7 +8124,68 @@ def option_open_all_tabs(cfg, pkg_map):
                 continue
             shield_running_roblox_pids(get_running_pids(pkgs), force=True)
             if i < len(pkgs):
-                time.sleep(delay)
+                if bridge_enabled:
+                    launch_ts = time.time()
+                    deadline = launch_ts + ready_max_wait
+                    last_probe = 0.0
+                    tab_ready = False
+                    tab_exited = False
+                    print(f"  {C_CYAN}[~] Waiting for {p} to enter game stably (max {ready_max_wait}s)...{C_RESET}")
+                    while time.time() < deadline:
+                        cur_pids = get_running_pids([p], force_full=False)
+                        if p not in cur_pids:
+                            tab_exited = True
+                            print(f"  {C_YELLOW}[!] {p} exited/crashed during boot -> moving to next tab.{C_RESET}")
+                            break
+                        now_poll = time.time()
+                        if (uname == "Unknown" or not uid) and (now_poll - last_probe) >= 10.0:
+                            last_probe = now_poll
+                            u_new, id_new = extract_account_info(p)
+                            if u_new != "Unknown":
+                                uname = u_new
+                            if id_new:
+                                uid = str(id_new)
+                        try:
+                            hb_by_uid, hb_by_user = read_all_heartbeats([p], missing_pkgs=True)
+                        except TypeError:
+                            hb_by_uid, hb_by_user = read_all_heartbeats([p])
+                        hb = None
+                        if uid and uid in hb_by_uid:
+                            hb = hb_by_uid[uid]
+                        elif uname != "Unknown" and uname.lower() in hb_by_user:
+                            hb = hb_by_user[uname.lower()]
+                        if hb is None:
+                            for cand_hb in hb_by_uid.values():
+                                if cand_hb.get("_owner_pkg") == p:
+                                    hb = cand_hb
+                                    break
+                        if hb is None:
+                            for cand_hb in hb_by_user.values():
+                                if cand_hb.get("_owner_pkg") == p:
+                                    hb = cand_hb
+                                    break
+                        if hb is not None:
+                            hb_ts = _safe_int(hb.get("ts"), 0)
+                            world_is_ready = bool(hb["world_ready"]) if "world_ready" in hb else bool(hb.get("game_loaded"))
+                            if hb_ts >= int(launch_ts - 3) and world_is_ready:
+                                tab_ready = True
+                                break
+                        rem_wait = deadline - time.time()
+                        if rem_wait <= 0:
+                            break
+                        time.sleep(min(2.5, rem_wait))
+
+                    if tab_ready:
+                        print(f"  {C_GREEN}[✓] {p} stable in-game! Waiting {delay}s before next tab...{C_RESET}")
+                        time.sleep(delay)
+                    elif not tab_exited:
+                        print(
+                            f"  {C_YELLOW}[!] {p} no ready signal after {ready_max_wait}s (fallback) "
+                            f"-> waiting {delay}s before next tab...{C_RESET}"
+                        )
+                        time.sleep(delay)
+                else:
+                    time.sleep(delay)
         print(f"{C_GREEN}[✓] Open-all sequence finished.{C_RESET}")
     except KeyboardInterrupt:
         print(f"\n{C_YELLOW}[!] Interrupted by user.{C_RESET}")
@@ -8559,8 +8730,8 @@ def option_configuration(cfg, pkg_map=None):
         ("loop_interval_sec", "Monitor Loop Interval (sec)", "int", 3, 60),
         ("sync_interval_sec", "Package Rescan Interval (sec)", "int", 15, 600),
         ("autoexec_audit_sec", "Autoexec Audit Interval (sec)", "int", 15, 600),
-        ("stagger_delay_sec", "Stagger Delay Between Tabs (s)", "int", 12, 600),
-        ("boot_settle_sec", "Boot Settle Wait per Tab (s)", "int", 25, 600),
+        ("stagger_delay_sec", "Post-Ready Delay Next Tab (s)", "int", 3, 600),
+        ("boot_settle_sec", "Max Wait Tab Ready Fallback (s)", "int", 30, 600),
         ("boot_grace_sec", "Boot Grace Before Freeze (s)", "int", 60, 1800),
         ("check_ui_time", "Check UI Timeout (sec)", "int", 90, 1800),
         ("heartbeat_timeout_sec", "Heartbeat Freeze Timeout (s)", "int", 55, 1200),
@@ -8616,6 +8787,8 @@ def option_configuration(cfg, pkg_map=None):
             cfg["deploy_tab_overlay"] = False
             cfg["android10_ultra_tuning"] = True
             cfg["loop_interval_sec"] = 8
+            cfg["stagger_delay_sec"] = 15
+            cfg["boot_settle_sec"] = 120
             atomic_write_json(CONFIG_PATH, cfg)
             protect_termux_from_oom(force=True, android10_ultra=True)
             sync_pkgs = list(pkg_map.keys()) if pkg_map else []
