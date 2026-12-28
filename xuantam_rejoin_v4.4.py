@@ -749,9 +749,10 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
 
--- ==================== CẤU HÌNH ====================
+-- ==================== ĐỌC CẤU HÌNH TỪ GETGENV ====================
 local function ParseStringList(val)
     local list = {}
     if type(val) == "string" then
@@ -778,6 +779,11 @@ local env = (type(getgenv) == "function" and getgenv()) or _G
 local userCfg = type(env.LeaderboardConfig) == "table" and env.LeaderboardConfig or {}
 
 local CONFIG = {
+    WEBHOOK_URL = tostring(userCfg.Webhook or userCfg.WEBHOOK_URL or ""),
+    PING_ID = tostring(userCfg.ID or userCfg.PingID or ""),
+    TOP_LIMIT = tonumber(userCfg.MaxTopNotify or userCfg.TOP_LIMIT) or 1000,
+    REPORT_INTERVAL = tonumber(userCfg.NotifyInterval or userCfg.REPORT_INTERVAL) or 3600,
+    MAX_BOARDS_DISPLAY = tonumber(userCfg.MaxBoardsDisplay) or 2,
     PREFERRED_KEYWORDS = ParseStringList(userCfg.PreferredKeyword or userCfg.PREFERRED_KEYWORDS),
 }
 
@@ -788,15 +794,20 @@ local EXCLUDED_BOARDS = {
     BestPet = true,
     Achievements = true,
     Quests = true,
-    MysteryStoreSales = true,
+    MysteryStoreSales = true, -- BXH mùa trước
 }
 
 for _, extraExclude in ipairs(ParseStringList(userCfg.ExcludeBoards)) do
     EXCLUDED_BOARDS[extraExclude] = true
 end
 
+-- Màu hiển thị HUD & Viền Discord Embed
 local COLOR_UP_HEX = "#3CE87A"
 local COLOR_DOWN_HEX = "#FF4D4F"
+local EMBED_COLOR_UP = 3066993      -- Xanh lá (#2ECC71)
+local EMBED_COLOR_DOWN = 15548997   -- Đỏ (#ED4245)
+local EMBED_COLOR_SAME = 3447003    -- Xanh nước biển (#3498DB)
+
 local MAX_DISPLAY_ORDER = 2147483647
 local GUI_NAME = "Auto_Leaderboard_HUD"
 
@@ -883,6 +894,15 @@ local function FormatDeltaBadge(delta)
     end
 end
 
+local function FormatMention(rawId)
+    local s = tostring(rawId or ""):match("^%s*(.-)%s*$")
+    if s == "" then return nil end
+    if s:match("^%d+$") then
+        return "<@" .. s .. ">"
+    end
+    return s
+end
+
 local function SafeRequire(parent, ...)
     local cur = parent
     for _, name in ipairs({ ... }) do
@@ -898,11 +918,21 @@ local function GetVietnamTime()
     return os.date("!%H:%M:%S", os.time() + 7 * 3600)
 end
 
--- ==================== QUÉT BXH PS99 MỚI NHẤT (BỎ PSX) ====================
+local function GetVietnamFullDateTime()
+    return os.date("!%H:%M:%S - %d/%m/%Y", os.time() + 7 * 3600)
+end
+
+local function FormatDuration(seconds)
+    local s = math.max(0, math.floor(seconds))
+    local m = math.floor(s / 60)
+    local rem = s % 60
+    return string.format("%02d:%02d", m, rem)
+end
+
+-- ==================== QUÉT ĐA BXH HIỆN TẠI (PS99 + PSX) ====================
 local LeaderboardCmds = nil
 local boardMetaCache = {}
 local boardContestFlag = {}
-local boardSourceHint = {}
 
 local function GetLibrary()
     return ReplicatedStorage:FindFirstChild("Library")
@@ -921,7 +951,7 @@ local function CollectCandidateBoardIds()
     local ids = {}
     local seen = {}
 
-    local function AddId(id, meta, isContest, sourceHint)
+    local function AddId(id, meta, isContest)
         if type(id) == "string" and id ~= "" and not seen[id] then
             seen[id] = true
             table.insert(ids, id)
@@ -932,9 +962,6 @@ local function CollectCandidateBoardIds()
             end
             if isContest then
                 boardContestFlag[id] = true
-            end
-            if type(sourceHint) == "string" and sourceHint ~= "" then
-                boardSourceHint[id] = sourceHint
             end
         end
     end
@@ -949,7 +976,7 @@ local function CollectCandidateBoardIds()
             local mod = SafeRequire(dir, dName)
             if type(mod) == "table" then
                 for k, v in pairs(mod) do
-                    AddId(k, v, isContest, dName)
+                    AddId(k, v, isContest)
                 end
             end
         end
@@ -965,14 +992,14 @@ local function CollectCandidateBoardIds()
                     local ok, mod = pcall(require, folder)
                     if ok and type(mod) == "table" then
                         for k, v in pairs(mod) do
-                            AddId(k, v, isContest, folder:GetFullName())
+                            AddId(k, v, isContest)
                         end
                     end
                 else
                     for _, child in ipairs(folder:GetChildren()) do
                         if child:IsA("ModuleScript") then
                             local ok, mod = pcall(require, child)
-                            AddId(child.Name, ok and mod or nil, isContest, child:GetFullName())
+                            AddId(child.Name, ok and mod or nil, isContest)
                         end
                     end
                 end
@@ -986,9 +1013,9 @@ local function CollectCandidateBoardIds()
         if okAll and type(allBoards) == "table" then
             for k, v in pairs(allBoards) do
                 if type(k) == "string" then
-                    AddId(k, v, false, nil)
+                    AddId(k, v, false)
                 elseif type(v) == "string" then
-                    AddId(v, nil, false, nil)
+                    AddId(v, nil, false)
                 end
             end
         end
@@ -1063,49 +1090,8 @@ local function GetBoardTimestamps(meta, state)
     return startTs, endTs
 end
 
-local function IsPsxBoard(boardId, meta, state)
-    local idLower = string.lower(tostring(boardId or ""))
-    if string.find(idLower, "psx", 1, true) or string.find(idLower, "petsimx", 1, true) then
-        return true
-    end
-
-    local hintLower = string.lower(tostring(boardSourceHint[boardId] or ""))
-    if hintLower ~= "" and string.find(hintLower, "psx", 1, true) then
-        return true
-    end
-
-    local function CheckTable(tbl)
-        if type(tbl) ~= "table" then return false end
-        if tbl.IsPSX == true or tbl.PSX == true then
-            return true
-        end
-        for _, field in ipairs({ tbl.World, tbl.Game, tbl.Category, tbl.Group, tbl.Tag, tbl.Title, tbl.DisplayName }) do
-            if type(field) == "string" then
-                local fl = string.lower(field)
-                if string.find(fl, "psx", 1, true) or string.find(fl, "pet simulator x", 1, true) then
-                    return true
-                end
-            end
-        end
-        return false
-    end
-
-    if CheckTable(meta) or CheckTable(state) then
-        return true
-    end
-    if type(state) == "table" and (CheckTable(state.Config) or CheckTable(state.Metadata)) then
-        return true
-    end
-
-    return false
-end
-
 local function IsBoardExpiredOrInactive(boardId, meta, state)
     if EXCLUDED_BOARDS[boardId] then
-        return true
-    end
-
-    if IsPsxBoard(boardId, meta, state) then
         return true
     end
 
@@ -1143,7 +1129,7 @@ end
 local cachedBoardList = nil
 local lastListScan = 0
 
-local function GetLatestPS99Board()
+local function GetAllActiveBoards()
     local now = os.clock()
     if not cachedBoardList or #cachedBoardList == 0 or (now - lastListScan) >= 15 then
         lastListScan = now
@@ -1162,13 +1148,12 @@ local function GetLatestPS99Board()
             local startTs, endTs = GetBoardTimestamps(meta, rawState)
             local isTimedActive = (endTs > nowUnix)
             local isContest = boardContestFlag[boardId] or (type(meta) == "table" and meta.Rewards ~= nil)
-            local metaOrder = (type(meta) == "table" and tonumber(meta.Order or meta.Index)) or 0
 
             local priority = 1
             if isTimedActive then
-                priority = priority + 8
+                priority = priority + 6
             elseif isContest then
-                priority = priority + 5
+                priority = priority + 4
             end
 
             if hasActivity then
@@ -1178,7 +1163,7 @@ local function GetLatestPS99Board()
             local idLower = string.lower(boardId)
             for _, kw in ipairs(CONFIG.PREFERRED_KEYWORDS) do
                 if kw ~= "" and string.find(idLower, string.lower(kw), 1, true) then
-                    priority = priority + 20
+                    priority = priority + 10
                     break
                 end
             end
@@ -1189,14 +1174,11 @@ local function GetLatestPS99Board()
                 score = score,
                 priority = priority,
                 startTs = startTs,
-                endTs = endTs,
-                metaOrder = metaOrder,
                 order = idx,
             })
         end
     end
 
-    -- Luôn chọn BXH PS99 mới nhất (StartTime / EndTime / Order mới nhất)
     table.sort(validBoards, function(a, b)
         if a.priority ~= b.priority then
             return a.priority > b.priority
@@ -1204,20 +1186,183 @@ local function GetLatestPS99Board()
         if a.startTs ~= b.startTs then
             return a.startTs > b.startTs
         end
-        if a.endTs ~= b.endTs then
-            return a.endTs > b.endTs
-        end
-        if a.metaOrder ~= b.metaOrder then
-            return a.metaOrder > b.metaOrder
-        end
-        return a.order > b.order
+        return a.order < b.order
     end)
 
-    return validBoards[1] or {
-        boardId = "None",
-        rank = nil,
-        score = 0,
+    local finalBoards = {}
+    for _, item in ipairs(validBoards) do
+        table.insert(finalBoards, item)
+        if #finalBoards >= CONFIG.MAX_BOARDS_DISPLAY then
+            break
+        end
+    end
+
+    if #finalBoards == 0 then
+        table.insert(finalBoards, {
+            boardId = "None",
+            rank = nil,
+            score = 0,
+        })
+    end
+
+    return finalBoards
+end
+
+-- ==================== DISCORD WEBHOOK REPORT ====================
+local function GetHttpRequestFunc()
+    if type(request) == "function" then return request end
+    if type(http_request) == "function" then return http_request end
+    if type(syn) == "table" and type(syn.request) == "function" then return syn.request end
+    if type(fluxus) == "table" and type(fluxus.request) == "function" then return fluxus.request end
+    if type(http) == "table" and type(http.request) == "function" then return http.request end
+    return nil
+end
+
+local function GetRewardLabel(rank)
+    if not rank or rank < 1 then
+        return "Không có"
+    end
+    if rank <= 3 then
+        return "+1 Gargantuan Crystal Dumpling Monkey"
+    elseif rank <= 6 then
+        return "+1 Rainbow Shiny Titanic Swirl Frog"
+    elseif rank <= 13 then
+        return "+1 Golden Shiny Titanic Swirl Frog"
+    elseif rank <= 103 then
+        return "+1 Rainbow Titanic Swirl Frog"
+    elseif rank <= 253 then
+        return "+1 Shiny Titanic Swirl Frog"
+    elseif rank <= 503 then
+        return "+1 Golden Titanic Swirl Frog"
+    elseif rank <= 1003 then
+        return "+1 Titanic Swirl Frog"
+    elseif rank <= 10000 then
+        return "+1 Huge Puffy Piggy"
+    else
+        return "Không có"
+    end
+end
+
+local function SendDiscordLeaderboardEmbed(boardData, prevRank, prevScore)
+    local url = tostring(CONFIG.WEBHOOK_URL or ""):gsub("%s+", "")
+    if url == "" then return false end
+
+    local reqFunc = GetHttpRequestFunc()
+    if not reqFunc then return false end
+
+    local lp = Players.LocalPlayer
+    local accName = (lp and lp.Name) or "Unknown"
+    local rank = boardData.rank
+    if not rank or rank > CONFIG.TOP_LIMIT then
+        return false
+    end
+
+    -- Xác định màu viền & mũi tên theo biến động thứ hạng
+    local embedColor = EMBED_COLOR_SAME
+    local rankStatusText
+
+    if not prevRank or prevRank > CONFIG.TOP_LIMIT then
+        embedColor = EMBED_COLOR_UP
+        rankStatusText = string.format("#%s 🟢 ⬆️ (Mới vào Top %s)", FormatCommas(rank), FormatCommas(CONFIG.TOP_LIMIT))
+    else
+        local diff = prevRank - rank
+        if diff > 0 then
+            embedColor = EMBED_COLOR_UP
+            rankStatusText = string.format("#%s 🟢 ⬆️ (Tăng +%s hạng)", FormatCommas(rank), FormatCommas(diff))
+        elseif diff < 0 then
+            embedColor = EMBED_COLOR_DOWN
+            rankStatusText = string.format("#%s 🔴 ⬇️ (Giảm -%s hạng)", FormatCommas(rank), FormatCommas(math.abs(diff)))
+        else
+            embedColor = EMBED_COLOR_SAME
+            rankStatusText = string.format("#%s 🔵 — (Giữ nguyên hạng)", FormatCommas(rank))
+        end
+    end
+
+    -- Xác định biến động điểm số
+    local scoreStatusText = FormatCommas(boardData.score)
+    if type(prevScore) == "number" and prevScore > 0 then
+        local scoreDiff = boardData.score - prevScore
+        if scoreDiff > 0 then
+            scoreStatusText = string.format("%s (🟢 ⬆️ Tăng +%s)", scoreStatusText, FormatCommas(scoreDiff))
+        elseif scoreDiff < 0 then
+            scoreStatusText = string.format("%s (🔴 ⬇️ Giảm -%s)", scoreStatusText, FormatCommas(math.abs(scoreDiff)))
+        else
+            scoreStatusText = string.format("%s (🔵 — Giữ nguyên)", scoreStatusText)
+        end
+    end
+
+    local mentionText = FormatMention(CONFIG.PING_ID)
+    local intervalMinutes = math.max(1, math.floor(CONFIG.REPORT_INTERVAL / 60))
+    local footerIntervalStr = (CONFIG.REPORT_INTERVAL % 3600 == 0)
+        and (tostring(math.floor(CONFIG.REPORT_INTERVAL / 3600)) .. " tiếng")
+        or (tostring(intervalMinutes) .. " phút")
+
+    local payload = {
+        username = "xuantam bxh event",
+        content = mentionText,
+        allowed_mentions = {
+            parse = { "users", "roles", "everyone" },
+        },
+        embeds = {
+            {
+                title = "📊 BÁO CÁO BẢNG XẾP HẠNG PS99",
+                color = embedColor,
+                fields = {
+                    {
+                        name = "👤 Tài khoản",
+                        value = string.format("`%s`", accName),
+                        inline = false,
+                    },
+                    {
+                        name = "🏆 Bảng XH",
+                        value = string.format("`%s`", tostring(boardData.boardId)),
+                        inline = false,
+                    },
+                    {
+                        name = "📈 Thứ hạng",
+                        value = string.format("`%s`", rankStatusText),
+                        inline = false,
+                    },
+                    {
+                        name = "🎁 Phần thưởng",
+                        value = string.format("`%s`", GetRewardLabel(rank)),
+                        inline = false,
+                    },
+                    {
+                        name = "⭐ Điểm số",
+                        value = string.format("`%s`", scoreStatusText),
+                        inline = false,
+                    },
+                    {
+                        name = "🕒 Giờ VN",
+                        value = string.format("`%s`", GetVietnamFullDateTime()),
+                        inline = false,
+                    },
+                },
+                footer = {
+                    text = string.format("xuantam bxh event • Cập nhật mỗi %s trong Top %s", footerIntervalStr, FormatCommas(CONFIG.TOP_LIMIT)),
+                },
+            },
+        },
     }
+
+    local okEncode, jsonBody = pcall(function()
+        return HttpService:JSONEncode(payload)
+    end)
+    if not okEncode then return false end
+
+    task.spawn(function()
+        pcall(reqFunc, {
+            Url = url,
+            Method = "POST",
+            Headers = {
+                ["Content-Type"] = "application/json",
+            },
+            Body = jsonBody,
+        })
+    end)
+
+    return true
 end
 
 -- ==================== GIAO DIỆN HUD GÓC PHẢI ====================
@@ -1275,7 +1420,7 @@ local function CreateRightHud()
         if oldPg then pcall(oldPg.Destroy, oldPg) end
     end
 
-    local W, H = 275, 114
+    local W, H = 290, 174
 
     local sg = Instance.new("ScreenGui")
     sg.Name = GUI_NAME
@@ -1312,7 +1457,7 @@ local function CreateRightHud()
     title.Size = UDim2.new(1, -18, 0, 20)
     title.Position = UDim2.new(0, 10, 0, 5)
     title.BackgroundTransparency = 1
-    title.Text = "AUTO LB PS99"
+    title.Text = "AUTO LB PS99 + PSX"
     title.Font = Enum.Font.GothamBold
     title.TextSize = 12
     title.TextColor3 = Color3.fromRGB(48, 208, 255)
@@ -1325,10 +1470,10 @@ local function CreateRightHud()
     body.Position = UDim2.new(0, 10, 0, 25)
     body.BackgroundTransparency = 1
     body.RichText = true
-    body.Text = "Đang quét BXH PS99..."
+    body.Text = "Đang quét 2 BXH..."
     body.Font = Enum.Font.GothamMedium
     body.TextSize = 11
-    body.LineHeight = 1.18
+    body.LineHeight = 1.15
     body.TextColor3 = Color3.fromRGB(242, 246, 250)
     body.TextXAlignment = Enum.TextXAlignment.Left
     body.TextYAlignment = Enum.TextYAlignment.Top
@@ -1340,42 +1485,77 @@ local function CreateRightHud()
 
     local lastLbFetch = 0
     local lastLayerCheck = 0
-    local cachedBoard = GetLatestPS99Board()
+    local cachedBoards = GetAllActiveBoards()
     local lastText = ""
 
     local hudTracker = {}
 
-    local function UpdateHudDeltas(b)
-        local id = b and b.boardId
-        if not id or id == "None" then return end
+    local function UpdateHudDeltas(boards)
+        for _, b in ipairs(boards) do
+            local id = b.boardId
+            if id and id ~= "None" then
+                local st = hudTracker[id]
+                if not st then
+                    st = {
+                        lastRank = b.rank,
+                        rankDelta = 0,
+                        lastScore = (b.score and b.score > 0) and b.score or nil,
+                        scoreDelta = 0,
+                    }
+                    hudTracker[id] = st
+                else
+                    if type(b.rank) == "number" then
+                        if type(st.lastRank) == "number" and b.rank ~= st.lastRank then
+                            st.rankDelta = st.lastRank - b.rank
+                        end
+                        st.lastRank = b.rank
+                    end
 
-        local st = hudTracker[id]
-        if not st then
-            st = {
-                lastRank = b.rank,
-                rankDelta = 0,
-                lastScore = (b.score and b.score > 0) and b.score or nil,
-                scoreDelta = 0,
-            }
-            hudTracker[id] = st
-        else
-            if type(b.rank) == "number" then
-                if type(st.lastRank) == "number" and b.rank ~= st.lastRank then
-                    st.rankDelta = st.lastRank - b.rank
+                    if type(b.score) == "number" and b.score > 0 then
+                        if type(st.lastScore) == "number" and b.score ~= st.lastScore then
+                            st.scoreDelta = b.score - st.lastScore
+                        end
+                        st.lastScore = b.score
+                    end
                 end
-                st.lastRank = b.rank
-            end
-
-            if type(b.score) == "number" and b.score > 0 then
-                if type(st.lastScore) == "number" and b.score ~= st.lastScore then
-                    st.scoreDelta = b.score - st.lastScore
-                end
-                st.lastScore = b.score
             end
         end
     end
 
-    UpdateHudDeltas(cachedBoard)
+    UpdateHudDeltas(cachedBoards)
+
+    local discordHistory = {}
+    local nextReportTime = os.clock() + CONFIG.REPORT_INTERVAL
+
+    local function ProcessDiscordCheck(boards)
+        for _, b in ipairs(boards) do
+            if b.boardId ~= "None" and b.rank and b.rank >= 1 and b.rank <= CONFIG.TOP_LIMIT then
+                local prev = discordHistory[b.boardId]
+                SendDiscordLeaderboardEmbed(
+                    b,
+                    prev and prev.lastSentRank or nil,
+                    prev and prev.lastSentScore or nil
+                )
+                discordHistory[b.boardId] = {
+                    lastSentRank = b.rank,
+                    lastSentScore = b.score,
+                }
+            else
+                if b.boardId ~= "None" then
+                    discordHistory[b.boardId] = nil
+                end
+            end
+        end
+    end
+
+    task.spawn(function()
+        task.wait(3.0)
+        if not sg.Parent then return end
+        ForceHudAboveOverlays(sg)
+        cachedBoards = GetAllActiveBoards()
+        UpdateHudDeltas(cachedBoards)
+        ProcessDiscordCheck(cachedBoards)
+    end)
 
     local function Render()
         local now = os.clock()
@@ -1387,26 +1567,39 @@ local function CreateRightHud()
 
         if (now - lastLbFetch) >= 0.8 then
             lastLbFetch = now
-            cachedBoard = GetLatestPS99Board()
-            UpdateHudDeltas(cachedBoard)
+            cachedBoards = GetAllActiveBoards()
+            UpdateHudDeltas(cachedBoards)
+        end
+
+        if now >= nextReportTime then
+            nextReportTime = now + CONFIG.REPORT_INTERVAL
+            ProcessDiscordCheck(cachedBoards)
         end
 
         local curPlayer = Players.LocalPlayer
         local accName = EscapeRichText((curPlayer and curPlayer.Name) or "Unknown")
-        local st = hudTracker[cachedBoard.boardId]
-
-        local rankStr = cachedBoard.rank and ("#" .. FormatCommas(cachedBoard.rank)) or "Unranked"
-        local scoreStr = FormatCommas(cachedBoard.score)
-        local rankDeltaBadge = st and FormatDeltaBadge(st.rankDelta) or ""
-        local scoreDeltaBadge = st and FormatDeltaBadge(st.scoreDelta) or ""
-
-        local nextText = table.concat({
+        local lines = {
             "Tên: " .. accName .. " | " .. GetVietnamTime(),
-            "Board: " .. EscapeRichText(cachedBoard.boardId),
-            "Rank: " .. rankStr .. rankDeltaBadge,
-            "Score: " .. scoreStr .. scoreDeltaBadge,
-        }, "\n")
+        }
 
+        for i, b in ipairs(cachedBoards) do
+            local st = hudTracker[b.boardId]
+            local rankStr = b.rank and ("#" .. FormatCommas(b.rank)) or "Unranked"
+            local scoreStr = FormatCommas(b.score)
+
+            local rankDeltaBadge = st and FormatDeltaBadge(st.rankDelta) or ""
+            local scoreDeltaBadge = st and FormatDeltaBadge(st.scoreDelta) or ""
+
+            table.insert(lines, string.format("BXH %d: %s", i, EscapeRichText(b.boardId)))
+            table.insert(lines, string.format(" -> Rank: %s%s", rankStr, rankDeltaBadge))
+            table.insert(lines, string.format(" -> Score: %s%s", scoreStr, scoreDeltaBadge))
+        end
+
+        local hasWebhook = tostring(CONFIG.WEBHOOK_URL or ""):gsub("%s+", "") ~= ""
+        local whStatus = hasWebhook and ("Check sau: " .. FormatDuration(nextReportTime - now)) or "Chưa gắn Webhook"
+        table.insert(lines, "Discord: " .. whStatus)
+
+        local nextText = table.concat(lines, "\n")
         if nextText ~= lastText then
             lastText = nextText
             body.Text = nextText
