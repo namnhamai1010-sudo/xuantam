@@ -1,0 +1,5883 @@
+#!/usr/bin/env python3
+"""
+================================================================================
+  XUANTAM REJOIN v5.0 - Ultra-Low Footprint PS99 Auto-Rejoin Engine & TUI
+  Platform   : Android / Cloud Phone (Termux + Root) | Linux CLI compatible
+  Default    : Pet Simulator 99 (Place ID: 8737899170, Universe ID: 3317771874)
+  Telemetry  : 100% Local File Bridge + Optional Discord Alerts
+  Upgrades v5.0:
+    1. Independent 10-state PS99 State Machine per tab + confirm_strikes debounce.
+    2. Full Roblox/PS99 error classification (277/279/260/272/769/772/773/278/
+       267/268/273/264/524/529/403/Auth/Logout/Ban/Captcha) + Universe-aware
+       sub-place transition guard (World <-> Event World / Trading Plaza).
+    3. Staggered Rejoin Queue (max_concurrent_launches=1), per-tab launch mutex,
+       min_free_ram_mb RAM-aware stagger, exponential backoff + jitter,
+       stable_uptime_reset_seconds, and Global Network/529 Circuit Breaker.
+    4. Ultra-Low Footprint: 5-tier short-circuit evaluation, O(tabs) direct PID
+       check, persistent reusable shell with hard timeouts & reaping, stat-gated
+       bridge & incremental log tailer, bounded ring buffers, adaptive sleep,
+       atomic fsync+replace writes, rotating file logs, and daemon heartbeat.
+    5. Decoupled responsive Dark-Slate ANSI TUI (Termux 44-col cards + wide PC
+       table, non-blocking hotkeys, dirty+hash dedup) & true zero-render
+       --headless / --quiet mode.
+    6. Removed legacy leaderboard HUD (xuantam_leaderboard_hud.lua) + auto-cleanup
+       from Autoexecute dirs & fixed connection lifecycle leaks in Lua suite.
+    7. 100% backward-compatible with all 34 v4.4 config keys, packages.json,
+       Noka/Delta detection, QT+VNG VIP share links, cookies, and Option 15.
+================================================================================
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import collections
+import dataclasses
+import enum
+import glob
+import json
+import logging
+import logging.handlers
+import os
+import random
+import re
+import select
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import unicodedata
+import urllib.error
+import urllib.request
+import uuid
+import zipfile
+from urllib.parse import parse_qs, urlparse
+
+try:
+    import ssl as _ssl_mod  # noqa: F401
+    HAS_WORKING_SSL = True
+except ImportError:
+    HAS_WORKING_SSL = False
+
+try:
+    import termios
+    import tty
+except ImportError:
+    termios = None
+    tty = None
+
+# ==============================================================================
+# CONSTANTS, VERSION & PRE-COMPILED REGEXES
+# ==============================================================================
+APP_TITLE = "XUANTAM"
+APP_VERSION = "5.0"
+PS99_PLACE_ID = "8737899170"
+PS99_UNIVERSE_ID = 3317771874
+
+DEFAULT_DISCORD_HWID_URL = (
+    "https://discord.com/channels/1453032030328721438/1539179968737706024/1541511232480219288"
+)
+
+BASE_DIR = "/storage/emulated/0/Download/xuantam_rejoin"
+if not os.path.exists("/storage/emulated/0/Download"):
+    BASE_DIR = os.path.expanduser("~/xuantam_rejoin")
+
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+PACKAGES_PATH = os.path.join(BASE_DIR, "packages.json")
+COOKIES_POOL_PATH = "/storage/emulated/0/Download/cookies.txt"
+CUSTOM_POOL_PATH = os.path.join(BASE_DIR, "custom_accounts.txt")
+LOGS_DIR = os.path.join(BASE_DIR, "logs")
+TOOL_LOG_PATH = os.path.join(LOGS_DIR, "xuantam_rejoin.log")
+TOOL_HEARTBEAT_PATH = os.path.join(BASE_DIR, "tool_heartbeat.json")
+
+# Pre-compiled regexes (compiled once at import time -> O(1) reuse per tick)
+_RE_USER_ID = re.compile(r'(?:UserId|userId|user_id)["\'>:=\s]+(\d{5,15})')
+_RE_USERNAME = re.compile(r'(?:Username|username|user_name)["\'>:=\s]+([A-Za-z0-9_]{3,20})')
+_RE_PLACE_GAME = re.compile(r"/games/(\d+)")
+_RE_PLACE_ID = re.compile(r"placeId=(\d+)", re.IGNORECASE)
+_RE_LINK_CODE = re.compile(r"(?:privateServerLinkCode|linkCode)=([A-Za-z0-9_-]+)", re.IGNORECASE)
+_RE_SHARE_CODE = re.compile(r"[?&]code=([A-Za-z0-9_-]+)")
+_RE_SHARE_VALID = re.compile(r"^[A-Za-z0-9_-]+$")
+_RE_ANDROID_ID_ATTR = re.compile(r'name="android_id"[^>]*value="([0-9a-fA-F]{8,32})"')
+_RE_ANDROID_ID_LOOSE = re.compile(r"android_id[^0-9a-fA-F]{1,24}([0-9a-fA-F]{16})")
+_RE_PKG_TAG = re.compile(r"<package\b([^>]+)>")
+_RE_PKG_NAME_ATTR = re.compile(r'\bname="([^"]+)"')
+_RE_PKG_CODEPATH_ATTR = re.compile(r'\bcodePath="([^"]+)"')
+_RE_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_RE_DISCORD_MSG_URL = re.compile(
+    r"(?:discord(?:app)?\.com)/channels/(@me|\d{15,22})/(\d{15,22})/(\d{15,22})",
+    re.IGNORECASE,
+)
+_RE_LOG_ERR_CODE = re.compile(
+    r"(?:Error\s*Code\s*[:=]\s*|ErrorPrompt[^\n]{0,60}?(?:Code|M[ãa]\s*[Ll][ỗo]i)?\s*[:=(]\s*"
+    r"|M[ãa]\s*[Ll][ỗo]i\s*[:=]\s*"
+    r"|disconnect(?:ed)?(?:\s+from\s+game|\s+with)?\s+(?:error\s+)?code\s*[:=]?\s*"
+    r"|Kick(?:ed)?(?:\s+from\s+experience|\s+with\s+code)?\s*[:(]\s*)"
+    r"(260|264|267|268|272|273|277|278|279|403|524|529|769|772|773)\b"
+    r"|\bID\s*=\s*(17)\b",
+    re.IGNORECASE,
+)
+_RE_LOG_AUTH = re.compile(
+    r"(?:account\s+(?:has\s+been\s+)?(?:banned|deleted|terminated|moderated|suspended|locked)"
+    r"|you\s+have\s+been\s+(?:logged\s+out|banned|terminated)"
+    r"|(?:account|user)\s+(?:has\s+been\s+)?logged\s+out"
+    r"|invalid\s+(?:credentials|auth(?:entication)?\s*token|roblosecurity|account\s+cookie)"
+    r"|(?:account|user|login|roblox)\s+auth(?:entication)?\s+failed"
+    r"|authentication\s+failed[^\n]{0,40}log\s*in"
+    r"|captcha\s+(?:challenge|required)\s+(?:to\s+)?(?:continue|log\s*in|verify))",
+    re.IGNORECASE,
+)
+_RE_LOG_TELEPORT = re.compile(
+    r"(?:TeleportService|StartTeleport|Teleporting\s+to\s+place(?:\s+(\d+))?"
+    r"|(?:!\s*)?Joining\s+game\s+['\"]?[0-9a-f-]+['\"]?\s+place\s+(\d+)|!\s*Joining\s+game|placeid[:=](\d+))",
+    re.IGNORECASE,
+)
+_RE_LOG_PLACE_UNIVERSE = re.compile(
+    r"(?:placeid|place_id)\s*[:=]\s*(\d+)|universeid\s*[:=]\s*(\d+)",
+    re.IGNORECASE,
+)
+_RE_LOG_HOME_EJECT = re.compile(
+    r"(?:MainActivity|HomeActivity|LandingActivity|LoginActivity|LuaApp|AppShell|Return\s+to\s+Home)",
+    re.IGNORECASE,
+)
+_RE_DUMPSYS_FOCUS = re.compile(
+    r"(?:mCurrentFocus|mFocusedApp|topResumedActivity|mResumedActivity)[^\n]*?([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)/([A-Za-z0-9_.$]+)"
+)
+_RE_HOME_ACTIVITY_HINT = re.compile(
+    r"(?:launcher|home|nexus|trebuchet|quickstep|redfinger|ugphone|ldcloud)",
+    re.IGNORECASE,
+)
+_RE_ROBLOX_APP_HOME = re.compile(
+    r"(?:LoginActivity|MainActivity|AppShell|SplashActivity|WebViewActivity|ProtocolLaunch)",
+    re.IGNORECASE,
+)
+_RE_HTTP_ERR_CODE = re.compile(r"\b(403|524|529|260|264|267|268|272|273|277|278|279|769|772|773)\b")
+
+# Original 34 keys preserved 100% + additive v5.0 keys with safe defaults
+LEGACY_DEFAULT_CONFIG: dict[str, object] = {
+    "default_place_id": PS99_PLACE_ID,
+    "active_launch_uri": f"roblox://placeId={PS99_PLACE_ID}",
+    "active_label": f"Pet Sim 99 ({PS99_PLACE_ID})",
+    "active_vng_launch_uri": "",
+    "active_vng_label": "",
+    "check_executor_method": "auto",
+    "change_accounts": False,
+    "change_accounts_custom": False,
+    "change_acc_face_id": False,
+    "change_acc_captcha_lock": True,
+    "check_ui_time": 180,
+    "boot_grace_sec": 130,
+    "boot_settle_sec": 50,
+    "noka_auth_wait_sec": 4,
+    "crash_cooldown_sec": 18,
+    "auto_clear_cache_on_crash": True,
+    "auto_block": False,
+    "hold_delta_mode": "auto",
+    "stagger_delay_sec": 35,
+    "loop_interval_sec": 5,
+    "sync_interval_sec": 15,
+    "autoexec_audit_sec": 12,
+    "auto_sync_packages": True,
+    "ram_pause_threshold": 90.0,
+    "ram_kill_threshold": 96.0,
+    "heartbeat_timeout_sec": 105,
+    "auto_deploy_lua": True,
+    "mask_usernames": True,
+    "auto_reset_hwid": False,
+    "discord_token": "",
+    "discord_hwid_url": DEFAULT_DISCORD_HWID_URL,
+    "hwid_reset_cooldown_sec": 60,
+    "blocked_accounts": [],
+    "used_cookies": [],
+}
+
+ADDITIVE_DEFAULT_CONFIG: dict[str, object] = {
+    # Queue & Timers
+    "max_concurrent_launches": 1,
+    "launch_stagger_seconds": 35,
+    "post_launch_grace_period": 130,
+    "loading_timeout_sec": 180,
+    "teleport_timeout_sec": 75,
+    "confirm_strikes": 3,
+    "strike_debounce_sec": 10,
+    "base_backoff_sec": 20,
+    "max_backoff_sec": 600,
+    "backoff_jitter_ratio": 0.2,
+    "stable_uptime_reset_seconds": 420,
+    "max_consecutive_failures": 6,
+    # Error-specific cooldowns & policies
+    "cooldown_267_sec": 45,
+    "cooldown_268_sec": 180,
+    "cooldown_273_264_sec": 300,
+    "cooldown_524_sec": 180,
+    "fallback_public_on_524": False,
+    "ps99_universe_id": PS99_UNIVERSE_ID,
+    # RAM & Circuit Breaker
+    "min_free_ram_mb": 450,
+    "ram_stagger_multiplier": 1.8,
+    "circuit_breaker_ratio": 0.5,
+    "circuit_breaker_window_sec": 60,
+    "circuit_breaker_probe_sec": 20,
+    # Ultra-Low Footprint / Adaptive Polling
+    "idle_loop_interval_sec": 8,
+    "active_loop_interval_sec": 3,
+    "enable_native_log_tail": True,
+    "enable_dumpsys_verify": True,
+    "nice_priority": 0,
+    "tool_heartbeat_enabled": True,
+    # Optional Companion Farm Heartbeat
+    "farm_heartbeat_enabled": False,
+    "farm_heartbeat_filename": "farm_heartbeat.json",
+    "farm_heartbeat_timeout_sec": 150,
+    # UI & Logging
+    "ui_enabled": True,
+    "ui_refresh_seconds": 3,
+    "log_level": "INFO",
+    "log_max_bytes": 2097152,
+    "log_backup_count": 3,
+    # Smart Discord Webhook
+    "discord_webhook_url": "",
+    "discord_report_interval_sec": 3600,
+}
+
+DEFAULT_CONFIG: dict[str, object] = {**LEGACY_DEFAULT_CONFIG, **ADDITIVE_DEFAULT_CONFIG}
+
+# Dark Slate ANSI Palette (high contrast, eye-friendly on Termux & desktop)
+C_RESET = "\033[0m"
+C_BOLD = "\033[1m"
+C_DIM = "\033[2m"
+C_CYAN = "\033[96m"
+C_BLUE = "\033[94m"
+C_GREEN = "\033[92m"
+C_YELLOW = "\033[93m"
+C_RED = "\033[91m"
+C_WHITE = "\033[97m"
+C_PURPLE = "\033[95m"
+C_SLATE = "\033[38;5;245m"
+C_TEAL = "\033[38;5;44m"
+C_AMBER = "\033[38;5;214m"
+C_ROSE = "\033[38;5;203m"
+C_MINT = "\033[38;5;78m"
+C_SKY = "\033[38;5;75m"
+
+ASCII_BANNER = f"""{C_BOLD}{C_SKY}
+ ██╗  ██╗██╗   ██╗ █████╗ ███╗   ██╗████████╗ █████╗ ███╗   ███╗
+ ╚██╗██╔╝██║   ██║██╔══██╗████╗  ██║╚══██╔══╝██╔══██╗████╗ ████║
+  ╚███╔╝ ██║   ██║███████║██╔██╗ ██║   ██║   ███████║██╔████╔██║
+  ██╔██╗ ██║   ██║██╔══██║██║╚██╗██║   ██║   ██╔══██║██║╚██╔╝██║
+ ██╔╝ ██╗╚██████╔╝██║  ██║██║ ╚████║   ██║   ██║  ██║██║ ╚═╝ ██║
+ ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚═╝     ╚═╝{C_RESET}"""
+
+# ==============================================================================
+# EMBEDDED LUA AUTOEXECUTE SUITE (OPTIMIZED & ZERO-LEAK v5.0)
+# ==============================================================================
+LUA_HEADLESS_RAM = r"""--!optimize 2
+-- Managed by XUANTAM REJOIN v5.0: Crash-Safe Multi-Tab Headless (Zero-Leak + 5 FPS Idle)
+local HEADLESS_CFG_SIG = "xuantam_v92_safe_10tab_8_5"
+local gEnv = (type(getgenv) == "function" and getgenv()) or nil
+if gEnv and gEnv.__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and gEnv.__XUANTAM_HEADLESS_ACTIVE then return end
+
+local function disconnectHeadlessConns(g)
+    if not g then return end
+    for _, k in ipairs({
+        "__XUANTAM_HEADLESS_CONN",
+        "__XUANTAM_HEADLESS_IDLED_CONN",
+        "__XUANTAM_HEADLESS_PG_CONN",
+        "__XUANTAM_HEADLESS_REP_CONN",
+        "__XUANTAM_HEADLESS_FX_NET_CONN",
+    }) do
+        local c = g[k]
+        if c then pcall(function() c:Disconnect() end) end
+        g[k] = nil
+    end
+end
+
+local HEADLESS_RUN_ID = 0
+if gEnv then
+    disconnectHeadlessConns(gEnv)
+    gEnv.__XUANTAM_DISABLED_RCONNS = {}
+    gEnv.__XUANTAM_HEADLESS_RAM = true
+    gEnv.__XUANTAM_HEADLESS_ACTIVE = true
+    gEnv.__XUANTAM_HEADLESS_SIG = HEADLESS_CFG_SIG
+    gEnv.__XUANTAM_HEADLESS_RUN = (tonumber(gEnv.__XUANTAM_HEADLESS_RUN) or 0) + 1
+    HEADLESS_RUN_ID = gEnv.__XUANTAM_HEADLESS_RUN
+
+    gEnv.XuantamOptiStop = function(restoreFps)
+        local g = getgenv()
+        g.__XUANTAM_HEADLESS_ACTIVE = false
+        g.__XUANTAM_HEADLESS_DONE = false
+        g.__XUANTAM_HEADLESS_SIG = nil
+        g.__XUANTAM_HEADLESS_RUN = (tonumber(g.__XUANTAM_HEADLESS_RUN) or 0) + 1
+        disconnectHeadlessConns(g)
+        pcall(function() game:GetService("RunService"):Set3dRenderingEnabled(true) end)
+        pcall(function()
+            local pl = game:GetService("Players").LocalPlayer
+            local pg = pl and pl:FindFirstChildOfClass("PlayerGui")
+            local bd = pg and pg:FindFirstChild("XuantamNo3dBackdrop")
+            if bd then bd:Destroy() end
+        end)
+        local raw = g.__XUANTAM_ORIG_SETFPSCAP
+        g.__XUANTAM_FPS_WRAPPER = nil
+        g.__XUANTAM_FPS_WRAPPED = false
+        if type(raw) == "function" then
+            pcall(function() g.setfpscap = raw end)
+            pcall(raw, tonumber(restoreFps) or 60)
+        end
+        return true
+    end
+end
+
+local function isCurrentRun()
+    if not gEnv then return true end
+    return gEnv.__XUANTAM_HEADLESS_ACTIVE == true and gEnv.__XUANTAM_HEADLESS_RUN == HEADLESS_RUN_ID
+end
+
+-- Cache core services & functions once
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local SoundService = game:GetService("SoundService")
+local StarterGui = game:GetService("StarterGui")
+local VirtualUser = game:GetService("VirtualUser")
+local taskWait = task.wait
+local taskSpawn = task.spawn
+local osClock = os.clock
+
+local DISABLE_3D_RENDER = true
+local TARGET_FPS_CAP = 10
+local IDLE_FPS_CAP = 5
+local GOVERNOR_BOOT_CLOCK = osClock()
+local fpsBoostUntil = GOVERNOR_BOOT_CLOCK + 140
+
+local function currentFpsCap()
+    local nowC = osClock()
+    if IDLE_FPS_CAP >= TARGET_FPS_CAP or nowC < fpsBoostUntil or (nowC - GOVERNOR_BOOT_CLOCK) < 90 then
+        return TARGET_FPS_CAP
+    end
+    local okWait, holdBoot = pcall(function()
+        local lib = ReplicatedStorage:FindFirstChild("Library")
+        if lib and (lib:FindFirstChild("Variables") or (lib:FindFirstChild("Client") and lib.Client:FindFirstChild("Variables"))) then
+            local pl = Players.LocalPlayer
+            if pl and pl:GetAttribute("__LOADED") ~= true and (nowC - GOVERNOR_BOOT_CLOCK) < 170 then
+                return true
+            end
+        end
+        return false
+    end)
+    if okWait and holdBoot then
+        return TARGET_FPS_CAP
+    end
+    return IDLE_FPS_CAP
+end
+
+-- Safe FastFlags only: avoids swapchain/surface resize crashes when switching between 10 tabs
+local FAST_FLAGS = {
+    {"DFIntTextureCompositorActiveJobs", "TextureCompositorActiveJobs", "1"},
+    {"DFIntPerformanceControlTextureQualityBestUtility", "PerformanceControlTextureQualityBestUtility", "-1"},
+    {"DFIntCSGLevelOfDetailSwitchingDistance", "CSGLevelOfDetailSwitchingDistance", "0"},
+    {"FFlagDebugSkyGray", "DebugSkyGray", "true"},
+    {"DFIntDebugFRMQualityLevelOverride", "DebugFRMQualityLevelOverride", "1"},
+    {"FIntFRMMinGrassDistance", "FRMMinGrassDistance", "0"},
+    {"FIntFRMMaxGrassDistance", "FRMMaxGrassDistance", "0"},
+    {"DFIntTaskSchedulerTargetFps", "TaskSchedulerTargetFps", "10"},
+    {"FIntRenderLocalLightUpdatesMax", "RenderLocalLightUpdatesMax", "0"},
+    {"FIntRenderLocalLightUpdatesMin", "RenderLocalLightUpdatesMin", "0"},
+    {"DFIntHttpCacheCleanMinFilesRequired", "HttpCacheCleanMinFilesRequired", "1"},
+    {"DFIntHttpCacheCleanMaxFilesToKeep", "HttpCacheCleanMaxFilesToKeep", "1"},
+    {"DFIntHttpCacheCleanScheduleAfterMs", "HttpCacheCleanScheduleAfterMs", "20000"},
+    {"FIntRenderMaxShadowAtlasUsageBeforeDownscale", "RenderMaxShadowAtlasUsageBeforeDownscale", "0"},
+    {"FIntDebugForceMSAASamples", "DebugForceMSAASamples", "0"},
+    {"FIntTerrainOTAMaxTextureSize", "TerrainOTAMaxTextureSize", "4"},
+    {"DFIntTextureCompositorLowResFactor", "TextureCompositorLowResFactor", "4"},
+    {"FFlagTextureCompositorEagerRebake", "TextureCompositorEagerRebake", "false"},
+    {"FIntDebugTextureManagerSkipMips", "DebugTextureManagerSkipMips", "8"},
+    {"DFIntDebugLimitMinTextureResolutionWhenSkipMips", "DebugLimitMinTextureResolutionWhenSkipMips", "8"},
+    {"DFIntAssetPreloading", "AssetPreloading", "0"},
+    {"DFIntNumAssetsMaxToPreload", "NumAssetsMaxToPreload", "0"},
+    {"DFIntMaxMissedWorldStepsRemembered", "MaxMissedWorldStepsRemembered", "1"},
+    {"DFFlagDisableDPIScale", "DisableDPIScale", "true"},
+    {"FIntRenderMeshOptimizeVertexBuffer", "RenderMeshOptimizeVertexBuffer", "1"},
+    {"FFlagVideoCaptureServiceEnabled", "VideoCaptureServiceEnabled", "false"},
+    {"FIntGraphicsOptimizationModeFRMFrameRateTarget", "GraphicsOptimizationModeFRMFrameRateTarget", "1"},
+    {"DFIntGraphicsOptimizationModePerformanceScalePercent", "GraphicsOptimizationModePerformanceScalePercent", "10"},
+    {"FFlagFastGPULightCulling3", "FastGPULightCulling3", "true"},
+    {"FFlagEnableInGameMenuChrome", "EnableInGameMenuChrome", "false"},
+    {"FFlagEnableBubbleChatFromChatService", "EnableBubbleChatFromChatService", "false"},
+    {"DFIntRenderClampRoughnessMax", "RenderClampRoughnessMax", "0"},
+    {"DFIntPerformanceControlSoundCacheFixedHeadroomMB", "PerformanceControlSoundCacheFixedHeadroomMB", "1"},
+    {"FIntVulkanAllocatorMaxPooledAllocationKB", "VulkanAllocatorMaxPooledAllocationKB", "32"},
+    {"FIntLuauGcGoal", "LuauGcGoal", "105"},
+    {"FIntLuauGcGoalStartup", "LuauGcGoalStartup", "130"},
+    {"FIntLuauGcStartupWorkingSetMb", "LuauGcStartupWorkingSetMb", "24"},
+    {"DFIntLuauGcStepMul", "LuauGcStepMul", "300"},
+    {"DFIntLuauGcStepSizeKb", "LuauGcStepSizeKb", "16"},
+    {"FIntDefaultMeshCacheSizeMB", "DefaultMeshCacheSizeMB", "2"},
+    {"DFIntNetworkStreamingGCMaxMicroSecondLimit", "NetworkStreamingGCMaxMicroSecondLimit", "8000"},
+    {"DFIntNetworkStreamingGCUrgentMaxMicroSecondLimit", "NetworkStreamingGCUrgentMaxMicroSecondLimit", "12000"},
+    {"DFIntStreamJobNOUVolumeCap", "StreamJobNOUVolumeCap", "1000"},
+    {"DFIntMaxClientSimulationRadius", "MaxClientSimulationRadius", "120"},
+    {"FFlagAdServiceEnabled", "AdServiceEnabled", "false"},
+    {"FFlagAnimationClipMemCacheEnabled", "AnimationClipMemCacheEnabled", "false"},
+    {"FFlagRenderNoLowFrmBloom", "RenderNoLowFrmBloom", "true"},
+    {"FFlagRenderReleaseDeviceCacheOnGarbageCollect", "RenderReleaseDeviceCacheOnGarbageCollect", "true"},
+    {"DFIntUITextureHighMaxTotalTextureMemoryMB", "UITextureHighMaxTotalTextureMemoryMB", "8"},
+    {"DFIntUITextureLowMaxTotalTextureMemoryMB", "UITextureLowMaxTotalTextureMemoryMB", "4"},
+    {"DFIntRenderTextureTargetPercentUsageOfRam", "RenderTextureTargetPercentUsageOfRam", "8"},
+    {"DFIntRenderTextureMipBias", "RenderTextureMipBias", "4"},
+    {"FFlagRenderParticlesCapNonVisibleEmission", "RenderParticlesCapNonVisibleEmission", "true"},
+    {"DFIntMaxAudibleSoundChannels", "MaxAudibleSoundChannels", "2"},
+    {"FIntSoundCacheMinBudgetMB", "SoundCacheMinBudgetMB", "1"},
+    {"FIntAnimationClipCacheBytes", "AnimationClipCacheBytes", "2097152"},
+    {"DFIntTerrainGpuMeshMemoryTargetMib", "TerrainGpuMeshMemoryTargetMib", "2"},
+    {"DFFlagStreamingUnsubscribedTerrainGCEveryStep", "StreamingUnsubscribedTerrainGCEveryStep", "true"},
+    {"DFIntMemCacheMaxCapacityMB", "MemCacheMaxCapacityMB", "2"},
+    {"FFlagHttpCacheForcedAssetEviction", "HttpCacheForcedAssetEviction", "true"},
+    {"FFlagFixTextureCompositorFramebufferManagement2", "FixTextureCompositorFramebufferManagement2", "true"},
+    {"DFIntMaxCompressedStreamsMemory", "MaxCompressedStreamsMemory", "16777216"},
+    {"DFIntPhysicsStepLimitMaxFPS", "PhysicsStepLimitMaxFPS", "25"},
+    {"DFIntPhysicsStepLimitDutyPercent", "PhysicsStepLimitDutyPercent", "50"},
+    {"DFFlagRakNetCapSplitPacketAllocation", "RakNetCapSplitPacketAllocation", "true"},
+    {"DFFlagRakNetLimitReceiveQueue", "RakNetLimitReceiveQueue", "true"},
+    {"DFFlagRakNetEnsureAckSendLoopIsFinite", "RakNetEnsureAckSendLoopIsFinite", "true"},
+    {"DFFlagRakNetDetectRecvThreadOverload", "RakNetDetectRecvThreadOverload", "true"},
+    {"DFFlagPerformanceControlLowPowerTextureQualityEnabled", "PerformanceControlLowPowerTextureQualityEnabled", "true"},
+    {"DFIntPerformanceControlLowPowerTextureQualityPercent", "PerformanceControlLowPowerTextureQualityPercent", "20"},
+    {"DFFlagDebugMuteVoiceOutputThroughFmod", "DebugMuteVoiceOutputThroughFmod", "true"},
+}
+
+local function applyFastFlags()
+    if not setfflag then return end
+    for _, item in ipairs(FAST_FLAGS) do
+        pcall(setfflag, item[2], item[3])
+        pcall(setfflag, item[1], item[3])
+    end
+end
+
+local function reapplyDynamicFastFlags()
+    if not setfflag then return end
+    for _, item in ipairs(FAST_FLAGS) do
+        if item[1]:sub(1, 1) == "D" then
+            pcall(setfflag, item[2], item[3])
+            pcall(setfflag, item[1], item[3])
+        end
+    end
+end
+
+local function enforceFpsGovernor()
+    local capNow = currentFpsCap()
+    local rawCap = (gEnv and gEnv.__XUANTAM_ORIG_SETFPSCAP) or setfpscap
+    if gEnv and type(rawCap) == "function" then
+        gEnv.__XUANTAM_ORIG_SETFPSCAP = rawCap
+        gEnv.__XUANTAM_FPS_CAP = capNow
+        if not gEnv.__XUANTAM_FPS_WRAPPED or gEnv.setfpscap ~= gEnv.__XUANTAM_FPS_WRAPPER then
+            local wrapper = function(n)
+                local cap = tonumber(gEnv.__XUANTAM_FPS_CAP) or 0
+                local v = tonumber(n) or cap
+                if gEnv.__XUANTAM_HEADLESS_ACTIVE and cap > 0 and (v <= 0 or v > cap) then
+                    v = cap
+                end
+                return rawCap(v)
+            end
+            local fnWrap = wrapper
+            if newcclosure then
+                local okW, cw = pcall(newcclosure, wrapper)
+                if okW and type(cw) == "function" then fnWrap = cw end
+            end
+            gEnv.__XUANTAM_FPS_WRAPPER = fnWrap
+            gEnv.__XUANTAM_FPS_WRAPPED = true
+            pcall(function() gEnv.setfpscap = fnWrap end)
+        end
+    end
+    if type(rawCap) == "function" then
+        pcall(rawCap, capNow)
+    end
+end
+
+local function applyEngineCaps(allowDisable3D)
+    enforceFpsGovernor()
+    pcall(function()
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+        settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level01
+    end)
+    pcall(function()
+        local ugs = UserSettings():GetService("UserGameSettings")
+        ugs.MasterVolume = 0
+        ugs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+        pcall(function() ugs.ReducedMotion = true end)
+        pcall(function() ugs.VignetteEnabled = false end)
+    end)
+    if allowDisable3D then
+        pcall(function()
+            RunService:Set3dRenderingEnabled(not DISABLE_3D_RENDER)
+        end)
+    end
+    pcall(function()
+        if sethiddenproperty then
+            pcall(sethiddenproperty, Lighting, "Technology", Enum.Technology.Compatibility)
+            pcall(sethiddenproperty, Lighting, "PrioritizeLightingQuality", false)
+            pcall(sethiddenproperty, Workspace, "PhysicsSteppingMethod", Enum.PhysicsSteppingMethod.Adaptive)
+            pcall(sethiddenproperty, Workspace, "InterpolationThrottling", Enum.InterpolationThrottlingMode.Enabled)
+            pcall(sethiddenproperty, Workspace, "MeshPartHeadsAndAccessories", Enum.MeshPartHeadsAndAccessories.Disabled)
+            pcall(sethiddenproperty, Workspace, "ClientAnimatorThrottling", Enum.ClientAnimatorThrottlingMode.Enabled)
+            pcall(sethiddenproperty, Workspace, "Retargeting", Enum.AnimatorRetargetingMode.Disabled)
+        end
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 9e9
+        Lighting.Brightness = 0
+        pcall(function() Lighting.EnvironmentDiffuseScale = 0; Lighting.EnvironmentSpecularScale = 0 end)
+        if Workspace.StreamingEnabled then
+            pcall(function() Workspace.StreamingMinRadius = 64; Workspace.StreamingTargetRadius = 128 end)
+        end
+    end)
+    pcall(function()
+        StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
+        pcall(function() StarterGui:SetCore("BadgesNotificationsActive", false) end)
+        pcall(function() StarterGui:SetCore("PointsNotificationsActive", false) end)
+    end)
+end
+
+local PS99_RUNTIME_MUTE_GUIS = {
+    ["GUIFX Holder"] = true, ["WelcomeBackFlyLayer"] = true, ["EggOpenAnimation"] = true,
+    ["ArrowHolder"] = true, ["RandomDrops"] = true, ["GoalsSide"] = true, ["MainLeft"] = true,
+    ["ProgressBars"] = true, ["Notifications"] = true, ["Tutorial"] = true, ["DummyGui"] = true,
+    ["IslandChanged"] = true, ["RankUp"] = true, ["MasteryPerk"] = true, ["Rebirth"] = true,
+    ["_PETMODELS"] = true, ["ExclusiveShop"] = true, ["Inventory"] = true, ["_MACHINES"] = true,
+    ["Guilds"] = true, ["Rank"] = true, ["Leagues"] = true, ["_INSTANCES"] = true,
+    ["_MISC"] = true, ["EventPass"] = true, ["InventorySelect"] = true, ["PaidPowerup"] = true,
+    ["TradeWindow"] = true, ["ExclusiveRaffle"] = true, ["FeastPass"] = true, ["WagerWindow"] = true,
+    ["Enchants"] = true, ["Mastery"] = true, ["Ultimates"] = true, ["TeleportMap"] = true,
+    ["BoothHistory"] = true, ["SecurityPin"] = true, ["Message"] = true, ["BoothPrompt"] = true,
+    ["FarmInventory"] = true, ["Box"] = true, ["FreePet"] = true, ["PlayerProfile"] = true,
+    ["LoginStreak"] = true, ["InviteFriends"] = true, ["TradeHistory"] = true, ["Settings"] = true,
+    ["LuckyBlockDeal"] = true, ["FantasypackDeal"] = true, ["StarterpackDeal"] = true,
+    ["Changelog"] = true, ["RaidSummary"] = true, ["Keybinds"] = true, ["Goal"] = true,
+}
+
+taskSpawn(function()
+    if not game:IsLoaded() then game.Loaded:Wait() end
+    taskWait(2.5)
+    if not isCurrentRun() then return end
+
+    applyFastFlags()
+    applyEngineCaps(false)
+
+    local lp = Players.LocalPlayer
+    while isCurrentRun() and not lp do
+        taskWait(0.5)
+        lp = Players.LocalPlayer
+    end
+    if not isCurrentRun() then return end
+
+    taskWait(3.0)
+    if not isCurrentRun() then return end
+    applyEngineCaps(true)
+
+    pcall(function()
+        local idledConn = lp.Idled:Connect(function()
+            if not isCurrentRun() then return end
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton2(Vector2.zero)
+            end)
+        end)
+        if gEnv then gEnv.__XUANTAM_HEADLESS_IDLED_CONN = idledConn end
+    end)
+
+    pcall(function()
+        local lib = ReplicatedStorage:FindFirstChild("Library")
+        local varsInst = lib and (lib:FindFirstChild("Variables") or (lib:FindFirstChild("Client") and lib.Client:FindFirstChild("Variables")))
+        if varsInst and varsInst:IsA("ModuleScript") then
+            local okV, vars = pcall(require, varsInst)
+            if okV and type(vars) == "table" then vars.PotatoMode = true end
+        end
+    end)
+
+    pcall(function()
+        local pg = lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 5)
+        if pg and not pg:FindFirstChild("XuantamNo3dBackdrop") then
+            local sg = Instance.new("ScreenGui")
+            sg.Name = "XuantamNo3dBackdrop"
+            sg.DisplayOrder = -2147483648
+            sg.IgnoreGuiInset = true
+            sg.ResetOnSpawn = false
+            local fr = Instance.new("Frame")
+            fr.Size = UDim2.fromScale(1, 1)
+            fr.BorderSizePixel = 0
+            fr.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
+            fr.Parent = sg
+            sg.Parent = pg
+        end
+        if pg then
+            for _, sg in ipairs(pg:GetChildren()) do
+                if sg:IsA("ScreenGui") and PS99_RUNTIME_MUTE_GUIS[sg.Name] then
+                    pcall(function() sg.Enabled = false end)
+                end
+            end
+            local pgConn = pg.ChildAdded:Connect(function(sg)
+                if isCurrentRun() and sg:IsA("ScreenGui") and PS99_RUNTIME_MUTE_GUIS[sg.Name] then
+                    pcall(function() sg.Enabled = false end)
+                end
+            end)
+            if gEnv then gEnv.__XUANTAM_HEADLESS_PG_CONN = pgConn end
+        end
+    end)
+
+    local function stripInst(inst)
+        if not inst then return end
+        local cls = inst.ClassName
+        if cls == "ParticleEmitter" or cls == "Trail" or cls == "Beam" or cls == "Fire" or cls == "Smoke" or cls == "Sparkles" then
+            pcall(function() inst.Enabled = false end)
+        elseif cls == "PointLight" or cls == "SpotLight" or cls == "SurfaceLight" or cls == "Highlight" then
+            pcall(function() inst.Enabled = false end)
+        elseif cls == "BillboardGui" or cls == "SurfaceGui" then
+            pcall(function() inst.Enabled = false end)
+        elseif cls == "Decal" or cls == "Texture" then
+            pcall(function() inst.Transparency = 1; inst.Texture = "" end)
+        elseif cls == "Sound" then
+            pcall(function()
+                inst.Volume = 0
+                if inst.Looped then inst.Looped = false; inst:Stop(); inst.SoundId = "" end
+            end)
+        elseif cls == "MeshPart" then
+            pcall(function()
+                inst.Material = Enum.Material.SmoothPlastic
+                inst.CastShadow = false
+                inst.Reflectance = 0
+                inst.TextureID = ""
+            end)
+        elseif cls == "Part" or cls == "WedgePart" or cls == "CornerWedgePart" then
+            pcall(function()
+                inst.Material = Enum.Material.SmoothPlastic
+                inst.CastShadow = false
+                inst.Reflectance = 0
+            end)
+        end
+    end
+
+    pcall(function()
+        for _, c in ipairs(Lighting:GetChildren()) do
+            if c:IsA("PostEffect") then pcall(function() c.Enabled = false end) end
+        end
+        local ter = Workspace:FindFirstChildOfClass("Terrain")
+        if ter then
+            ter.WaterWaveSize = 0
+            ter.WaterWaveSpeed = 0
+            ter.WaterReflectance = 0
+            ter.WaterTransparency = 1
+            pcall(function() ter.Decoration = false end)
+        end
+        SoundService.AmbientReverb = Enum.ReverbType.NoReverb
+    end)
+
+    taskSpawn(function()
+        local okD, desc = pcall(function() return Workspace:GetDescendants() end)
+        if okD and desc then
+            local t0 = osClock()
+            for i, inst in ipairs(desc) do
+                if not isCurrentRun() then break end
+                stripInst(inst)
+                if (i % 64) == 0 and (osClock() - t0) >= 0.002 then
+                    taskWait()
+                    t0 = osClock()
+                end
+            end
+        end
+    end)
+
+    local conn = Workspace.DescendantAdded:Connect(function(inst)
+        if isCurrentRun() then stripInst(inst) end
+    end)
+    if gEnv then
+        gEnv.__XUANTAM_HEADLESS_CONN = conn
+        gEnv.__XUANTAM_HEADLESS_DONE = true
+    end
+
+    local tickCount = 0
+    while isCurrentRun() do
+        taskWait(15)
+        if not isCurrentRun() then break end
+        tickCount = tickCount + 1
+        enforceFpsGovernor()
+        if DISABLE_3D_RENDER then
+            pcall(function() RunService:Set3dRenderingEnabled(false) end)
+        end
+        if (tickCount % 2) == 0 then
+            pcall(collectgarbage, "step", 200)
+        end
+        if (tickCount % 20) == 0 then
+            reapplyDynamicFastFlags()
+        end
+    end
+end)
+"""
+
+LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.0: Local File-System Heartbeat Bridge (Zero Network Upload)
+local BRIDGE_VER = 17
+local gEnv = (type(getgenv) == "function" and getgenv()) or nil
+if gEnv and gEnv.__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
+if gEnv then
+    for _, k in ipairs({ "__XUANTAM_BRIDGE_HB_CONN", "__XUANTAM_BRIDGE_TP_CONN" }) do
+        local c = gEnv[k]
+        if c then pcall(function() c:Disconnect() end) end
+        gEnv[k] = nil
+    end
+    gEnv.__XUANTAM_CONSOLE_BRIDGE = true
+    gEnv.__XUANTAM_CONSOLE_BRIDGE_VER = BRIDGE_VER
+    gEnv.__XUANTAM_CONSOLE_BRIDGE_RUN = (tonumber(gEnv.__XUANTAM_CONSOLE_BRIDGE_RUN) or 0) + 1
+end
+local BRIDGE_RUN_ID = gEnv and gEnv.__XUANTAM_CONSOLE_BRIDGE_RUN or 0
+
+local function isCurrentBridge()
+    if not gEnv then return true end
+    return gEnv.__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER and gEnv.__XUANTAM_CONSOLE_BRIDGE_RUN == BRIDGE_RUN_ID
+end
+
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local GuiService = game:GetService("GuiService")
+local CoreGui = nil
+pcall(function() CoreGui = game:GetService("CoreGui") end)
+local ReplicatedStorage = nil
+pcall(function() ReplicatedStorage = game:GetService("ReplicatedStorage") end)
+local taskWait = task.wait
+local taskSpawn = task.spawn
+local osClock = os.clock
+local osTime = os.time
+
+taskSpawn(function()
+    local lp = Players.LocalPlayer
+    while isCurrentBridge() and not lp do
+        taskWait(0.5)
+        lp = Players.LocalPlayer
+    end
+    if not isCurrentBridge() or not writefile then return end
+
+    local uid = tostring(lp.UserId)
+    local rootDir = "oc_bridge"
+    local acctDir = rootDir .. "/" .. uid
+    local function ensureDirs()
+        if makefolder then
+            if not (isfolder and isfolder(rootDir)) then pcall(makefolder, rootDir) end
+            if not (isfolder and isfolder(acctDir)) then pcall(makefolder, acctDir) end
+        end
+    end
+    ensureDirs()
+    local hbPath = acctDir .. "/heartbeat.json"
+
+    local frames = 0
+    local lastWin = osClock()
+    local teleportState = ""
+    local teleportTs = 0
+
+    local hbConn = RunService.Heartbeat:Connect(function()
+        frames = frames + 1
+    end)
+    if gEnv then gEnv.__XUANTAM_BRIDGE_HB_CONN = hbConn end
+
+    pcall(function()
+        local tpConn = lp.OnTeleport:Connect(function(tpState)
+            local stName = tostring(tpState and tpState.Name or tpState or "")
+            if stName == "Started" or stName == "InProgress" then
+                teleportState = stName
+                teleportTs = osTime()
+            elseif stName == "Failed" then
+                teleportState = "Failed"
+                teleportTs = osTime()
+            else
+                teleportState = ""
+            end
+        end)
+        if gEnv then gEnv.__XUANTAM_BRIDGE_TP_CONN = tpConn end
+    end)
+
+    local function detectDisconnect()
+        local errCode = 0
+        local errMsg = ""
+        pcall(function()
+            local ec = GuiService:GetErrorCode()
+            if ec and ec.Value and ec.Value > 0 then errCode = ec.Value end
+        end)
+        pcall(function()
+            if type(GuiService.GetErrorMessage) == "function" then
+                local m = GuiService:GetErrorMessage()
+                if type(m) == "string" and m ~= "" then
+                    errMsg = string.sub(m, 1, 160)
+                end
+            end
+        end)
+        if errCode > 0 then return tostring(errCode), errMsg, true end
+
+        local hasPrompt = false
+        local promptCode = ""
+        local promptMsg = errMsg
+        pcall(function()
+            if not CoreGui then return end
+            local rpq = CoreGui:FindFirstChild("RobloxPromptGui")
+            local ov = rpq and rpq:FindFirstChild("promptOverlay")
+            local ep = ov and ov:FindFirstChild("ErrorPrompt")
+            if ep and (not ep:IsA("GuiObject") or ep.Visible) then
+                hasPrompt = true
+                for _, d in ipairs(ep:GetDescendants()) do
+                    if d:IsA("TextLabel") and type(d.Text) == "string" and d.Text ~= "" then
+                        local txt = d.Text
+                        if promptMsg == "" and #txt > 4 then
+                            promptMsg = string.sub(txt, 1, 160)
+                        end
+                        local hit = string.match(txt, "Error Code:%s*(%d+)")
+                            or string.match(txt, "M[ãa]%s*[Ll][ỗo]i:%s*(%d+)")
+                            or string.match(txt, "M[ãÃaA]+%s*[Ll][ỗỖoO]+[iI]%s*:%s*(%d+)")
+                            or string.match(txt, "%((%d%d%d)%)")
+                        if hit then promptCode = hit break end
+                    end
+                end
+            end
+        end)
+        if hasPrompt then
+            return (promptCode ~= "" and promptCode or "PROMPT"), promptMsg, true
+        end
+        return "", "", false
+    end
+
+    local function writeHb()
+        local now = osClock()
+        local dt = math.max(now - lastWin, 0.5)
+        local fps = math.floor((frames / dt) + 0.5)
+        frames = 0
+        lastWin = now
+
+        local pingMs = 0
+        pcall(function()
+            if lp.GetNetworkPing then
+                pingMs = math.floor(lp:GetNetworkPing() * 1000 + 0.5)
+            end
+        end)
+
+        local gameLoaded = false
+        pcall(function() gameLoaded = (game:IsLoaded() == true) end)
+        local worldReady = gameLoaded
+        if gameLoaded and tonumber(game.GameId) == 3317771874 then
+            pcall(function()
+                local lib = ReplicatedStorage and ReplicatedStorage:FindFirstChild("Library")
+                if lib and lib:GetAttribute("IsLoaded") == true and lp:GetAttribute("__LOADED") == true then
+                    worldReady = true
+                else
+                    worldReady = false
+                end
+            end)
+        end
+
+        if teleportState ~= "" and (osTime() - teleportTs) > 90 then
+            teleportState = ""
+        end
+
+        local errStr, errMsg, hasPrompt = detectDisconnect()
+        local payload = {
+            user_id = uid,
+            username = lp.Name,
+            game_id = game.GameId,
+            place_id = game.PlaceId,
+            job_id = game.JobId,
+            fps = fps,
+            ping_ms = pingMs,
+            headless = (gEnv and gEnv.__XUANTAM_HEADLESS_DONE == true) or false,
+            game_loaded = gameLoaded,
+            world_ready = worldReady,
+            teleport_state = teleportState,
+            teleport_ts = teleportTs,
+            error_prompt = hasPrompt,
+            error_code = errStr,
+            error_message = errMsg,
+            ts = osTime(),
+        }
+        local ok, enc = pcall(HttpService.JSONEncode, HttpService, payload)
+        if ok and enc then
+            if not pcall(writefile, hbPath, enc) then
+                ensureDirs()
+                pcall(writefile, hbPath, enc)
+            end
+        end
+    end
+
+    pcall(writeHb)
+    while isCurrentBridge() do
+        taskWait(8.0)
+        if not isCurrentBridge() then break end
+        pcall(writeHb)
+    end
+end)
+"""
+
+LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v5.0: High-Contrast Account Name Overlay
+local gEnv = (type(getgenv) == "function" and getgenv()) or nil
+if gEnv and gEnv.__XUANTAM_TAB_OVERLAY then return end
+if gEnv then gEnv.__XUANTAM_TAB_OVERLAY = true end
+
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local taskWait = task.wait
+
+task.spawn(function()
+    local lp = Players.LocalPlayer
+    while not lp do
+        taskWait(0.5)
+        lp = Players.LocalPlayer
+    end
+
+    local parentGui = (gethui and gethui()) or CoreGui
+    local old = parentGui:FindFirstChild("XuantamTabLabel")
+    if old then old:Destroy() end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "XuantamTabLabel"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 999999
+    sg.Parent = parentGui
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Name = "AccountName"
+    lbl.Size = UDim2.new(0, 175, 0, 20)
+    lbl.Position = UDim2.new(0.5, -87, 0, 2)
+    lbl.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
+    lbl.BackgroundTransparency = 0.15
+    lbl.BorderSizePixel = 0
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 11
+    lbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+    lbl.TextTruncate = Enum.TextTruncate.AtEnd
+    lbl.Text = "XUANTAM | " .. lp.Name
+    lbl.Parent = sg
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 5)
+    corner.Parent = lbl
+end)
+"""
+
+LUA_SCRIPTS_MAP = {
+    "xuantam_headless_ram.lua": LUA_HEADLESS_RAM,
+    "xuantam_console_bridge.lua": LUA_CONSOLE_BRIDGE,
+    "xuantam_tabname.lua": LUA_TABNAME,
+}
+
+DEPRECATED_LUA_SCRIPTS = ("xuantam_leaderboard_hud.lua",)
+
+# ==============================================================================
+# ATOMIC I/O, ROTATING LOGGER & BACKWARD-COMPATIBLE CONFIG
+# ==============================================================================
+_LOGGER = logging.getLogger("xuantam_rejoin")
+_LOGGER.addHandler(logging.NullHandler())
+
+
+def ensure_dirs(path: str = BASE_DIR) -> None:
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        pass
+
+
+def setup_rotating_logger(
+    log_dir: str = LOGS_DIR,
+    level: str = "INFO",
+    max_bytes: int = 2097152,
+    backup_count: int = 3,
+) -> logging.Logger:
+    """Configures bounded RotatingFileHandler with zero stdout interference for TUI."""
+    ensure_dirs(log_dir)
+    logger = logging.getLogger("xuantam_rejoin")
+    lvl = getattr(logging, str(level or "INFO").upper(), logging.INFO)
+    logger.setLevel(lvl)
+    for h in list(logger.handlers):
+        try:
+            h.close()
+        except OSError:
+            pass
+        logger.removeHandler(h)
+    try:
+        log_path = os.path.join(log_dir, "xuantam_rejoin.log")
+        handler = logging.handlers.RotatingFileHandler(
+            log_path,
+            maxBytes=max(65536, int(max_bytes)),
+            backupCount=max(1, int(backup_count)),
+            encoding="utf-8",
+        )
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+        )
+        logger.addHandler(handler)
+    except OSError:
+        logger.addHandler(logging.NullHandler())
+    logger.propagate = False
+    return logger
+
+
+def atomic_write_text(path: str, text: str) -> bool:
+    """Atomic write: unique tmp -> flush -> fsync -> os.replace. Never corrupts target."""
+    parent = os.path.dirname(path)
+    if parent:
+        ensure_dirs(parent)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True
+    except OSError as exc:
+        _LOGGER.warning("atomic_write_text failed for %s: %s", path, exc)
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def atomic_write_json(path: str, data: object) -> bool:
+    """Atomic JSON writer (compact enough for fast writes, readable for user edits)."""
+    try:
+        payload = json.dumps(data, indent=2, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        _LOGGER.warning("JSON serialize failed for %s: %s", path, exc)
+        return False
+    return atomic_write_text(path, payload)
+
+
+def load_json(path: str, default: object) -> object:
+    if not os.path.exists(path):
+        return dict(default) if isinstance(default, dict) else default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(default, dict) and isinstance(data, dict):
+            merged = dict(default)
+            merged.update(data)
+            return merged
+        return data
+    except (OSError, ValueError) as exc:
+        _LOGGER.warning("load_json fallback for %s: %s", path, exc)
+        return dict(default) if isinstance(default, dict) else default
+
+
+def load_config_with_status(
+    path: str,
+    fallback: dict[str, object] | None = None,
+) -> tuple[dict[str, object], str]:
+    """Loads v4.4/v5.0 config safely. Returns (cfg, status) where status in {'missing','error','upgraded','ok'}."""
+    base = dict(fallback) if isinstance(fallback, dict) else dict(DEFAULT_CONFIG)
+    if not os.path.exists(path):
+        return base, "missing"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            _LOGGER.warning("Config %s is not a JSON object; keeping file untouched and using fallback.", path)
+            return base, "error"
+    except (OSError, ValueError) as exc:
+        _LOGGER.warning("Corrupt/unreadable config %s (%s); keeping file untouched and using fallback.", path, exc)
+        return base, "error"
+
+    merged = dict(DEFAULT_CONFIG)
+    merged.update(base)
+    merged.update(raw)
+
+    # Mirror legacy v4.4 timing keys into new v5.0 keys only if new keys weren't explicitly set
+    if "launch_stagger_seconds" not in raw and "stagger_delay_sec" in raw:
+        merged["launch_stagger_seconds"] = raw["stagger_delay_sec"]
+    if "post_launch_grace_period" not in raw and "boot_grace_sec" in raw:
+        merged["post_launch_grace_period"] = raw["boot_grace_sec"]
+    if "loading_timeout_sec" not in raw and "check_ui_time" in raw:
+        merged["loading_timeout_sec"] = raw["check_ui_time"]
+
+    missing_keys = any(k not in raw for k in DEFAULT_CONFIG)
+    return merged, ("upgraded" if missing_keys else "ok")
+
+
+def load_config_compat(path: str, fallback: dict[str, object] | None = None) -> dict[str, object]:
+    """Loads v4.4/v5.0 config safely, mirroring legacy keys when new keys are absent."""
+    cfg, _ = load_config_with_status(path, fallback=fallback)
+    return cfg
+
+
+def write_daemon_heartbeat(path: str, payload: dict[str, object]) -> bool:
+    return atomic_write_json(path, payload)
+
+
+# ==============================================================================
+# DISCORD LUARMOR AUTO RESET HWID ENGINE (OPTION 15) + SMART WEBHOOK NOTIFIER
+# ==============================================================================
+DISCORD_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _build_super_properties() -> str:
+    props = {
+        "os": "Windows",
+        "browser": "Chrome",
+        "device": "",
+        "system_locale": "en-US",
+        "browser_user_agent": DISCORD_USER_AGENT,
+        "browser_version": "131.0.0.0",
+        "os_version": "10",
+        "referrer": "",
+        "referring_domain": "",
+        "referrer_current": "",
+        "referring_domain_current": "",
+        "release_channel": "stable",
+        "client_build_number": 346892,
+        "client_event_source": None,
+    }
+    return base64.b64encode(json.dumps(props, separators=(",", ":")).encode("utf-8")).decode("ascii")
+
+
+_SUPER_PROPS_B64 = _build_super_properties()
+
+
+def clean_discord_token(raw_token: str) -> str:
+    tok = (raw_token or "").strip().strip('"').strip("'")
+    if tok.lower().startswith("bearer "):
+        tok = tok[7:].strip()
+    return tok
+
+
+def mask_token(tok: str) -> str:
+    t = clean_discord_token(tok)
+    if not t:
+        return "Not Set"
+    if len(t) <= 12:
+        return "***" + t[-3:]
+    return t[:6] + "..." + t[-4:]
+
+
+def parse_discord_message_url(url: str) -> tuple[str | None, str | None, str | None]:
+    m = _RE_DISCORD_MSG_URL.search((url or "").strip())
+    if not m:
+        return None, None, None
+    return m.group(1), m.group(2), m.group(3)
+
+
+def _discord_headers(token: str, referer_url: str = "https://discord.com/channels/@me") -> dict[str, str]:
+    return {
+        "Authorization": clean_discord_token(token),
+        "Content-Type": "application/json",
+        "Accept": "*/*",
+        "User-Agent": DISCORD_USER_AGENT,
+        "X-Super-Properties": _SUPER_PROPS_B64,
+        "X-Discord-Locale": "en-US",
+        "Origin": "https://discord.com",
+        "Referer": referer_url,
+    }
+
+
+def _curl_http_json(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body_str: str | None = None,
+    timeout: int = 12,
+) -> tuple[int, dict[str, object] | list[object], str, dict[str, str]]:
+    curl_bin = None
+    for cand in ("/data/data/com.termux/files/usr/bin/curl", "/system/bin/curl", "curl"):
+        if cand == "curl" or os.path.isfile(cand):
+            curl_bin = cand
+            break
+    if not curl_bin:
+        return 0, {}, "curl not available", {}
+    cmd = [curl_bin, "-sS", "-m", str(timeout), "-X", method, "-w", "\n%{http_code}"]
+    for k, v in headers.items():
+        cmd.extend(["-H", f"{k}: {v}"])
+    if body_str is not None:
+        cmd.extend(["--data-raw", body_str])
+    cmd.append(url)
+    rc, out, err = run_cmd(cmd, timeout=timeout + 3)
+    if rc != 0 or "\n" not in out:
+        return 0, {}, err or f"curl rc={rc}", {}
+    raw_body, code_str = out.rsplit("\n", 1)
+    try:
+        status = int(code_str.strip())
+    except ValueError:
+        status = 0
+    try:
+        data = json.loads(raw_body) if raw_body.strip() else {}
+    except ValueError:
+        data = {"raw": raw_body[:200]}
+    return status, data, "", {}
+
+
+def _http_json(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, object] | None = None,
+    timeout: int = 10,
+) -> tuple[int, dict[str, object] | list[object], str, dict[str, str]]:
+    body_str = json.dumps(payload, separators=(",", ":")) if payload is not None else None
+    if not HAS_WORKING_SSL:
+        return _curl_http_json(method, url, headers, body_str=body_str, timeout=timeout)
+    body = body_str.encode("utf-8") if body_str is not None else None
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.getcode() or 0
+            resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw.strip() else {}
+            return status, data, "", resp_hdrs
+    except urllib.error.HTTPError as e:
+        resp_hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+        raw = ""
+        try:
+            raw = e.read().decode("utf-8", errors="replace")
+        except OSError:
+            pass
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            data = {"raw": raw[:200]}
+        return e.code, data, str(e), resp_hdrs
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        low_err = str(e).lower()
+        if "ssl" in low_err or "x509" in low_err:
+            return _curl_http_json(method, url, headers, body_str=body_str, timeout=timeout)
+        return 0, {}, str(e), {}
+
+
+def _discord_http_json(
+    method: str,
+    url: str,
+    token: str,
+    payload: dict[str, object] | None = None,
+    referer_url: str = "https://discord.com/channels/@me",
+    timeout: int = 12,
+) -> tuple[int, dict[str, object] | list[object], str]:
+    status, data, err, _ = _http_json(
+        method,
+        url,
+        _discord_headers(token, referer_url=referer_url),
+        payload=payload,
+        timeout=timeout,
+    )
+    return status, data, err
+
+
+def validate_discord_token(token: str) -> tuple[bool, str]:
+    tok = clean_discord_token(token)
+    if not tok:
+        return False, "Empty token"
+    code, data, err = _discord_http_json("GET", "https://discord.com/api/v9/users/@me", tok)
+    if code == 200 and isinstance(data, dict) and data.get("id"):
+        return True, f"{data.get('username', 'unknown')} (ID: {data.get('id', '')})"
+    msg = data.get("message", err) if isinstance(data, dict) else err
+    return False, f"HTTP {code}: {msg}"
+
+
+def find_reset_hwid_button(message_obj: object) -> tuple[str | None, str | None]:
+    if not isinstance(message_obj, dict):
+        return None, None
+    fallback_btn = None
+    for row in message_obj.get("components", []) or []:
+        if not isinstance(row, dict):
+            continue
+        for comp in row.get("components", []) or []:
+            if not isinstance(comp, dict) or comp.get("type") != 2:
+                continue
+            cid = comp.get("custom_id")
+            if not cid:
+                continue
+            lbl = str(comp.get("label") or "").strip()
+            low_lbl = lbl.lower()
+            low_cid = str(cid).lower()
+            if "reset hwid" in low_lbl or "reset_hwid" in low_cid or "resethwid" in low_cid:
+                return str(cid), lbl or "Reset HWID"
+            if fallback_btn is None and ("hwid" in low_lbl or "hwid" in low_cid):
+                fallback_btn = (str(cid), lbl or "HWID")
+    return fallback_btn if fallback_btn else (None, None)
+
+
+def trigger_discord_hwid_reset(token: str, message_url: str) -> tuple[bool, str]:
+    tok = clean_discord_token(token)
+    if not tok:
+        return False, "Discord token not set (configure in Menu 15)."
+    guild_id, channel_id, message_id = parse_discord_message_url(message_url)
+    if not channel_id or not message_id:
+        return False, f"Invalid Discord message URL: {message_url}"
+
+    referer = f"https://discord.com/channels/{guild_id}/{channel_id}"
+    fetch_url = f"https://discord.com/api/v9/channels/{channel_id}/messages?around={message_id}&limit=5"
+    code, msgs, err = _discord_http_json("GET", fetch_url, tok, referer_url=referer)
+    if code != 200 or not isinstance(msgs, list):
+        detail = msgs.get("message", err) if isinstance(msgs, dict) else err
+        return False, f"Fetch message failed (HTTP {code}: {detail})"
+
+    target_msg = None
+    for m in msgs:
+        if isinstance(m, dict) and str(m.get("id")) == str(message_id):
+            target_msg = m
+            break
+    if not target_msg:
+        return False, f"Message {message_id} not found in channel {channel_id} (check server access)."
+
+    app_id = str(
+        target_msg.get("application_id")
+        or (target_msg.get("author") or {}).get("id")
+        or ""
+    )
+    if not app_id:
+        return False, "Could not resolve application_id from target message."
+
+    custom_id, btn_label = find_reset_hwid_button(target_msg)
+    if not custom_id:
+        return False, f"No 'Reset HWID' button found on message {message_id}."
+
+    nonce = str(((int(time.time() * 1000) - 1420070400000) << 22) | random.randint(0, 0x3FFFFF))
+    payload = {
+        "type": 3,
+        "nonce": nonce,
+        "guild_id": None if guild_id == "@me" else str(guild_id),
+        "channel_id": str(channel_id),
+        "message_flags": int(target_msg.get("flags", 0)),
+        "message_id": str(message_id),
+        "application_id": app_id,
+        "session_id": uuid.uuid4().hex,
+        "data": {"component_type": 2, "custom_id": custom_id},
+    }
+    post_code, post_data, post_err = _discord_http_json(
+        "POST", "https://discord.com/api/v9/interactions", tok, payload=payload, referer_url=referer
+    )
+    if post_code in (200, 204):
+        return True, f"Clicked '{btn_label}' OK (HTTP {post_code})"
+    if post_code == 429 and isinstance(post_data, dict):
+        return False, f"Discord rate-limited (429), retry after {post_data.get('retry_after', '?')}s"
+    detail = post_data.get("message", post_err) if isinstance(post_data, dict) else post_err
+    return False, f"Interaction failed (HTTP {post_code}: {detail})"
+
+
+class HwidResetWorker:
+    """Event-driven background worker (0% idle CPU) for Option 15 HWID resets."""
+
+    __slots__ = ("_cfg", "_last_attempt_mono", "_lock", "_log_cb", "_pending_reason", "_running", "_thread", "_wake")
+
+    def __init__(self, cfg: dict[str, object], log_cb):
+        self._cfg = cfg
+        self._log_cb = log_cb
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._pending_reason = ""
+        self._last_attempt_mono = -1e9
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, name="xt-hwid", daemon=True)
+        self._thread.start()
+
+    def request_reset(self, reason: str) -> None:
+        if not self._cfg.get("auto_reset_hwid"):
+            return
+        if not clean_discord_token(str(self._cfg.get("discord_token", ""))):
+            return
+        with self._lock:
+            self._pending_reason = reason
+        self._wake.set()
+
+    def stop(self) -> None:
+        self._running = False
+        self._wake.set()
+        self._thread.join(timeout=1.5)
+
+    def _loop(self) -> None:
+        while self._running:
+            self._wake.wait()
+            self._wake.clear()
+            if not self._running:
+                break
+            wait_s = 0.0
+            reason = ""
+            cooldown = max(15.0, float(self._cfg.get("hwid_reset_cooldown_sec", 60)))
+            now_m = time.monotonic()
+            with self._lock:
+                if self._pending_reason:
+                    elapsed = now_m - self._last_attempt_mono
+                    if elapsed >= cooldown:
+                        reason = self._pending_reason
+                        self._pending_reason = ""
+                        self._last_attempt_mono = now_m
+                    else:
+                        wait_s = cooldown - elapsed
+            if wait_s > 0.0:
+                self._wake.wait(timeout=wait_s)
+                if not self._running:
+                    break
+                with self._lock:
+                    if self._pending_reason and (time.monotonic() - self._last_attempt_mono) >= cooldown:
+                        reason = self._pending_reason
+                        self._pending_reason = ""
+                        self._last_attempt_mono = time.monotonic()
+            if reason:
+                ok, msg = trigger_discord_hwid_reset(
+                    str(self._cfg.get("discord_token", "")),
+                    str(self._cfg.get("discord_hwid_url", DEFAULT_DISCORD_HWID_URL)),
+                )
+                self._log_cb(f"{'[HWID OK]' if ok else '[HWID !]'} ({reason}) {msg}")
+
+
+class DiscordWebhookNotifier:
+    """Async bounded Discord webhook queue honoring HTTP 429 Retry-After & dedup."""
+
+    __slots__ = (
+        "_cfg",
+        "_dedup_ts",
+        "_lock",
+        "_log_cb",
+        "_next_send_mono",
+        "_post_fn",
+        "_queue",
+        "_running",
+        "_thread",
+        "_wake",
+    )
+
+    def __init__(self, cfg: dict[str, object], log_cb=None, post_fn=None):
+        self._cfg = cfg
+        self._log_cb = log_cb
+        self._post_fn = post_fn
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._queue: collections.deque[tuple[str, dict[str, object], float]] = collections.deque(maxlen=64)
+        self._dedup_ts: dict[str, float] = {}
+        self._next_send_mono = 0.0
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, name="xt-webhook", daemon=True)
+        self._thread.start()
+
+    @property
+    def enabled(self) -> bool:
+        return bool(str(self._cfg.get("discord_webhook_url", "") or "").strip())
+
+    def enqueue(
+        self,
+        dedup_key: str,
+        title: str,
+        description: str,
+        color: int = 0x38BDF8,
+        fields: list[dict[str, object]] | None = None,
+        cooldown_sec: float = 120.0,
+    ) -> bool:
+        url = str(self._cfg.get("discord_webhook_url", "") or "").strip()
+        if not url:
+            return False
+        now_m = time.monotonic()
+        with self._lock:
+            last = self._dedup_ts.get(dedup_key, -1e9)
+            if (now_m - last) < cooldown_sec:
+                return False
+            self._dedup_ts[dedup_key] = now_m
+            if len(self._dedup_ts) > 128:
+                oldest = sorted(self._dedup_ts.items(), key=lambda kv: kv[1])[:32]
+                for k, _ in oldest:
+                    self._dedup_ts.pop(k, None)
+            embed: dict[str, object] = {
+                "title": title[:250],
+                "description": description[:1800],
+                "color": color,
+                "footer": {"text": f"XUANTAM REJOIN v{APP_VERSION} • PS99"},
+            }
+            if fields:
+                embed["fields"] = fields[:10]
+            payload: dict[str, object] = {"username": "XUANTAM Rejoin Guard", "embeds": [embed]}
+            self._queue.append((url, payload, now_m))
+        self._wake.set()
+        return True
+
+    def stop(self) -> None:
+        self._running = False
+        self._wake.set()
+        self._thread.join(timeout=1.5)
+
+    def send_one_sync(self, url: str, payload: dict[str, object]) -> tuple[int, float]:
+        """Sends one webhook item; returns (http_status, retry_after_sec)."""
+        headers = {"Content-Type": "application/json", "User-Agent": DISCORD_USER_AGENT}
+        if self._post_fn is not None:
+            status, data, resp_hdrs = self._post_fn(url, headers, payload, 8)
+        else:
+            status, data, _, resp_hdrs = _http_json("POST", url, headers, payload=payload, timeout=8)
+        retry_after = 0.0
+        if status == 429:
+            hdr_val = ""
+            if isinstance(resp_hdrs, dict):
+                hdr_val = str(resp_hdrs.get("retry-after", "")).strip()
+            if hdr_val:
+                try:
+                    retry_after = float(hdr_val)
+                except ValueError:
+                    retry_after = 0.0
+            if retry_after <= 0.0 and isinstance(data, dict):
+                try:
+                    retry_after = float(data.get("retry_after", 5.0))
+                except (TypeError, ValueError):
+                    retry_after = 5.0
+            retry_after = max(1.0, min(120.0, retry_after))
+        return int(status), retry_after
+
+    def _loop(self) -> None:
+        while self._running:
+            with self._lock:
+                has_item = bool(self._queue)
+            if not has_item:
+                self._wake.wait()
+                self._wake.clear()
+                continue
+            now_m = time.monotonic()
+            if now_m < self._next_send_mono:
+                self._wake.wait(timeout=min(5.0, self._next_send_mono - now_m))
+                self._wake.clear()
+                continue
+            with self._lock:
+                if not self._queue:
+                    continue
+                url, payload, _ = self._queue.popleft()
+            try:
+                status, retry_after = self.send_one_sync(url, payload)
+                if status == 429:
+                    self._next_send_mono = time.monotonic() + retry_after
+                    with self._lock:
+                        self._queue.appendleft((url, payload, time.monotonic()))
+                    if self._log_cb:
+                        self._log_cb(f"[Webhook] 429 Retry-After {retry_after:.1f}s")
+                elif status >= 500 or status == 0:
+                    self._next_send_mono = time.monotonic() + 10.0
+                    _LOGGER.warning("Webhook delivery HTTP %s", status)
+                else:
+                    self._next_send_mono = time.monotonic() + 1.0
+            except (OSError, ValueError, RuntimeError) as exc:
+                self._next_send_mono = time.monotonic() + 10.0
+                _LOGGER.warning("Webhook worker error: %s", exc)
+
+
+# ==============================================================================
+# ULTRA-LIGHTWEIGHT SYSTEM MONITOR (/proc DIRECT READ)
+# ==============================================================================
+class SystemMonitor:
+    __slots__ = (
+        "_last_cpu",
+        "_last_ram_pct",
+        "_ncpu",
+        "_prev_proc_ticks",
+        "_prev_sys_ticks",
+        "avail_ram_mb",
+        "sys_ram_pct",
+        "tool_rss_mb",
+        "total_ram_mb",
+    )
+
+    def __init__(self) -> None:
+        self._prev_proc_ticks: float | None = None
+        self._prev_sys_ticks: float | None = None
+        self._ncpu = max(1, os.cpu_count() or 1)
+        self._last_cpu = 0.05
+        self._last_ram_pct = 0.1
+        self.sys_ram_pct = 50.0
+        self.total_ram_mb = 0.0
+        self.avail_ram_mb = 2048.0
+        self.tool_rss_mb = 0.0
+
+    def get_cpu_ram(self) -> tuple[float, float]:
+        try:
+            with open("/proc/self/stat", "r", encoding="utf-8") as f:
+                s_line = f.read()
+            after_comm = s_line.rsplit(")", 1)[1].split()
+            proc_ticks = float(after_comm[11]) + float(after_comm[12])
+            with open("/proc/stat", "r", encoding="utf-8") as f:
+                c_line = f.readline()
+            if c_line.startswith("cpu "):
+                sys_ticks = sum(float(x) for x in c_line.split()[1:8])
+                if self._prev_proc_ticks is not None and self._prev_sys_ticks is not None:
+                    d_proc = proc_ticks - self._prev_proc_ticks
+                    d_sys = sys_ticks - self._prev_sys_ticks
+                    if d_sys > 0:
+                        per_core = d_sys / float(self._ncpu)
+                        self._last_cpu = round(max(0.01, min(100.0, (d_proc / max(1.0, per_core)) * 100.0)), 2)
+                self._prev_proc_ticks = proc_ticks
+                self._prev_sys_ticks = sys_ticks
+        except (OSError, ValueError, IndexError):
+            pass
+
+        try:
+            mem_total_kb = 0.0
+            mem_avail_kb = 0.0
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        mem_total_kb = float(line.split()[1])
+                    elif line.startswith("MemAvailable:"):
+                        mem_avail_kb = float(line.split()[1])
+                    if mem_total_kb > 0 and mem_avail_kb > 0:
+                        break
+            vm_rss_kb = 0.0
+            with open("/proc/self/status", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        vm_rss_kb = float(line.split()[1])
+                        break
+            if mem_total_kb > 0:
+                self.total_ram_mb = round(mem_total_kb / 1024.0, 1)
+                if vm_rss_kb > 0:
+                    self.tool_rss_mb = round(vm_rss_kb / 1024.0, 1)
+                    self._last_ram_pct = round(max(0.1, min(100.0, (vm_rss_kb / mem_total_kb) * 100.0)), 1)
+                if mem_avail_kb > 0:
+                    self.avail_ram_mb = round(mem_avail_kb / 1024.0, 1)
+                    self.sys_ram_pct = round(max(1.0, min(100.0, ((mem_total_kb - mem_avail_kb) / mem_total_kb) * 100.0)), 1)
+        except (OSError, ValueError, IndexError):
+            pass
+        return self._last_cpu, self._last_ram_pct
+
+
+# ==============================================================================
+# TTY, TERMINAL & SHELL HELPERS (WITH PERSISTENT SHELL)
+# ==============================================================================
+class _CRLFStreamWrapper:
+    """Ensures every newline written to a TTY emits \\r\\n even if Android su clears ONLCR."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        if isinstance(data, str) and "\n" in data:
+            data = data.replace("\r\n", "\n").replace("\n", "\r\n")
+        return self._stream.write(data)
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+    def isatty(self) -> bool:
+        return bool(getattr(self._stream, "isatty", lambda: False)())
+
+    def fileno(self) -> int:
+        return self._stream.fileno()
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
+def restore_tty_mode() -> None:
+    if termios is None:
+        return
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            if not getattr(stream, "isatty", lambda: False)():
+                continue
+            fd = stream.fileno()
+            attrs = termios.tcgetattr(fd)
+            attrs[1] |= termios.OPOST | termios.ONLCR
+            attrs[3] |= termios.ICANON | termios.ECHO | termios.ISIG
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        except (OSError, ValueError, termios.error):
+            pass
+
+
+def install_tty_guard() -> None:
+    restore_tty_mode()
+    try:
+        if getattr(sys.stdout, "isatty", lambda: False)() and not isinstance(sys.stdout, _CRLFStreamWrapper):
+            sys.stdout = _CRLFStreamWrapper(sys.stdout)
+        if getattr(sys.stderr, "isatty", lambda: False)() and not isinstance(sys.stderr, _CRLFStreamWrapper):
+            sys.stderr = _CRLFStreamWrapper(sys.stderr)
+    except OSError:
+        pass
+
+
+def get_term_cols(default: int = 56) -> int:
+    try:
+        cols = shutil.get_terminal_size((default, 24)).columns
+        return max(44, cols)
+    except OSError:
+        return default
+
+
+def run_cmd(cmd: list[str] | str, timeout: float = 10.0) -> tuple[int, str, str]:
+    try:
+        res = subprocess.run(
+            cmd,
+            shell=isinstance(cmd, str),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+        return res.returncode, (res.stdout or "").strip(), (res.stderr or "").strip()
+    except subprocess.TimeoutExpired:
+        return -1, "", f"timeout after {timeout}s"
+    except (OSError, subprocess.SubprocessError) as e:
+        return -1, "", str(e)
+
+
+class PersistentShell:
+    """Single reusable shell process to eliminate repeated fork+exec overhead on Android."""
+
+    __slots__ = ("_lock", "_proc", "_seq", "_shell_bin")
+
+    def __init__(self, shell_bin: str | None = None) -> None:
+        if shell_bin:
+            self._shell_bin = shell_bin
+        elif os.path.isfile("/system/bin/sh"):
+            self._shell_bin = "/system/bin/sh"
+        else:
+            self._shell_bin = "/bin/sh"
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._lock = threading.Lock()
+        self._seq = 0
+
+    def _ensure_alive(self) -> subprocess.Popen[bytes]:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self.close()
+        self._proc = subprocess.Popen(
+            [self._shell_bin],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        return self._proc
+
+    def run(self, command: str, timeout: float = 8.0) -> tuple[int, str]:
+        with self._lock:
+            self._seq += 1
+            marker = f"__XT_DONE_{self._seq}_{os.getpid()}_"
+            marker_b = marker.encode("ascii")
+            try:
+                proc = self._ensure_alive()
+                if proc.stdin is None or proc.stdout is None:
+                    self.close()
+                    return -1, "shell pipes unavailable"
+                script = f'{command}\nrc=$?; echo ""; echo "{marker}$rc"\n'
+                proc.stdin.write(script.encode("utf-8"))
+                proc.stdin.flush()
+
+                out_fd = proc.stdout.fileno()
+                deadline = time.monotonic() + max(0.5, float(timeout))
+                buf = bytearray()
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        self.close()
+                        return -1, f"timeout after {timeout}s"
+                    rlist, _, _ = select.select([out_fd], [], [], rem)
+                    if not rlist:
+                        self.close()
+                        return -1, f"timeout after {timeout}s"
+                    chunk = os.read(out_fd, 4096)
+                    if not chunk:
+                        self.close()
+                        return -1, "shell EOF"
+                    buf.extend(chunk)
+                    idx = buf.rfind(marker_b)
+                    if idx != -1:
+                        nl_idx = buf.find(b"\n", idx)
+                        if nl_idx != -1:
+                            rc_bytes = bytes(buf[idx + len(marker_b) : nl_idx]).strip()
+                            try:
+                                rc = int(rc_bytes)
+                            except ValueError:
+                                rc = -1
+                            body = bytes(buf[:idx]).decode("utf-8", errors="replace").strip()
+                            return rc, body
+                    if len(buf) > 524288:
+                        # Prevent unbounded buffer if a noisy command runs wild
+                        del buf[:262144]
+            except (OSError, subprocess.SubprocessError) as exc:
+                self.close()
+                return -1, str(exc)
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def is_root() -> bool:
+    try:
+        return os.geteuid() == 0
+    except AttributeError:
+        return False
+
+
+def protect_termux_from_oom() -> None:
+    if not is_root():
+        return
+    for pid_str in (str(os.getpid()), str(os.getppid())):
+        try:
+            with open(f"/proc/{pid_str}/oom_score_adj", "w", encoding="utf-8") as f:
+                f.write("-1000")
+        except OSError:
+            pass
+    try:
+        for pid_str in os.listdir("/proc"):
+            if not pid_str.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid_str}/cmdline", "rb") as f:
+                    raw = f.read().replace(b"\x00", b"").decode("utf-8", errors="ignore")
+                if "com.termux" in raw:
+                    with open(f"/proc/{pid_str}/oom_score_adj", "w", encoding="utf-8") as f:
+                        f.write("-1000")
+            except OSError:
+                continue
+    except OSError:
+        pass
+    run_cmd(["settings", "put", "global", "settings_enable_monitor_phantom_procs", "false"], timeout=4)
+    run_cmd(["device_config", "put", "activity_manager", "max_phantom_processes", "2147483647"], timeout=4)
+    try:
+        with open("/sys/power/wake_lock", "w", encoding="utf-8") as f:
+            f.write("xuantam_rejoin_guard")
+    except OSError:
+        pass
+
+
+def relieve_system_memory() -> None:
+    """Safely drops Linux page/dentry caches under RAM pressure. Never kills apps."""
+    if not is_root():
+        return
+    try:
+        os.sync()
+        with open("/proc/sys/vm/drop_caches", "w", encoding="utf-8") as f:
+            f.write("1")
+    except OSError:
+        pass
+
+
+def clear_package_transient_cache(pkg: str) -> None:
+    """Clears volatile GPU/shader caches ONLY. Never touches Cookies, shared_prefs, or executor files."""
+    data_dir = get_pkg_data_dir(pkg)
+    for sub in (
+        "cache",
+        "code_cache",
+        "app_webview/Default/GPUCache",
+        "app_webview/Default/Code Cache",
+        "app_webview/Default/DawnCache",
+    ):
+        cpath = f"{data_dir}/{sub}"
+        if os.path.isdir(cpath):
+            shutil.rmtree(cpath, ignore_errors=True)
+
+
+def clear_screen() -> None:
+    restore_tty_mode()
+    sys.stdout.write("\033[2J\033[H")
+    sys.stdout.flush()
+
+
+def mask_name(name: str, enabled: bool = True) -> str:
+    if not name or name == "Unknown":
+        return "Unknown"
+    if not enabled:
+        return name
+    if len(name) <= 4:
+        return "***" + name[-1:]
+    return "***" + name[-4:]
+
+
+# ==============================================================================
+# AUTOEXECUTE SELF-HEALING AUDITOR & STAT-CACHED HEARTBEAT / LOG TAILER
+# ==============================================================================
+STORAGE_ROOTS = ["/storage/emulated/0", "/sdcard", "/data/media/0"]
+EXECUTOR_NAMES = [
+    "Delta", "delta", "Noka", "noka", "NokaDelta", "Noka Delta", "NokaPremium",
+    "Codex", "codex", "Fluxus", "fluxus",
+    "Arceus X", "ArceusX", "Hydrogen", "Krnl", "VegaX", "Ronix", "Cryptic",
+]
+AUTOEXEC_SUBNAMES = ["Autoexecute", "autoexec", "AutoExec"]
+
+_CACHED_AUTOEXEC_DIRS: list[str] = []
+_CACHED_AUTOEXEC_PKGS: tuple[str, ...] = ()
+_CACHED_AUTOEXEC_TS = 0.0
+_AUTOEXEC_STAT_CACHE: dict[str, tuple[int, int]] = {}
+
+
+def _discover_autoexecute_dirs(known_pkgs: list[str] | None = None, force: bool = False) -> list[str]:
+    global _CACHED_AUTOEXEC_DIRS, _CACHED_AUTOEXEC_PKGS, _CACHED_AUTOEXEC_TS
+    pkgs_key = tuple(sorted(known_pkgs or []))
+    now_m = time.monotonic()
+    if not force and _CACHED_AUTOEXEC_DIRS and pkgs_key == _CACHED_AUTOEXEC_PKGS and (now_m - _CACHED_AUTOEXEC_TS) < 120.0:
+        return _CACHED_AUTOEXEC_DIRS
+
+    found: list[str] = []
+
+    def _add(path: str) -> None:
+        if path and path not in found:
+            found.append(path)
+
+    for sroot in STORAGE_ROOTS:
+        if not os.path.isdir(sroot):
+            continue
+        for ex in EXECUTOR_NAMES:
+            ex_dir = os.path.join(sroot, ex)
+            if os.path.isdir(ex_dir):
+                matched_sub = False
+                for sub in AUTOEXEC_SUBNAMES:
+                    cand = os.path.join(ex_dir, sub)
+                    if os.path.isdir(cand):
+                        _add(cand)
+                        matched_sub = True
+                if not matched_sub:
+                    _add(os.path.join(ex_dir, "Autoexecute"))
+        for pat in (
+            f"{sroot}/*Delta*/Autoexecute",
+            f"{sroot}/*delta*/autoexec",
+            f"{sroot}/*Noka*/Autoexecute",
+            f"{sroot}/*noka*/autoexec",
+            f"{sroot}/*Codex*/Autoexecute",
+            f"{sroot}/*Fluxus*/Autoexecute",
+            f"{sroot}/*Arceus*/Autoexecute",
+        ):
+            for hit in glob.glob(pat):
+                _add(hit)
+
+    for default_delta in ("/storage/emulated/0/Delta/Autoexecute", "/data/media/0/Delta/Autoexecute"):
+        if os.path.isdir(os.path.dirname(os.path.dirname(default_delta))):
+            _add(default_delta)
+
+    for p in pkgs_key:
+        ddir = get_pkg_data_dir(p)
+        for pat in (
+            f"{ddir}/files/*/Autoexecute",
+            f"{ddir}/files/*/autoexec",
+            f"{ddir}/files/Delta/Autoexecute",
+            f"{ddir}/files/Noka/Autoexecute",
+            f"{ddir}/app_delta/Autoexecute",
+        ):
+            for hit in glob.glob(pat):
+                _add(hit)
+        for ex_sub in ("Delta", "Noka"):
+            if os.path.isdir(f"{ddir}/files/{ex_sub}"):
+                _add(f"{ddir}/files/{ex_sub}/Autoexecute")
+        for sroot in STORAGE_ROOTS:
+            ext_pkg = f"{sroot}/Android/data/{p}/files"
+            if os.path.isdir(ext_pkg):
+                for hit in glob.glob(f"{ext_pkg}/*/Autoexecute") + glob.glob(f"{ext_pkg}/*/autoexec"):
+                    _add(hit)
+                for ex_sub in ("Delta", "Noka"):
+                    if os.path.isdir(f"{ext_pkg}/{ex_sub}"):
+                        _add(f"{ext_pkg}/{ex_sub}/Autoexecute")
+
+    _CACHED_AUTOEXEC_DIRS = found
+    _CACHED_AUTOEXEC_PKGS = pkgs_key
+    _CACHED_AUTOEXEC_TS = now_m
+    return found
+
+
+def verify_and_repair_autoexecute(known_pkgs: list[str] | None = None, force_rewrite: bool = False) -> tuple[int, int, int]:
+    """Stat-gated Lua deployer: only opens/writes/chowns files when missing or modified."""
+    target_dirs = _discover_autoexecute_dirs(known_pkgs, force=force_rewrite)
+    dirs_checked = 0
+    files_repaired = 0
+    files_ok = 0
+
+    media_uid: int | None = None
+    media_gid: int | None = None
+    if force_rewrite:
+        for mroot in ("/data/media/0", "/storage/emulated/0"):
+            try:
+                st = os.stat(mroot)
+                media_uid, media_gid = st.st_uid, st.st_gid
+                break
+            except OSError:
+                continue
+
+    for d in target_dirs:
+        if not os.path.isdir(d):
+            try:
+                os.makedirs(d, exist_ok=True)
+            except OSError:
+                continue
+        if not os.path.isdir(d):
+            continue
+        dirs_checked += 1
+
+        # Auto-clean deprecated legacy Lua scripts (e.g. removed leaderboard HUD) on existing devices
+        for old_name in DEPRECATED_LUA_SCRIPTS:
+            old_path = os.path.join(d, old_name)
+            _AUTOEXEC_STAT_CACHE.pop(old_path, None)
+            if os.path.isfile(old_path):
+                try:
+                    os.unlink(old_path)
+                except OSError:
+                    pass
+
+        for fname, content in LUA_SCRIPTS_MAP.items():
+            fpath = os.path.join(d, fname)
+            need_write = force_rewrite
+            if not need_write:
+                try:
+                    st_f = os.stat(fpath)
+                    sig = (st_f.st_size, st_f.st_mtime_ns)
+                    if _AUTOEXEC_STAT_CACHE.get(fpath) == sig:
+                        files_ok += 1
+                        continue
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as rf:
+                        existing = rf.read()
+                    if existing == content:
+                        _AUTOEXEC_STAT_CACHE[fpath] = sig
+                        files_ok += 1
+                        continue
+                    need_write = True
+                except OSError:
+                    need_write = True
+
+            if need_write and atomic_write_text(fpath, content):
+                if media_uid is None or media_gid is None:
+                    for mroot in ("/data/media/0", "/storage/emulated/0"):
+                        try:
+                            st_m = os.stat(mroot)
+                            media_uid, media_gid = st_m.st_uid, st_m.st_gid
+                            break
+                        except OSError:
+                            continue
+                if media_uid is not None and media_gid is not None:
+                    try:
+                        os.chown(os.path.dirname(d), media_uid, media_gid)
+                        os.chmod(os.path.dirname(d), 0o777)
+                        os.chown(d, media_uid, media_gid)
+                        os.chmod(d, 0o777)
+                        os.chown(fpath, media_uid, media_gid)
+                        os.chmod(fpath, 0o666)
+                    except OSError:
+                        pass
+                try:
+                    st_new = os.stat(fpath)
+                    _AUTOEXEC_STAT_CACHE[fpath] = (st_new.st_size, st_new.st_mtime_ns)
+                except OSError:
+                    _AUTOEXEC_STAT_CACHE.pop(fpath, None)
+                files_repaired += 1
+
+    if len(_AUTOEXEC_STAT_CACHE) > 256:
+        _AUTOEXEC_STAT_CACHE.clear()
+    return dirs_checked, files_repaired, files_ok
+
+
+def deploy_lua_scripts(known_pkgs: list[str] | None = None) -> int:
+    _, repaired, ok = verify_and_repair_autoexecute(known_pkgs=known_pkgs, force_rewrite=True)
+    return repaired + ok
+
+
+class HeartbeatReader:
+    """Stat-cached reader for bridge heartbeat.json and optional farm_heartbeat.json."""
+
+    __slots__ = ("_cache_pkgs", "_cache_ts", "_file_cache", "_roots")
+
+    def __init__(self) -> None:
+        self._roots: list[str] = []
+        self._cache_pkgs: tuple[str, ...] = ()
+        self._cache_ts = 0.0
+        self._file_cache: dict[str, tuple[int, int, dict[str, object]]] = {}
+
+    def _discover_roots(self, known_pkgs: list[str] | None = None) -> list[str]:
+        pkgs_key = tuple(sorted(known_pkgs or []))
+        now_m = time.monotonic()
+        if self._roots and pkgs_key == self._cache_pkgs and (now_m - self._cache_ts) < 60.0:
+            return self._roots
+        roots: list[str] = []
+
+        def _add(p: str) -> None:
+            if p and p not in roots:
+                roots.append(p)
+
+        for sroot in STORAGE_ROOTS:
+            for ex in EXECUTOR_NAMES:
+                _add(os.path.join(sroot, ex, "Workspace", "oc_bridge"))
+            for extra in glob.glob(f"{sroot}/*/Workspace/oc_bridge") + glob.glob(f"{sroot}/*/workspace/oc_bridge"):
+                _add(extra)
+        for p in pkgs_key:
+            ddir = get_pkg_data_dir(p)
+            for pkg_ws in glob.glob(f"{ddir}/files/*/Workspace/oc_bridge") + glob.glob(f"{ddir}/files/*/workspace/oc_bridge"):
+                _add(pkg_ws)
+            for sroot in STORAGE_ROOTS:
+                for ext_ws in glob.glob(f"{sroot}/Android/data/{p}/files/*/Workspace/oc_bridge"):
+                    _add(ext_ws)
+        self._roots = roots
+        self._cache_pkgs = pkgs_key
+        self._cache_ts = now_m
+        return roots
+
+    def _read_json_if_changed(self, path: str) -> dict[str, object] | None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            self._file_cache.pop(path, None)
+            return None
+        cached = self._file_cache.get(path)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+        if st.st_size <= 0 or st.st_size > 65536:
+            return None
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                obj = json.load(f)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(obj, dict):
+            return None
+        if len(self._file_cache) >= 128:
+            self._file_cache.clear()
+        self._file_cache[path] = (st.st_mtime_ns, st.st_size, obj)
+        return obj
+
+    def read_all(
+        self,
+        known_pkgs: list[str] | None = None,
+        extra_filename: str = "",
+        roots_override: list[str] | None = None,
+    ) -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]], dict[str, dict[str, object]], dict[str, dict[str, object]]]:
+        """Returns (hb_by_uid, hb_by_user, farm_by_uid, farm_by_user)."""
+        roots = roots_override if roots_override is not None else self._discover_roots(known_pkgs)
+        hb_uid: dict[str, dict[str, object]] = {}
+        hb_user: dict[str, dict[str, object]] = {}
+        farm_uid: dict[str, dict[str, object]] = {}
+        farm_user: dict[str, dict[str, object]] = {}
+
+        def _merge(obj: dict[str, object], by_u: dict[str, dict[str, object]], by_n: dict[str, dict[str, object]]) -> None:
+            uid = str(obj.get("user_id", ""))
+            uname = str(obj.get("username", "")).lower()
+            try:
+                ts = int(obj.get("ts", 0))
+            except (TypeError, ValueError):
+                ts = 0
+            if uid:
+                prev = by_u.get(uid)
+                if not prev or ts >= int(prev.get("ts", 0) or 0):
+                    by_u[uid] = obj
+            if uname:
+                prev_n = by_n.get(uname)
+                if not prev_n or ts >= int(prev_n.get("ts", 0) or 0):
+                    by_n[uname] = obj
+
+        for root in roots:
+            if not os.path.isdir(root):
+                continue
+            try:
+                entries = os.listdir(root)
+            except OSError:
+                continue
+            for sub in entries:
+                sub_dir = os.path.join(root, sub)
+                obj = self._read_json_if_changed(os.path.join(sub_dir, "heartbeat.json"))
+                if obj is not None:
+                    _merge(obj, hb_uid, hb_user)
+                if extra_filename:
+                    fobj = self._read_json_if_changed(os.path.join(sub_dir, extra_filename))
+                    if fobj is not None:
+                        _merge(fobj, farm_uid, farm_user)
+        return hb_uid, hb_user, farm_uid, farm_user
+
+
+@dataclasses.dataclass(slots=True)
+class LogCursor:
+    path: str = ""
+    inode: int = 0
+    offset: int = 0
+    last_mtime_ns: int = 0
+    last_size: int = 0
+    last_scan_mono: float = 0.0
+
+
+@dataclasses.dataclass(slots=True)
+class LogSignal:
+    fresh_bytes: int = 0
+    error_code: str = ""
+    error_message: str = ""
+    auth_issue: bool = False
+    teleporting: bool = False
+    place_id: str = ""
+    universe_id: int = 0
+    ejected_home: bool = False
+
+
+class IncrementalLogTailer:
+    """Zero-waste incremental tailer: stat-gated, offset-based, truncate/rotate safe."""
+
+    MAX_READ_BYTES = 65536
+    __slots__ = ("_cursors",)
+
+    def __init__(self) -> None:
+        self._cursors: dict[str, LogCursor] = {}
+
+    def reset(self, pkg: str) -> None:
+        self._cursors.pop(pkg, None)
+
+    def _find_latest_log(self, pkg: str, data_dir: str | None = None) -> str:
+        base = data_dir or get_pkg_data_dir(pkg)
+        newest_path = ""
+        newest_mtime = -1
+        for sub in ("files/appData/logs", "cache/logs"):
+            log_dir = os.path.join(base, sub)
+            if not os.path.isdir(log_dir):
+                continue
+            try:
+                for name in os.listdir(log_dir):
+                    if not name.endswith(".log"):
+                        continue
+                    fp = os.path.join(log_dir, name)
+                    try:
+                        mt = os.stat(fp).st_mtime_ns
+                        if mt > newest_mtime:
+                            newest_mtime = mt
+                            newest_path = fp
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+        return newest_path
+
+    def tail(
+        self,
+        pkg: str,
+        now_mono: float,
+        data_dir: str | None = None,
+        log_path_override: str = "",
+        min_mtime_wall: float = 0.0,
+        skip_existing_on_attach: bool = False,
+    ) -> LogSignal | None:
+        cur = self._cursors.get(pkg)
+        if cur is None:
+            cur = LogCursor()
+            self._cursors[pkg] = cur
+
+        if log_path_override:
+            cur.path = log_path_override
+        elif not cur.path or (now_mono - cur.last_scan_mono) >= 30.0 or not os.path.isfile(cur.path):
+            cur.last_scan_mono = now_mono
+            latest = self._find_latest_log(pkg, data_dir=data_dir)
+            if latest and latest != cur.path:
+                cur.path = latest
+                cur.offset = 0
+                cur.inode = 0
+                cur.last_mtime_ns = 0
+                cur.last_size = 0
+
+        if not cur.path:
+            return None
+        try:
+            st = os.stat(cur.path)
+        except OSError:
+            cur.path = ""
+            return None
+
+        # Guard: ignore stale .log left over from previous session before relaunch
+        if min_mtime_wall > 0.0 and st.st_mtime < min_mtime_wall:
+            if not log_path_override:
+                cur.path = ""
+            return None
+
+        # Short-circuit: file completely unchanged since last poll
+        if st.st_ino == cur.inode and st.st_size == cur.last_size and st.st_mtime_ns == cur.last_mtime_ns:
+            return None
+
+        # When first attaching to an already-running tab's existing log, anchor at EOF so old pre-attach errors aren't re-read
+        if skip_existing_on_attach and cur.inode == 0 and cur.last_size == 0 and st.st_size > 0:
+            cur.inode = st.st_ino
+            cur.offset = st.st_size
+            cur.last_size = st.st_size
+            cur.last_mtime_ns = st.st_mtime_ns
+            return None
+
+        # Log rotated or truncated -> reset offset cleanly
+        if st.st_ino != cur.inode or st.st_size < cur.offset:
+            cur.inode = st.st_ino
+            cur.offset = 0
+
+        # If starting fresh on a huge historical log, seek near tail to avoid parsing megabytes
+        if cur.offset == 0 and st.st_size > self.MAX_READ_BYTES and cur.last_size == 0:
+            cur.offset = st.st_size - self.MAX_READ_BYTES
+
+        read_len = min(self.MAX_READ_BYTES, max(0, st.st_size - cur.offset))
+        if read_len <= 0:
+            cur.last_size = st.st_size
+            cur.last_mtime_ns = st.st_mtime_ns
+            return None
+
+        try:
+            with open(cur.path, "rb") as f:
+                f.seek(cur.offset)
+                raw = f.read(read_len)
+        except OSError:
+            return None
+
+        cur.offset += len(raw)
+        cur.last_size = st.st_size
+        cur.last_mtime_ns = st.st_mtime_ns
+        if not raw:
+            return None
+
+        text = raw.decode("utf-8", errors="replace")
+        return parse_log_chunk(text, len(raw))
+
+
+def parse_log_chunk(text: str, byte_len: int = 0) -> LogSignal:
+    """Extracts Roblox/PS99 error codes, auth issues, teleports, and place/universe IDs."""
+    sig = LogSignal(fresh_bytes=byte_len or len(text))
+    m_auth = _RE_LOG_AUTH.search(text)
+    if m_auth:
+        sig.auth_issue = True
+        sig.error_message = m_auth.group(0)[:120]
+
+    for m_err in _RE_LOG_ERR_CODE.finditer(text):
+        code = m_err.group(1) or m_err.group(2) or ""
+        if code == "17":
+            code = "279"
+        if code:
+            sig.error_code = code
+            sig.error_message = m_err.group(0)[:120]
+
+    m_tp = _RE_LOG_TELEPORT.search(text)
+    if m_tp:
+        sig.teleporting = True
+        pid_hit = m_tp.group(1) or m_tp.group(2) or m_tp.group(3) or ""
+        if pid_hit:
+            sig.place_id = pid_hit
+
+    for m_pu in _RE_LOG_PLACE_UNIVERSE.finditer(text):
+        if m_pu.group(1):
+            sig.place_id = m_pu.group(1)
+        if m_pu.group(2):
+            try:
+                sig.universe_id = int(m_pu.group(2))
+            except ValueError:
+                pass
+
+    if _RE_LOG_HOME_EJECT.search(text):
+        sig.ejected_home = True
+    return sig
+
+
+# ==============================================================================
+# ANDROID PACKAGE, PROCESS, COOKIE & ACCOUNT HELPERS (NOKA + CLONES + VNG)
+# ==============================================================================
+KNOWN_EXECUTOR_CLONE_HINTS = (
+    "roblox", "rblx", "robiox", "vnggames", "delta", "codex", "fluxus", "arceus",
+    "krnl", "hydrogen", "vegax", "trigon", "evon", "cryptic", "ronix",
+    "alysse", "appleware",
+)
+
+SYSTEM_PKG_PREFIXES = (
+    "com.android.", "com.google.", "android", "com.redfinger.",
+    "com.termux", "com.qualcomm.", "com.sec.", "com.miui.",
+    "com.huawei.", "com.oppo.", "com.vivo.", "org.lineageos.",
+    "com.mediatek.", "com.samsung.", "com.osp.", "com.wssyncmldm",
+    "com.facebook.", "com.whatsapp", "com.instagram.", "org.chromium.",
+    "com.opera.", "com.UCMobile", "com.zing.", "com.garena.",
+)
+
+_ROBLOX_MANIFEST_SIGS = (
+    b"com.roblox.client",
+    b"com.roblox.client.vnggames",
+    b"ActivityProtocolLaunch",
+    "com.roblox.client".encode("utf-16le"),
+    "com.roblox.client.vnggames".encode("utf-16le"),
+    "ActivityProtocolLaunch".encode("utf-16le"),
+)
+
+_ENGINE_SO_HINTS = (
+    "libroblox.so", "libdelta", "libcodex", "libfluxus",
+    "libarceus", "libhydrogen", "libronix", "libcryptic",
+)
+
+
+def ensure_system_path() -> None:
+    cur_path = os.environ.get("PATH", "")
+    extra_bins = ("/system/bin", "/system/xbin", "/vendor/bin", "/sbin", "/su/bin", "/magisk/.core/bin")
+    parts = [p for p in cur_path.split(":") if p]
+    for b in extra_bins:
+        if b not in parts and os.path.isdir(b):
+            parts.append(b)
+    os.environ["PATH"] = ":".join(parts)
+
+
+def get_pkg_data_dir(pkg: str) -> str:
+    p0 = f"/data/data/{pkg}"
+    if os.path.isdir(p0):
+        return p0
+    for hit in sorted(glob.glob(f"/data/user/*/{pkg}")):
+        if os.path.isdir(hit):
+            return hit
+    return p0
+
+
+def get_pkg_user_id(pkg: str) -> str:
+    if os.path.isdir(f"/data/data/{pkg}"):
+        return "0"
+    for hit in sorted(glob.glob(f"/data/user/*/{pkg}")):
+        parts = hit.split("/")
+        if len(parts) >= 4 and parts[3].isdigit():
+            return parts[3]
+    return "0"
+
+
+_VNG_PKG_CACHE: dict[str, bool] = {}
+
+
+def is_vng_package(pkg: str) -> bool:
+    if not pkg:
+        return False
+    if "vng" in pkg.lower():
+        return True
+    if pkg in _VNG_PKG_CACHE:
+        return _VNG_PKG_CACHE[pkg]
+    ddir = get_pkg_data_dir(pkg)
+    detected = False
+    if os.path.isfile(f"{ddir}/shared_prefs/com.roblox.client.vnggames_preferences.xml"):
+        detected = True
+    else:
+        for sp in glob.glob(f"{ddir}/shared_prefs/*.xml")[:6]:
+            if "vng" in os.path.basename(sp).lower():
+                detected = True
+                break
+            try:
+                with open(sp, "r", encoding="utf-8", errors="ignore") as f:
+                    chunk = f.read(16384).lower()
+                if "vnggames" in chunk or "roblox.vn" in chunk:
+                    detected = True
+                    break
+            except OSError:
+                continue
+    if len(_VNG_PKG_CACHE) > 256:
+        _VNG_PKG_CACHE.clear()
+    _VNG_PKG_CACHE[pkg] = detected
+    return detected
+
+
+def _read_packages_xml_codepaths() -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    xml_path = "/data/system/packages.xml"
+    if not os.path.isfile(xml_path):
+        return mapping
+    try:
+        with open(xml_path, "rb") as f:
+            head = f.read(16)
+            if head.startswith(b"ABX"):
+                return mapping
+            f.seek(0)
+            txt = f.read().decode("utf-8", errors="ignore")
+        for m in _RE_PKG_TAG.finditer(txt):
+            attrs = m.group(1)
+            mn = _RE_PKG_NAME_ATTR.search(attrs)
+            mc = _RE_PKG_CODEPATH_ATTR.search(attrs)
+            if mn and mc:
+                mapping[mn.group(1)] = mc.group(1)
+    except OSError:
+        pass
+    return mapping
+
+
+def _index_data_app_dirs() -> dict[str, str]:
+    idx: dict[str, str] = {}
+    for pattern in ("/data/app/*", "/data/app/*/*"):
+        for d in glob.glob(pattern):
+            if not os.path.isdir(d):
+                continue
+            bname = os.path.basename(d)
+            if bname.startswith(("~~", "vmdl")):
+                continue
+            pkg_part = bname.split("-", 1)[0].strip()
+            if "." in pkg_part and pkg_part not in idx:
+                idx[pkg_part] = d
+    return idx
+
+
+_APK_ENGINE_CACHE: dict[str, tuple[int, bool]] = {}
+
+
+def _apk_has_roblox_engine(apk_or_dir: str) -> bool:
+    if not apk_or_dir:
+        return False
+    check_dirs: list[str] = []
+    apk_files: list[str] = []
+    if os.path.isfile(apk_or_dir):
+        apk_files.append(apk_or_dir)
+        check_dirs.append(os.path.dirname(apk_or_dir))
+    elif os.path.isdir(apk_or_dir):
+        check_dirs.append(apk_or_dir)
+
+    for d in check_dirs:
+        for lib_hit in glob.glob(os.path.join(d, "lib", "*", "*.so")):
+            low_so = os.path.basename(lib_hit).lower()
+            if any(h in low_so for h in _ENGINE_SO_HINTS):
+                return True
+        for zf in sorted(glob.glob(os.path.join(d, "*.apk"))):
+            if zf not in apk_files:
+                apk_files.append(zf)
+
+    if len(_APK_ENGINE_CACHE) > 256:
+        _APK_ENGINE_CACHE.clear()
+
+    for zpath in apk_files[:4]:
+        st_m: int | None = None
+        try:
+            st_m = os.stat(zpath).st_mtime_ns
+            cached = _APK_ENGINE_CACHE.get(zpath)
+            if cached and cached[0] == st_m:
+                if cached[1]:
+                    return True
+                continue
+        except OSError:
+            st_m = None
+        matched_zip = False
+        try:
+            with zipfile.ZipFile(zpath, "r") as zf:
+                names = zf.namelist()
+                for entry in names:
+                    low_e = entry.lower()
+                    if any(h in low_e for h in _ENGINE_SO_HINTS) or entry.startswith(
+                        ("assets/ExtraContent/", "assets/PlatformContent/", "assets/content/fonts/")
+                    ):
+                        matched_zip = True
+                        break
+                if not matched_zip and "AndroidManifest.xml" in names:
+                    try:
+                        with zf.open("AndroidManifest.xml") as mf:
+                            manifest_bytes = mf.read(131072)
+                        if any(sig in manifest_bytes for sig in _ROBLOX_MANIFEST_SIGS):
+                            matched_zip = True
+                    except OSError:
+                        pass
+        except (OSError, zipfile.BadZipFile):
+            continue
+        if st_m is not None:
+            _APK_ENGINE_CACHE[zpath] = (st_m, matched_zip)
+        if matched_zip:
+            return True
+    return False
+
+
+def _is_roblox_clone_pkg(pkg: str, apk_path: str = "", app_dir_index: dict[str, str] | None = None) -> bool:
+    low = pkg.lower()
+    if low.startswith(SYSTEM_PKG_PREFIXES):
+        return False
+    if any(k in low for k in KNOWN_EXECUTOR_CLONE_HINTS):
+        return True
+    data_dir = get_pkg_data_dir(pkg)
+    for lib_hit in glob.glob(f"{data_dir}/lib/*/*.so"):
+        if any(h in os.path.basename(lib_hit).lower() for h in _ENGINE_SO_HINTS):
+            return True
+    if (
+        os.path.isfile(f"{data_dir}/shared_prefs/com.roblox.client_preferences.xml")
+        or os.path.isfile(f"{data_dir}/shared_prefs/com.roblox.client.vnggames_preferences.xml")
+        or os.path.isdir(f"{data_dir}/files/rbx")
+    ):
+        return True
+    if apk_path and _apk_has_roblox_engine(apk_path):
+        return True
+    if app_dir_index and pkg in app_dir_index and _apk_has_roblox_engine(app_dir_index[pkg]):
+        return True
+    for app_hit in glob.glob(f"/data/app/*{pkg}*") + glob.glob(f"/data/app/*/*{pkg}*"):
+        if _apk_has_roblox_engine(app_hit):
+            return True
+    return False
+
+
+def is_package_actually_installed(pkg: str, live_installed_set: set[str] | None = None) -> bool:
+    if live_installed_set is not None:
+        return pkg in live_installed_set
+    pkg_list_file = "/data/system/packages.list"
+    if os.path.isfile(pkg_list_file):
+        try:
+            with open(pkg_list_file, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if line.startswith(pkg + " "):
+                        return True
+            return False
+        except OSError:
+            pass
+    for cmd in (["/system/bin/pm", "path", pkg], ["su", "2000", "-c", f"pm path {pkg}"]):
+        rc, out, _ = run_cmd(cmd, timeout=5)
+        if rc == 0 and "package:" in out:
+            return True
+    return False
+
+
+def get_installed_roblox_packages() -> list[str]:
+    ensure_system_path()
+    pkgs: set[str] = set()
+    pkg_apk_map = _read_packages_xml_codepaths()
+    app_dir_index = _index_data_app_dirs()
+    for k, v in app_dir_index.items():
+        pkg_apk_map.setdefault(k, v)
+    registered_pkgs: set[str] = set()
+
+    pkg_list_file = "/data/system/packages.list"
+    has_pkg_list = os.path.isfile(pkg_list_file)
+    if has_pkg_list:
+        try:
+            with open(pkg_list_file, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) >= 4:
+                        p_name = parts[0].strip()
+                        d_path = parts[3].strip()
+                        registered_pkgs.add(p_name)
+                        apk_guess = pkg_apk_map.get(p_name, "")
+                        for tok in parts[4:]:
+                            if tok.startswith("/data/app/") or tok.endswith(".apk"):
+                                apk_guess = tok
+                                break
+                        if p_name and apk_guess:
+                            pkg_apk_map[p_name] = apk_guess
+                        if d_path and os.path.isdir(d_path) and _is_roblox_clone_pkg(p_name, apk_guess, app_dir_index):
+                            pkgs.add(p_name)
+        except OSError:
+            has_pkg_list = False
+
+    data_roots = ["/data/data"]
+    if os.path.isdir("/data/user"):
+        try:
+            for u in os.listdir("/data/user"):
+                upath = os.path.join("/data/user", u)
+                if os.path.isdir(upath):
+                    data_roots.append(upath)
+        except OSError:
+            pass
+
+    for root in data_roots:
+        try:
+            if os.path.isdir(root):
+                for entry in os.listdir(root):
+                    if has_pkg_list and entry not in registered_pkgs:
+                        continue
+                    if entry not in pkgs and _is_roblox_clone_pkg(entry, pkg_apk_map.get(entry, ""), app_dir_index):
+                        pkgs.add(entry)
+        except OSError:
+            pass
+
+    if not pkgs:
+        pm_cmds = [
+            ["/system/bin/pm", "list", "packages", "-f"],
+            ["su", "2000", "-c", "pm list packages -f"],
+            ["pm", "list", "packages", "-f"],
+            ["/system/bin/cmd", "package", "list", "packages", "-f"],
+            ["/system/bin/pm", "list", "packages", "--user", "all", "-f"],
+            ["su", "2000", "-c", "pm list packages --user all -f"],
+        ]
+        for cmd in pm_cmds:
+            rc, out, _ = run_cmd(cmd, timeout=10)
+            if rc == 0 and out:
+                found_any = False
+                for line in out.splitlines():
+                    line = line.strip()
+                    if not line.startswith("package:"):
+                        continue
+                    found_any = True
+                    body = line[len("package:") :]
+                    apk_path = ""
+                    pkg_name = body
+                    if "=" in body:
+                        apk_path, pkg_name = body.rsplit("=", 1)
+                    pkg_name = pkg_name.strip()
+                    if pkg_name and pkg_name not in pkgs and _is_roblox_clone_pkg(pkg_name, apk_path, app_dir_index):
+                        pkgs.add(pkg_name)
+                if found_any and pkgs:
+                    break
+    return sorted(pkgs)
+
+
+def sync_package_map(
+    cfg: dict[str, object],
+    pkg_map: dict[str, dict[str, object]],
+    allow_auto_add: bool = True,
+) -> tuple[dict[str, dict[str, object]], list[str], list[str]]:
+    live_pkgs = get_installed_roblox_packages()
+    live_set = set(live_pkgs)
+    changed = False
+    removed: list[str] = []
+    added: list[str] = []
+
+    for p in list(pkg_map.keys()):
+        if p not in live_set:
+            del pkg_map[p]
+            removed.append(p)
+            changed = True
+
+    if (allow_auto_add and cfg.get("auto_sync_packages", True)) or (not pkg_map and live_pkgs):
+        default_pid = str(cfg.get("default_place_id", PS99_PLACE_ID))
+        qt_uri = str(cfg.get("active_launch_uri") or f"roblox://placeId={default_pid}")
+        qt_label = str(cfg.get("active_label") or f"Pet Sim 99 ({default_pid})")
+        vng_uri = str(cfg.get("active_vng_launch_uri") or qt_uri)
+        vng_label = str(
+            cfg.get("active_vng_label") or (f"[VNG] {qt_label}" if cfg.get("active_vng_launch_uri") else qt_label)
+        )
+        for p in live_pkgs:
+            if p not in pkg_map:
+                uname, uid = extract_account_info(p)
+                vng = is_vng_package(p)
+                pkg_map[p] = {
+                    "package": p,
+                    "edition": "VNG" if vng else "QT",
+                    "username": uname,
+                    "user_id": uid,
+                    "place_id": default_pid,
+                    "launch_uri": vng_uri if vng else qt_uri,
+                    "label": vng_label if vng else qt_label,
+                }
+                added.append(p)
+                changed = True
+
+    if changed:
+        atomic_write_json(PACKAGES_PATH, pkg_map)
+    return pkg_map, removed, added
+
+
+def get_running_pids(known_pkgs: list[str] | None = None) -> dict[str, int]:
+    running: dict[str, int] = {}
+    known_set = set(known_pkgs) if known_pkgs else set()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return running
+    for pid_str in entries:
+        if not pid_str.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid_str}/cmdline", "rb") as f:
+                raw = f.read().replace(b"\x00", b"").decode("utf-8", errors="ignore").strip()
+            if not raw:
+                continue
+            base_pkg = raw.split(":")[0]
+            low = base_pkg.lower()
+            if (base_pkg in known_set or any(k in low for k in ("roblox", "rblx", "robiox", "vnggames"))) and (
+                ":" not in raw or base_pkg not in running
+            ):
+                running[base_pkg] = int(pid_str)
+        except OSError:
+            continue
+    return running
+
+
+def _check_single_pid_matches(pid: int, pkg: str) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read().replace(b"\x00", b"").decode("utf-8", errors="ignore").strip()
+        return raw.split(":")[0] == pkg
+    except OSError:
+        return False
+
+
+def _wait_for_pkg_pid(pkg: str, timeout_sec: float = 8.0) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if pkg in get_running_pids([pkg]):
+            return True
+        time.sleep(0.5)
+    return pkg in get_running_pids([pkg])
+
+
+def extract_account_info(pkg: str) -> tuple[str, str]:
+    username = "Unknown"
+    user_id = ""
+    base = get_pkg_data_dir(pkg)
+    if not os.path.isdir(base):
+        return username, user_id
+    for path in glob.glob(f"{base}/shared_prefs/*.xml") + glob.glob(f"{base}/files/*.json"):
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read(65536)
+            if not user_id:
+                m_id = _RE_USER_ID.search(txt)
+                if m_id:
+                    user_id = m_id.group(1)
+            if username == "Unknown":
+                m_un = _RE_USERNAME.search(txt)
+                if m_un and m_un.group(1).lower() not in ("true", "false", "null", "roblox"):
+                    username = m_un.group(1)
+            if username != "Unknown" and user_id:
+                break
+        except OSError:
+            continue
+    return username, user_id
+
+
+def get_pkg_uid_gid(pkg: str) -> tuple[int | None, int | None]:
+    try:
+        st = os.stat(get_pkg_data_dir(pkg))
+        return st.st_uid, st.st_gid
+    except OSError:
+        return None, None
+
+
+def fix_pkg_permissions(pkg: str, target_path: str) -> None:
+    uid, gid = get_pkg_uid_gid(pkg)
+    if uid is not None and gid is not None:
+        try:
+            os.chown(target_path, uid, gid)
+            os.chmod(target_path, 0o660)
+        except OSError:
+            pass
+    run_cmd(["restorecon", "-R", target_path], timeout=5)
+
+
+def convert_share_link_to_protocol(raw_text: str) -> str:
+    text = (raw_text or "").strip().strip('"').strip("'")
+    if not text:
+        return ""
+    if any(c in text for c in "\r\n\x00"):
+        text = text.replace("\r", "").replace("\n", "").replace("\x00", "")
+    low = text.lower()
+    if low.startswith("roblox-player://"):
+        text = "roblox://" + text[len("roblox-player://") :]
+        low = text.lower()
+    elif low.startswith("roblox-player:"):
+        text = "roblox:" + text[len("roblox-player:") :]
+        low = text.lower()
+    if low.startswith("roblox:"):
+        return text
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.rstrip("/")
+    if (
+        parsed.scheme in ("http", "https")
+        and host.endswith(("roblox.com", "roblox.vn"))
+        and path in ("/share", "/share-links")
+    ):
+        query = parse_qs(parsed.query)
+        code = (query.get("code", [""])[0] or "").strip()
+        kind = (query.get("type", ["Server"])[0] or "Server").strip() or "Server"
+        if code and _RE_SHARE_VALID.fullmatch(code):
+            return f"roblox://navigation/share_links?code={code}&type={kind}"
+    return ""
+
+
+def parse_server_target(raw_input: str, default_place_id: str = PS99_PLACE_ID, is_vng: bool = False) -> tuple[str, str, str]:
+    tag = "[VNG] " if is_vng else ""
+    s = (raw_input or "").strip().strip('"').strip("'")
+    if not s:
+        return default_place_id, f"roblox://placeId={default_place_id}", f"{tag}Pet Sim 99 ({default_place_id})"
+    if s.isdigit():
+        return s, f"roblox://placeId={s}", f"{tag}PlaceID ({s})"
+    m_place = _RE_PLACE_GAME.search(s) or _RE_PLACE_ID.search(s)
+    place_id = m_place.group(1) if m_place else default_place_id
+    share_proto = convert_share_link_to_protocol(s)
+    if share_proto and "share_links" in share_proto:
+        m_sc = _RE_SHARE_CODE.search(share_proto)
+        short_c = m_sc.group(1)[:8] if m_sc else "share"
+        return place_id, share_proto, f"{tag}VIP Share ({short_c}..)"
+    m_code = _RE_LINK_CODE.search(s)
+    if m_code:
+        return place_id, f"roblox://placeId={place_id}&linkCode={m_code.group(1)}", f"{tag}VIP ({place_id})"
+    if share_proto.startswith("roblox:"):
+        return place_id, share_proto, f"{tag}{share_proto[:26]}"
+    return default_place_id, f"roblox://placeId={default_place_id}", f"{tag}Pet Sim 99 ({default_place_id})"
+
+
+_CACHED_HW_MODEL: str | None = None
+_CACHED_HW_INFO: tuple[str, str] | None = None
+_CACHED_HW_TS = 0.0
+
+
+def invalidate_hw_cache() -> None:
+    global _CACHED_HW_INFO, _CACHED_HW_TS
+    _CACHED_HW_INFO = None
+    _CACHED_HW_TS = 0.0
+
+
+def _read_build_prop_model() -> str:
+    global _CACHED_HW_MODEL
+    if _CACHED_HW_MODEL:
+        return _CACHED_HW_MODEL
+    brand, model = "", ""
+    for bp in ("/system/build.prop", "/vendor/build.prop", "/product/build.prop"):
+        if not os.path.isfile(bp):
+            continue
+        try:
+            with open(bp, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if not model and line.startswith(("ro.product.model=", "ro.product.vendor.model=")):
+                        model = line.split("=", 1)[1].strip()
+                    elif not brand and line.startswith(("ro.product.manufacturer=", "ro.product.vendor.manufacturer=")):
+                        brand = line.split("=", 1)[1].strip()
+            if brand and model:
+                break
+        except OSError:
+            continue
+    if not model:
+        _, model, _ = run_cmd(["getprop", "ro.product.model"], timeout=2)
+    if not brand:
+        _, brand, _ = run_cmd(["getprop", "ro.product.manufacturer"], timeout=2)
+    _CACHED_HW_MODEL = f"{brand} {model}".strip() if (brand or model) else "Android Device"
+    return _CACHED_HW_MODEL
+
+
+def get_device_hw_info() -> tuple[str, str]:
+    """Cached for 60s so header rendering never hits XML/getprop repeatedly."""
+    global _CACHED_HW_INFO, _CACHED_HW_TS
+    now_m = time.monotonic()
+    if _CACHED_HW_INFO is not None and (now_m - _CACHED_HW_TS) < 60.0:
+        return _CACHED_HW_INFO
+    dev_name = _read_build_prop_model()
+    aid = ""
+    for xml_sec in ["/data/system/users/0/settings_secure.xml", *sorted(glob.glob("/data/system/users/*/settings_secure.xml"))]:
+        if not os.path.isfile(xml_sec):
+            continue
+        try:
+            with open(xml_sec, "rb") as f:
+                txt = f.read(131072).decode("utf-8", errors="ignore")
+            m = _RE_ANDROID_ID_ATTR.search(txt) or _RE_ANDROID_ID_LOOSE.search(txt)
+            if m:
+                aid = m.group(1)
+                break
+        except OSError:
+            continue
+    if not aid:
+        _, out_aid, _ = run_cmd(["settings", "get", "secure", "android_id"], timeout=2)
+        if out_aid and out_aid != "null":
+            aid = out_aid.strip()
+    _CACHED_HW_INFO = (dev_name, (aid or "Unknown").strip())
+    _CACHED_HW_TS = now_m
+    return _CACHED_HW_INFO
+
+
+def _resolve_launcher_component(pkg: str, user_id: str = "0", shell: PersistentShell | None = None) -> str:
+    cmd_bin = "/system/bin/cmd" if os.path.exists("/system/bin/cmd") else "cmd"
+    if shell is not None:
+        rc, out = shell.run(f"{cmd_bin} package resolve-activity --brief --user {user_id} {pkg}", timeout=6)
+    else:
+        rc, out, _ = run_cmd([cmd_bin, "package", "resolve-activity", "--brief", "--user", user_id, pkg], timeout=6)
+    if rc == 0 and out:
+        for line in reversed(out.splitlines()):
+            line = line.strip()
+            if "/" in line and not line.startswith("priority"):
+                return line
+    return ""
+
+
+def _sh_quote(arg: str) -> str:
+    return "'" + str(arg).replace("'", "'\"'\"'") + "'"
+
+
+def force_stop_package(pkg: str, shell: PersistentShell | None = None) -> None:
+    ensure_system_path()
+    am_bin = "/system/bin/am" if os.path.exists("/system/bin/am") else "am"
+    user_id = get_pkg_user_id(pkg)
+    if shell is not None:
+        rc, _ = shell.run(f"{am_bin} force-stop --user {_sh_quote(user_id)} {_sh_quote(pkg)}", timeout=8)
+        if rc != 0 and user_id != "0":
+            shell.run(f"{am_bin} force-stop {_sh_quote(pkg)}", timeout=8)
+    else:
+        rc, _, _ = run_cmd([am_bin, "force-stop", "--user", user_id, pkg], timeout=8)
+        if rc != 0 and user_id != "0":
+            run_cmd([am_bin, "force-stop", pkg], timeout=8)
+
+
+def launch_roblox_package(
+    pkg: str,
+    launch_uri: str,
+    bypass: bool = False,
+    change_face_id: bool = False,
+    noka_auth_wait: float = 4.0,
+    shell: PersistentShell | None = None,
+) -> bool:
+    ensure_system_path()
+    if not is_package_actually_installed(pkg):
+        return False
+    if pkg in get_running_pids([pkg]):
+        return True
+
+    user_id = get_pkg_user_id(pkg)
+    vng_pkg = is_vng_package(pkg)
+    if launch_uri and launch_uri.lower().startswith(("http://", "https://", "roblox-player:")):
+        conv = convert_share_link_to_protocol(launch_uri)
+        if conv:
+            launch_uri = conv
+    is_vip_uri = ("share_links" in (launch_uri or "")) or ("linkcode=" in (launch_uri or "").lower())
+
+    if change_face_id:
+        new_aid = "".join(random.choices("0123456789abcdef", k=16))
+        run_cmd(["settings", "put", "secure", "android_id", new_aid], timeout=5)
+        invalidate_hw_cache()
+
+    if bypass:
+        clear_package_transient_cache(pkg)
+
+    am_bin = "/system/bin/am" if os.path.exists("/system/bin/am") else "am"
+    deeplink_cmd = [
+        am_bin, "start", "--user", user_id, "-p", pkg,
+        "-a", "android.intent.action.VIEW", "-d", launch_uri, "-f", "0x20000000",
+    ]
+    deeplink_sh = " ".join(_sh_quote(a) for a in deeplink_cmd)
+
+    def _exec(args: list[str], t: float = 10.0) -> tuple[int, str, str]:
+        if shell is not None:
+            rc_s, out_s = shell.run(" ".join(_sh_quote(a) for a in args), timeout=t)
+            return rc_s, out_s, ""
+        return run_cmd(args, timeout=t)
+
+    comp = _resolve_launcher_component(pkg, user_id, shell=shell)
+    launched_main = False
+    if comp:
+        rc_m, out_m, err_m = _exec(
+            [
+                am_bin, "start", "--user", user_id, "-n", comp,
+                "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
+                "-f", "0x10000000",
+            ],
+            10.0,
+        )
+        comb_m = (out_m + " " + err_m).lower()
+        if rc_m == 0 and "error:" not in comb_m and "does not exist" not in comb_m:
+            launched_main = _wait_for_pkg_pid(pkg, timeout_sec=8.0)
+
+    if not launched_main and pkg not in get_running_pids([pkg]):
+        monkey_bin = "/system/bin/monkey" if os.path.exists("/system/bin/monkey") else "monkey"
+        _exec([monkey_bin, "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], 8.0)
+        launched_main = _wait_for_pkg_pid(pkg, timeout_sec=6.0)
+
+    if launched_main or pkg in get_running_pids([pkg]):
+        wait_s = max(4.5, float(noka_auth_wait)) if vng_pkg else max(1.5, float(noka_auth_wait))
+        time.sleep(wait_s)
+        if shell is not None:
+            shell.run(deeplink_sh, timeout=10)
+        else:
+            run_cmd(deeplink_cmd, timeout=10)
+        if vng_pkg and is_vip_uri:
+            time.sleep(2.5)
+            if shell is not None:
+                shell.run(deeplink_sh, timeout=10)
+            else:
+                run_cmd(deeplink_cmd, timeout=10)
+        return True
+
+    cmd1 = [
+        am_bin, "start", "--user", user_id, "-p", pkg,
+        "-a", "android.intent.action.VIEW", "-d", launch_uri, "-f", "0x10000000",
+    ]
+    rc, out, err = _exec(cmd1, 10.0)
+    combined = (out + " " + err).lower()
+    if rc == 0 and "error:" not in combined and "unable to resolve" not in combined and _wait_for_pkg_pid(pkg, timeout_sec=8.0):
+        if vng_pkg and is_vip_uri:
+            time.sleep(3.0)
+            _exec(deeplink_cmd, 10.0)
+        return True
+    return pkg in get_running_pids([pkg])
+
+
+# ==============================================================================
+# COOKIE INJECTION / EXPORT / FIX (WITH SAFE try/finally CONNECTION CLEANUP)
+# ==============================================================================
+def inject_cookie_to_package(pkg: str, cookie_val: str) -> tuple[bool, str]:
+    cookie_val = cookie_val.strip()
+    if not cookie_val:
+        return False, "Empty cookie"
+    force_stop_package(pkg)
+    time.sleep(0.4)
+    db_dir = f"{get_pkg_data_dir(pkg)}/app_webview/Default"
+    db_path = os.path.join(db_dir, "Cookies")
+    conn: sqlite3.Connection | None = None
+    try:
+        os.makedirs(db_dir, exist_ok=True)
+        conn = sqlite3.connect(db_path, timeout=5.0)
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='cookies'")
+        if not cur.fetchone():
+            cur.execute(
+                """
+                CREATE TABLE cookies(
+                    creation_utc INTEGER NOT NULL,
+                    host_key TEXT NOT NULL,
+                    top_frame_site_key TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    encrypted_value BLOB NOT NULL,
+                    path TEXT NOT NULL,
+                    expires_utc INTEGER NOT NULL,
+                    is_secure INTEGER NOT NULL,
+                    is_httponly INTEGER NOT NULL,
+                    last_access_utc INTEGER NOT NULL,
+                    has_expires INTEGER NOT NULL,
+                    is_persistent INTEGER NOT NULL,
+                    priority INTEGER NOT NULL,
+                    samesite INTEGER NOT NULL,
+                    source_scheme INTEGER NOT NULL,
+                    source_port INTEGER NOT NULL,
+                    last_update_utc INTEGER NOT NULL
+                )
+                """
+            )
+        cur.execute(
+            "DELETE FROM cookies WHERE name='.ROBLOSECURITY' AND (host_key LIKE '%roblox.com%' OR host_key LIKE '%roblox.vn%')"
+        )
+        now_webkit = int((time.time() + 11644473600) * 1000000)
+        exp_webkit = now_webkit + (365 * 24 * 3600 * 1000000)
+        cur.execute("PRAGMA table_info(cookies)")
+        cols = [row[1] for row in cur.fetchall()]
+        row_data = {
+            "creation_utc": now_webkit,
+            "host_key": ".roblox.com",
+            "top_frame_site_key": "",
+            "name": ".ROBLOSECURITY",
+            "value": cookie_val,
+            "encrypted_value": b"",
+            "path": "/",
+            "expires_utc": exp_webkit,
+            "is_secure": 1,
+            "is_httponly": 1,
+            "last_access_utc": now_webkit,
+            "has_expires": 1,
+            "is_persistent": 1,
+            "priority": 1,
+            "samesite": 0,
+            "source_scheme": 2,
+            "source_port": 443,
+            "last_update_utc": now_webkit,
+            "source_type": 0,
+            "has_cross_site_ancestor": 0,
+        }
+        use_cols = [c for c in cols if c in row_data]
+        placeholders = ",".join(["?"] * len(use_cols))
+        cur.execute(f"INSERT INTO cookies ({','.join(use_cols)}) VALUES ({placeholders})", [row_data[c] for c in use_cols])
+        conn.commit()
+        fix_pkg_permissions(pkg, db_path)
+        if os.path.exists(db_path + "-journal"):
+            fix_pkg_permissions(pkg, db_path + "-journal")
+        return True, "Injected successfully"
+    except (OSError, sqlite3.Error) as e:
+        return False, str(e)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def read_cookie_from_package(pkg: str) -> str:
+    db_path = f"{get_pkg_data_dir(pkg)}/app_webview/Default/Cookies"
+    if not os.path.exists(db_path):
+        return ""
+    tmp_db = os.path.join(BASE_DIR, f"tmp_{os.getpid()}_{pkg}.db")
+    conn: sqlite3.Connection | None = None
+    try:
+        shutil.copy2(db_path, tmp_db)
+        conn = sqlite3.connect(tmp_db, timeout=5.0)
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT value FROM cookies WHERE name='.ROBLOSECURITY' AND (host_key LIKE '%roblox.com%' OR host_key LIKE '%roblox.vn%') LIMIT 1"
+        )
+        row = cur.fetchone()
+        return row[0] if row and row[0] else ""
+    except (OSError, sqlite3.Error):
+        return ""
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        if os.path.exists(tmp_db):
+            try:
+                os.remove(tmp_db)
+            except OSError:
+                pass
+
+
+def pull_next_unused_cookie(cfg: dict[str, object]) -> str:
+    pool_file = CUSTOM_POOL_PATH if cfg.get("change_accounts_custom") else COOKIES_POOL_PATH
+    if not os.path.exists(pool_file):
+        return ""
+    raw_used = cfg.get("used_cookies", [])
+    used = set(raw_used) if isinstance(raw_used, list) else set()
+    try:
+        with open(pool_file, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                ck = line.strip()
+                if "_|WARNING:" in ck:
+                    ck = ck[ck.index("_|WARNING:") :]
+                if ck and ck not in used:
+                    used.add(ck)
+                    cfg["used_cookies"] = list(used)
+                    atomic_write_json(CONFIG_PATH, cfg)
+                    return ck
+    except OSError:
+        pass
+    return ""
+
+
+# ==============================================================================
+# SYSTEM ADAPTER (OS/ANDROID ABSTRACTION FOR ULTRA-LOW FOOTPRINT & MOCK TESTING)
+# ==============================================================================
+class SystemAdapter:
+    """Centralizes all OS/Android interactions with O(tabs) checks & shell reuse."""
+
+    def __init__(self) -> None:
+        self.shell = PersistentShell()
+        self.mon = SystemMonitor()
+        self.hb_reader = HeartbeatReader()
+        self.log_tailer = IncrementalLogTailer()
+        self._shielded_pids: set[int] = set()
+        self._pkg_list_sig: tuple[int, int] | None = None
+        self._last_sync_pkgs: list[str] = []
+
+    def close(self) -> None:
+        self.shell.close()
+
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+    def wall_time(self) -> float:
+        return time.time()
+
+    def sleep_event(self, event: threading.Event, seconds: float) -> bool:
+        return event.wait(timeout=max(0.05, seconds))
+
+    def get_running_pids_fast(
+        self,
+        tracked_pids: dict[str, int],
+        pkg_list: list[str],
+        force_full_scan: bool = False,
+        inactive_pkgs: set[str] | None = None,
+    ) -> dict[str, int]:
+        """O(tabs) direct /proc/<pid>/cmdline check; skips full scan when inactive tabs have pid==0."""
+        if not pkg_list:
+            return {}
+        if force_full_scan:
+            return get_running_pids(pkg_list)
+        inactive = inactive_pkgs or set()
+        alive: dict[str, int] = {}
+        need_full_scan = False
+        for p in pkg_list:
+            pid = tracked_pids.get(p, 0)
+            if pid > 0:
+                if _check_single_pid_matches(pid, p):
+                    alive[p] = pid
+                elif p not in inactive:
+                    need_full_scan = True
+            elif p not in inactive:
+                need_full_scan = True
+        if not need_full_scan:
+            return alive
+        return get_running_pids(pkg_list)
+
+    def shield_pids_once(self, pids_dict: dict[str, int]) -> None:
+        if not is_root() or not pids_dict:
+            return
+        live_pids = set(pids_dict.values())
+        self._shielded_pids &= live_pids
+        for pid in live_pids:
+            if pid in self._shielded_pids:
+                continue
+            try:
+                with open(f"/proc/{pid}/oom_score_adj", "w", encoding="utf-8") as f:
+                    f.write("-300")
+                self._shielded_pids.add(pid)
+            except OSError:
+                pass
+
+    def force_stop_and_verify(self, pkg: str, old_pid: int = 0, timeout: float = 5.0) -> bool:
+        force_stop_package(pkg, shell=self.shell)
+        start_m = self.monotonic()
+        deadline = start_m + max(1.0, timeout)
+        sigkill_sent = False
+        while self.monotonic() < deadline:
+            if old_pid > 0:
+                if not _check_single_pid_matches(old_pid, pkg):
+                    if pkg not in get_running_pids([pkg]):
+                        self.log_tailer.reset(pkg)
+                        return True
+                elif not sigkill_sent and (self.monotonic() - start_m) >= 2.5:
+                    # Re-verify PID still belongs to exact target package before SIGKILL
+                    if _check_single_pid_matches(old_pid, pkg):
+                        try:
+                            os.kill(old_pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                    sigkill_sent = True
+            elif pkg not in get_running_pids([pkg]):
+                self.log_tailer.reset(pkg)
+                return True
+            time.sleep(0.3)
+        if pkg not in get_running_pids([pkg]):
+            self.log_tailer.reset(pkg)
+            return True
+        return False
+
+    def launch_package(
+        self,
+        pkg: str,
+        launch_uri: str,
+        bypass: bool = False,
+        change_face_id: bool = False,
+        noka_auth_wait: float = 4.0,
+    ) -> tuple[bool, int]:
+        ok = launch_roblox_package(
+            pkg,
+            launch_uri,
+            bypass=bypass,
+            change_face_id=change_face_id,
+            noka_auth_wait=noka_auth_wait,
+            shell=self.shell,
+        )
+        pid = get_running_pids([pkg]).get(pkg, 0) if ok else 0
+        return ok, pid
+
+    def clear_transient_cache(self, pkg: str) -> None:
+        clear_package_transient_cache(pkg)
+
+    def relieve_memory(self) -> None:
+        relieve_system_memory()
+
+    def read_mem_stats(self) -> tuple[float, float, float, float]:
+        """Returns (tool_cpu_pct, tool_ram_pct, sys_ram_pct, avail_ram_mb)."""
+        cpu, ram_pct = self.mon.get_cpu_ram()
+        return cpu, ram_pct, self.mon.sys_ram_pct, self.mon.avail_ram_mb
+
+    def check_foreground_packages_batch(self, pkgs: list[str]) -> dict[str, str]:
+        """Single batched dumpsys call via persistent shell -> maps pkg -> focused activity hint."""
+        if not pkgs:
+            return {}
+        rc, out = self.shell.run(
+            "dumpsys activity activities 2>/dev/null | grep -E 'mCurrentFocus|topResumedActivity|mResumedActivity' | head -n 6",
+            timeout=5.0,
+        )
+        if rc != 0 or not out:
+            return {}
+        pkg_set = set(pkgs)
+        focused_pkg = ""
+        focused_act = ""
+        m = _RE_DUMPSYS_FOCUS.search(out)
+        if m:
+            focused_pkg, focused_act = m.group(1), m.group(2)
+        result: dict[str, str] = {}
+        if focused_pkg:
+            result["_focused_pkg"] = focused_pkg
+            result["_focused_act"] = focused_act
+            if focused_pkg in pkg_set and _RE_ROBLOX_APP_HOME.search(focused_act):
+                result[focused_pkg] = "ROBLOX_HOME"
+            elif _RE_HOME_ACTIVITY_HINT.search(focused_pkg) or _RE_HOME_ACTIVITY_HINT.search(focused_act):
+                result["_launcher_home"] = focused_pkg
+        return result
+
+    def probe_network(self, timeout: float = 3.0, check_http_529: bool = False) -> bool:
+        """Checks Roblox reachability directly (TCP for network outage; lightweight HTTP HEAD for 529 recovery)."""
+        if check_http_529:
+            url = "https://www.roblox.com/"
+            if not HAS_WORKING_SSL:
+                curl_bin = next(
+                    (c for c in ("/data/data/com.termux/files/usr/bin/curl", "/system/bin/curl", "curl") if c == "curl" or os.path.isfile(c)),
+                    None,
+                )
+                if not curl_bin:
+                    return False
+                rc, out, _ = run_cmd(
+                    [curl_bin, "-sS", "-I", "-m", str(max(1, int(timeout))), "-o", os.devnull, "-w", "%{http_code}", url],
+                    timeout=timeout + 2.0,
+                )
+                if rc != 0:
+                    return False
+                try:
+                    code = int(out.strip())
+                except ValueError:
+                    return False
+                return 0 < code < 500 and code != 529
+            req = urllib.request.Request(url, headers={"User-Agent": DISCORD_USER_AGENT}, method="HEAD")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    code = int(resp.getcode() or 0)
+                    return 0 < code < 500 and code != 529
+            except urllib.error.HTTPError as e:
+                return 0 < e.code < 500 and e.code != 529
+            except (urllib.error.URLError, OSError, ValueError):
+                return False
+
+        sock: socket.socket | None = None
+        try:
+            sock = socket.create_connection(("www.roblox.com", 443), timeout=timeout)
+            return True
+        except OSError:
+            return False
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def is_package_installed(self, pkg: str) -> bool:
+        return is_package_actually_installed(pkg)
+
+    def sync_packages_cached(
+        self,
+        cfg: dict[str, object],
+        pkg_map: dict[str, dict[str, object]],
+        allow_auto_add: bool = True,
+    ) -> tuple[dict[str, dict[str, object]], list[str], list[str]]:
+        pkg_list_file = "/data/system/packages.list"
+        if pkg_map and os.path.isfile(pkg_list_file):
+            try:
+                st = os.stat(pkg_list_file)
+                sig = (st.st_mtime_ns, st.st_size)
+                if self._pkg_list_sig == sig:
+                    return pkg_map, [], []
+                self._pkg_list_sig = sig
+            except OSError:
+                pass
+        return sync_package_map(cfg, pkg_map, allow_auto_add=allow_auto_add)
+
+    def audit_autoexec_cached(self, known_pkgs: list[str], force_rewrite: bool = False) -> tuple[int, int, int]:
+        return verify_and_repair_autoexecute(known_pkgs, force_rewrite=force_rewrite)
+
+    def read_heartbeats(
+        self,
+        known_pkgs: list[str],
+        extra_filename: str = "",
+    ) -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]], dict[str, dict[str, object]], dict[str, dict[str, object]]]:
+        return self.hb_reader.read_all(known_pkgs, extra_filename=extra_filename)
+
+    def tail_native_log(
+        self,
+        pkg: str,
+        now_mono: float,
+        min_mtime_wall: float = 0.0,
+        skip_existing_on_attach: bool = False,
+    ) -> LogSignal | None:
+        return self.log_tailer.tail(
+            pkg,
+            now_mono,
+            min_mtime_wall=min_mtime_wall,
+            skip_existing_on_attach=skip_existing_on_attach,
+        )
+
+
+# ==============================================================================
+# PS99 STATE MACHINE, ERROR POLICY, BACKOFF & CIRCUIT BREAKER
+# ==============================================================================
+class TabState(str, enum.Enum):
+    HEALTHY = "HEALTHY"
+    LOADING = "LOADING"
+    TRANSITIONING = "TRANSITIONING"
+    SUSPECTED_ERROR = "SUSPECTED_ERROR"
+    QUEUED_REJOIN = "QUEUED_REJOIN"
+    LAUNCHING = "LAUNCHING"
+    BACKOFF = "BACKOFF"
+    QUARANTINED = "QUARANTINED"
+    PAUSED_GLOBAL = "PAUSED_GLOBAL"
+    PAUSED_MANUAL = "PAUSED_MANUAL"
+
+
+@dataclasses.dataclass(slots=True, frozen=True)
+class ErrorPolicy:
+    code: str
+    category: str       # NETWORK | AFK | KICK | CLIENT_BEHAVIOR | CONFLICT | VIP_PERM | OUTAGE | AUTH
+    action: str         # QUEUE | BACKOFF | QUARANTINE | CIRCUIT_BREAKER
+    label_vi: str
+    alert: bool = False
+    clear_cache: bool = False
+    count_failure: bool = True
+
+
+_ERROR_POLICIES: dict[str, ErrorPolicy] = {
+    "277": ErrorPolicy("277", "NETWORK", "QUEUE", "Mất kết nối (277)", alert=False),
+    "279": ErrorPolicy("279", "NETWORK", "QUEUE", "Không vào được SV (279)", alert=False),
+    "260": ErrorPolicy("260", "NETWORK", "QUEUE", "Lỗi dữ liệu SV (260)", alert=False),
+    "272": ErrorPolicy("272", "NETWORK", "QUEUE", "Mất kết nối (272)", alert=False),
+    "769": ErrorPolicy("769", "NETWORK", "QUEUE", "Lỗi teleport (769)", alert=False),
+    "772": ErrorPolicy("772", "NETWORK", "QUEUE", "Server đầy (772)", alert=False),
+    "773": ErrorPolicy("773", "NETWORK", "QUEUE", "Lỗi chuyển map (773)", alert=False),
+    "278": ErrorPolicy("278", "AFK", "QUEUE", "Kick AFK 20p (278)", alert=False, count_failure=False),
+    "267": ErrorPolicy("267", "KICK", "BACKOFF", "Bị kick game (267)", alert=False),
+    "268": ErrorPolicy("268", "CLIENT_BEHAVIOR", "BACKOFF", "Lỗi client (268)", alert=True, clear_cache=True),
+    "273": ErrorPolicy("273", "CONFLICT", "BACKOFF", "Acc mở máy khác (273)", alert=True, count_failure=False),
+    "264": ErrorPolicy("264", "CONFLICT", "BACKOFF", "Acc đang game khác (264)", alert=True, count_failure=False),
+    "524": ErrorPolicy("524", "VIP_PERM", "BACKOFF", "VIP lỗi/hết quyền (524)", alert=True, count_failure=False),
+    "529": ErrorPolicy("529", "OUTAGE", "CIRCUIT_BREAKER", "Roblox bảo trì/sập (529)", alert=True, count_failure=False),
+    "403": ErrorPolicy("403", "AUTH", "QUARANTINE", "Lỗi xác thực (403)", alert=True, count_failure=False),
+}
+
+
+def classify_roblox_error(error_code: str, error_text: str = "") -> ErrorPolicy:
+    code = str(error_code or "").strip()
+    txt = str(error_text or "").strip()
+    if code == "17":
+        code = "279"
+    if txt and _RE_LOG_AUTH.search(txt):
+        disp = code if code else "AUTH"
+        return ErrorPolicy(disp, "AUTH", "QUARANTINE", f"Lỗi tài khoản/Auth ({disp})", alert=True, count_failure=False)
+    if code in _ERROR_POLICIES:
+        return _ERROR_POLICIES[code]
+    if txt:
+        m = _RE_HTTP_ERR_CODE.search(txt)
+        if m and m.group(1) in _ERROR_POLICIES:
+            return _ERROR_POLICIES[m.group(1)]
+        if "id=17" in txt.lower() or "id = 17" in txt.lower():
+            return _ERROR_POLICIES["279"]
+    return ErrorPolicy(code or "ERR", "NETWORK", "QUEUE", f"Ngắt kết nối ({code or 'ERR'})", alert=False)
+
+
+def compute_backoff(
+    retry_count: int,
+    base_sec: float = 20.0,
+    max_sec: float = 600.0,
+    jitter_ratio: float = 0.2,
+    rng: random.Random | None = None,
+) -> float:
+    exp = max(0, int(retry_count) - 1)
+    raw = min(float(max_sec), max(1.0, float(base_sec)) * (2 ** min(exp, 16)))
+    jr = max(0.0, min(0.5, float(jitter_ratio)))
+    factor = (rng.uniform(1.0 - jr, 1.0 + jr) if rng is not None else random.uniform(1.0 - jr, 1.0 + jr))
+    return round(max(1.0, min(float(max_sec), raw * factor)), 2)
+
+
+@dataclasses.dataclass(slots=True)
+class TabRuntime:
+    pkg: str
+    state: TabState = TabState.QUEUED_REJOIN
+    pre_pause_state: TabState = TabState.QUEUED_REJOIN
+    pid: int = 0
+    reason: str = "Chờ mở lần đầu"
+    last_error_code: str = ""
+    last_place_id: str = ""
+    last_universe_id: int = 0
+    launched_mono: float = 0.0
+    launched_wall: float = 0.0
+    healthy_since_mono: float = 0.0
+    last_force_kill_mono: float = 0.0
+    last_hb_ts: int = 0
+    min_session_hb_ts: int = 0
+    last_hb_observed_mono: float = 0.0
+    session_hb_seen: bool = False
+    session_world_ready: bool = False
+    last_farm_hb_ts: int = 0
+    min_session_farm_ts: int = 0
+    last_farm_hb_observed_mono: float = 0.0
+    farm_hb_seen: bool = False
+    transition_started_mono: float = 0.0
+    strikes: int = 0
+    last_strike_mono: float = 0.0
+    suspected_reason: str = ""
+    retry_count: int = 0
+    rejoin_count: int = 0
+    backoff_until_mono: float = 0.0
+    queued_at_mono: float = 0.0
+    queue_priority: int = 1
+    no_hb_warned: bool = False
+    executor_timeout_retried: bool = False
+    crash_mono: collections.deque = dataclasses.field(default_factory=lambda: collections.deque(maxlen=16))
+    launch_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+
+
+class CircuitBreaker:
+    """Detects mass disconnects / Roblox 529 outages and prevents launch storms."""
+
+    __slots__ = ("_events", "is_529_outage", "last_probe_mono", "paused_global", "reason")
+
+    def __init__(self) -> None:
+        self._events: collections.deque[tuple[float, str, str]] = collections.deque(maxlen=64)
+        self.paused_global = False
+        self.is_529_outage = False
+        self.last_probe_mono = -1e9
+        self.reason = ""
+
+    def record(self, now_mono: float, pkg: str, code: str) -> None:
+        self._events.append((now_mono, pkg, code))
+
+    def should_trip(self, now_mono: float, active_tab_count: int, ratio: float, window_sec: float) -> tuple[bool, str]:
+        cutoff = now_mono - max(10.0, window_sec)
+        while self._events and self._events[0][0] < cutoff:
+            self._events.popleft()
+        if not self._events:
+            return False, ""
+        unique_pkgs = {pkg for _, pkg, _ in self._events}
+        codes_529 = [pkg for _, pkg, c in self._events if c == "529"]
+        if codes_529:
+            return True, f"Roblox 529 ({len(set(codes_529))} tab)"
+        if active_tab_count >= 2:
+            needed = max(2, int((active_tab_count * ratio) + 0.999))
+            if len(unique_pkgs) >= needed:
+                return True, f"Rớt đồng loạt {len(unique_pkgs)}/{active_tab_count} tab"
+        return False, ""
+
+    def reset(self) -> None:
+        self._events.clear()
+        self.paused_global = False
+        self.is_529_outage = False
+        self.reason = ""
+
+
+@dataclasses.dataclass(slots=True)
+class EventEntry:
+    wall_ts: float
+    level: str  # OK | WARN | ERR | NET | INFO
+    message: str
+
+
+class RejoinEngine:
+    """Single-loop deterministic PS99 auto-rejoin engine (100% decoupled from UI)."""
+
+    def __init__(
+        self,
+        cfg: dict[str, object],
+        pkg_map: dict[str, dict[str, object]],
+        adapter: SystemAdapter,
+        bypass: bool = False,
+        force_kill_min: int = 0,
+        notifier: DiscordWebhookNotifier | None = None,
+        hwid_worker: HwidResetWorker | None = None,
+        config_path: str = CONFIG_PATH,
+        packages_path: str = PACKAGES_PATH,
+        heartbeat_path: str = TOOL_HEARTBEAT_PATH,
+        rng: random.Random | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.pkg_map = pkg_map
+        self.adapter = adapter
+        self.bypass = bypass
+        self.force_kill_min = max(0, int(force_kill_min))
+        self.notifier = notifier
+        self.hwid_worker = hwid_worker
+        self.config_path = config_path
+        self.packages_path = packages_path
+        self.heartbeat_path = heartbeat_path
+        self._rng = rng or random.Random()
+
+        now_m = self.adapter.monotonic()
+        now_w = self.adapter.wall_time()
+        self.started_mono = now_m
+        self.started_wall = now_w
+        self.breaker = CircuitBreaker()
+        self.tabs: dict[str, TabRuntime] = {}
+        self.events: collections.deque[EventEntry] = collections.deque(maxlen=64)
+        self.error_counts: collections.Counter[str] = collections.Counter()
+        self.total_rejoins = 0
+        self.total_ticks = 0
+        self.last_launch_mono = -1e9
+        self.next_launch_allowed_mono = now_m
+        self.last_sync_mono = now_m
+        self.last_autoexec_mono = now_m
+        self.last_cache_drop_mono = -1e9
+        self.last_hb_write_mono = -1e9
+        self.last_report_mono = now_m
+        self.last_cfg_check_mono = now_m
+        self.last_cfg_mtime_ns = self._get_config_mtime()
+        self.last_cpu_pct = 0.0
+        self.last_tool_ram_pct = 0.0
+        self.last_sys_ram_pct = 0.0
+        self.last_avail_ram_mb = 2048.0
+        self.global_paused_manual = False
+        self.dirty = True
+        self._need_initial_scan = True
+        self.next_sleep_sec = float(self.cfg.get("active_loop_interval_sec", 3))
+        self._event_lock = threading.Lock()
+        self._control_lock = threading.Lock()
+
+        stagger = max(1, int(self._cfg_num("launch_stagger_seconds", 35)))
+        for idx, p in enumerate(sorted(self.pkg_map.keys())):
+            info = self.pkg_map[p]
+            tab = TabRuntime(
+                pkg=p,
+                state=TabState.QUEUED_REJOIN,
+                reason="Chờ lượt mở đầu" if idx > 0 else "Chuẩn bị mở",
+                last_force_kill_mono=now_m,
+                queued_at_mono=now_m + (idx * 0.001),
+                backoff_until_mono=now_m + (idx * stagger) if idx > 0 else now_m,
+                queue_priority=1,
+            )
+            if info.get("place_id"):
+                tab.last_place_id = str(info.get("place_id"))
+            self.tabs[p] = tab
+
+        self.emit("INFO", f"Khởi động engine v{APP_VERSION} ({len(self.tabs)} tab, PS99)")
+
+    def _cfg_num(self, key: str, default: float) -> float:
+        try:
+            return float(self.cfg.get(key, default))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return float(default)
+
+    def _get_config_mtime(self) -> int:
+        try:
+            return os.stat(self.config_path).st_mtime_ns
+        except OSError:
+            return 0
+
+    def _hot_reload_config(self, now_m: float) -> None:
+        if (now_m - self.last_cfg_check_mono) < 15.0:
+            return
+        self.last_cfg_check_mono = now_m
+        mt = self._get_config_mtime()
+        if mt and mt != self.last_cfg_mtime_ns:
+            self.last_cfg_mtime_ns = mt
+            updated, status = load_config_with_status(self.config_path, fallback=self.cfg)
+            if status in ("ok", "upgraded"):
+                self.cfg.update(updated)
+                self.emit("INFO", "Đã nạp lại config.json nóng")
+            elif status == "error":
+                self.emit("WARN", "config.json tạm lỗi cú pháp -> giữ nguyên cấu hình đang chạy")
+
+    def emit(self, level: str, message: str) -> None:
+        with self._event_lock:
+            self.events.append(EventEntry(self.adapter.wall_time(), level, message[:180]))
+            self.dirty = True
+        log_fn = {
+            "ERR": _LOGGER.error,
+            "WARN": _LOGGER.warning,
+            "NET": _LOGGER.warning,
+        }.get(level, _LOGGER.info)
+        log_fn("[%s] %s", level, message)
+
+    def _count_error(self, code: str) -> None:
+        key = str(code or "ERR")[:16]
+        if key not in self.error_counts and len(self.error_counts) >= 32:
+            return
+        self.error_counts[key] += 1
+
+    def _notify(
+        self,
+        dedup_key: str,
+        title: str,
+        desc: str,
+        color: int = 0x38BDF8,
+        cooldown: float = 120.0,
+    ) -> None:
+        if self.notifier is not None:
+            self.notifier.enqueue(dedup_key, title, desc, color=color, cooldown_sec=cooldown)
+
+    def _set_state(self, tab: TabRuntime, new_state: TabState, reason: str) -> None:
+        if tab.state != new_state or tab.reason != reason:
+            tab.state = new_state
+            tab.reason = reason
+            self.dirty = True
+
+    def _mark_session_cleared(self, tab: TabRuntime, now_m: float, now_w: float | None = None) -> None:
+        wall_now = self.adapter.wall_time() if now_w is None else now_w
+        # Advance min_session_* floors BEFORE clearing last_*_ts so stale files from old session are never re-read
+        tab.min_session_hb_ts = max(
+            tab.min_session_hb_ts,
+            (tab.last_hb_ts + 1) if tab.last_hb_ts > 0 else 0,
+            int(wall_now),
+        )
+        tab.min_session_farm_ts = max(
+            tab.min_session_farm_ts,
+            (tab.last_farm_hb_ts + 1) if tab.last_farm_hb_ts > 0 else 0,
+            int(wall_now),
+        )
+        tab.pid = 0
+        tab.session_hb_seen = False
+        tab.session_world_ready = False
+        tab.farm_hb_seen = False
+        tab.last_hb_ts = 0
+        tab.last_hb_observed_mono = 0.0
+        tab.last_farm_hb_ts = 0
+        tab.last_farm_hb_observed_mono = 0.0
+        tab.launched_mono = 0.0
+        tab.healthy_since_mono = 0.0
+        tab.transition_started_mono = 0.0
+        tab.strikes = 0
+        tab.suspected_reason = ""
+        tab.no_hb_warned = False
+        tab.last_force_kill_mono = now_m
+
+    def _queue_tab(self, tab: TabRuntime, now_m: float, priority: int, reason: str, delay_sec: float = 0.0) -> None:
+        tab.queue_priority = priority
+        tab.queued_at_mono = now_m
+        if delay_sec > 0:
+            tab.backoff_until_mono = max(tab.backoff_until_mono, now_m + delay_sec)
+            self._set_state(tab, TabState.BACKOFF, reason)
+        else:
+            tab.backoff_until_mono = 0.0
+            self._set_state(tab, TabState.QUEUED_REJOIN, reason)
+
+    def _kill_and_schedule(
+        self,
+        tab: TabRuntime,
+        now_m: float,
+        policy: ErrorPolicy,
+        source: str,
+        bypass_circuit: bool = False,
+    ) -> None:
+        self._count_error(policy.code)
+        tab.last_error_code = policy.code
+        old_pid = tab.pid
+        killed_ok = self.adapter.force_stop_and_verify(tab.pkg, old_pid=old_pid, timeout=5.0)
+        if not killed_ok:
+            self.emit("WARN", f"{tab.pkg}: force-stop chưa xác nhận tắt hẳn PID {old_pid}")
+        self._mark_session_cleared(tab, now_m)
+
+        if policy.clear_cache or (
+            self.cfg.get("auto_clear_cache_on_crash", True) and tab.retry_count >= 2
+        ):
+            self.adapter.clear_transient_cache(tab.pkg)
+
+        if policy.action == "QUARANTINE":
+            self._set_state(tab, TabState.QUARANTINED, policy.label_vi)
+            self.emit("ERR", f"{tab.pkg}: CÁCH LY ({policy.label_vi}) [{source}]")
+            self._notify(
+                f"quar:{tab.pkg}:{policy.code}",
+                "Tab bị cách ly (Cần kiểm tra)",
+                f"Gói `{tab.pkg}` • {policy.label_vi}\nNguồn: {source}\nĐã ngừng spam launch để bảo vệ tài khoản.",
+                color=0xEF4444,
+                cooldown=300.0,
+            )
+            return
+
+        if policy.code in ("267", "273") and self.cfg.get("change_accounts"):
+            new_ck = pull_next_unused_cookie(self.cfg)
+            if new_ck:
+                inject_cookie_to_package(tab.pkg, new_ck)
+                self.emit("INFO", f"{tab.pkg}: đổi cookie theo lỗi {policy.code}")
+
+        if policy.code == "524" and self.cfg.get("fallback_public_on_524", False):
+            default_pid = str(self.cfg.get("default_place_id", PS99_PLACE_ID))
+            self.pkg_map[tab.pkg]["launch_uri"] = f"roblox://placeId={default_pid}"
+            self.pkg_map[tab.pkg]["label"] = f"PS99 Public ({default_pid})"
+            self.emit("WARN", f"{tab.pkg}: lỗi 524 -> chuyển tạm sang Public {default_pid}")
+
+        if policy.action == "CIRCUIT_BREAKER" and not bypass_circuit:
+            self.breaker.record(now_m, tab.pkg, policy.code)
+            cd = max(30.0, self._cfg_num("base_backoff_sec", 20.0) * 2.0)
+            self._queue_tab(tab, now_m, priority=2, reason=policy.label_vi, delay_sec=cd)
+            self.emit("NET", f"{tab.pkg}: {policy.label_vi} -> báo Circuit Breaker")
+            self._notify(
+                f"err529:{policy.code}",
+                "Roblox gặp sự cố diện rộng (529)",
+                f"Phát hiện lỗi 529 trên `{tab.pkg}`. Đang kích hoạt Circuit Breaker.",
+                color=0xF59E0B,
+                cooldown=180.0,
+            )
+            return
+
+        if policy.category in ("NETWORK", "OUTAGE") and not bypass_circuit:
+            self.breaker.record(now_m, tab.pkg, policy.code)
+
+        if policy.count_failure:
+            tab.retry_count += 1
+            max_fail = max(2, int(self._cfg_num("max_consecutive_failures", 6)))
+            if tab.retry_count >= max_fail:
+                self._set_state(tab, TabState.QUARANTINED, f"Lỗi lặp x{tab.retry_count} ({policy.code})")
+                self.emit("ERR", f"{tab.pkg}: CÁCH LY sau {tab.retry_count} lỗi liên tiếp ({policy.code})")
+                self._notify(
+                    f"maxfail:{tab.pkg}",
+                    "Tab lỗi liên tiếp vượt ngưỡng",
+                    f"Gói `{tab.pkg}` lỗi {tab.retry_count} lần liên tiếp (cuối: {policy.label_vi}). Đã cách ly.",
+                    color=0xEF4444,
+                    cooldown=300.0,
+                )
+                return
+
+        if policy.category == "AFK":
+            self._queue_tab(tab, now_m, priority=1, reason=policy.label_vi, delay_sec=0.0)
+            self.emit("INFO", f"{tab.pkg}: {policy.label_vi} -> xếp hàng mở lại")
+        elif policy.code == "267":
+            cd = max(10.0, self._cfg_num("cooldown_267_sec", 45.0))
+            self._queue_tab(tab, now_m, priority=2, reason=f"Kick 267 (nghỉ {int(cd)}s)", delay_sec=cd)
+            self.emit("WARN", f"{tab.pkg}: {policy.label_vi} -> cooldown {int(cd)}s")
+        elif policy.code == "268":
+            cd = max(30.0, self._cfg_num("cooldown_268_sec", 180.0))
+            self._queue_tab(tab, now_m, priority=2, reason=f"Lỗi 268 (nghỉ {int(cd)}s)", delay_sec=cd)
+            self.emit("WARN", f"{tab.pkg}: {policy.label_vi} -> dọn cache, nghỉ {int(cd)}s")
+            self._notify(
+                f"err268:{tab.pkg}",
+                "Cảnh báo lỗi client 268",
+                f"Gói `{tab.pkg}` gặp mã 268. Đã dọn cache tạm và nghỉ {int(cd)}s.",
+                color=0xF59E0B,
+                cooldown=300.0,
+            )
+        elif policy.code in ("273", "264"):
+            cd = max(60.0, self._cfg_num("cooldown_273_264_sec", 300.0))
+            self._queue_tab(tab, now_m, priority=3, reason=f"{policy.code} (nghỉ {int(cd)}s)", delay_sec=cd)
+            self.emit("WARN", f"{tab.pkg}: {policy.label_vi} -> KHÔNG mở đè, nghỉ {int(cd)}s")
+            self._notify(
+                f"conflict:{tab.pkg}:{policy.code}",
+                "Xung đột phiên đăng nhập",
+                f"Gói `{tab.pkg}` gặp `{policy.label_vi}`. Tạm nghỉ {int(cd)}s để tránh 2 máy đá nhau.",
+                color=0xF59E0B,
+                cooldown=300.0,
+            )
+        elif policy.code == "524":
+            cd = max(60.0, self._cfg_num("cooldown_524_sec", 180.0))
+            self._queue_tab(tab, now_m, priority=3, reason=f"VIP 524 (nghỉ {int(cd)}s)", delay_sec=cd)
+            self.emit("WARN", f"{tab.pkg}: {policy.label_vi} -> nghỉ {int(cd)}s")
+            self._notify(
+                f"vip524:{tab.pkg}",
+                "Lỗi quyền vào Server VIP (524)",
+                f"Gói `{tab.pkg}` gặp mã 524 (VIP hết hạn/khóa). Giữ nguyên URI gốc, nghỉ {int(cd)}s.",
+                color=0xF59E0B,
+                cooldown=300.0,
+            )
+        else:
+            if tab.retry_count <= 1:
+                self._queue_tab(tab, now_m, priority=1, reason=policy.label_vi, delay_sec=0.0)
+                self.emit("WARN", f"{tab.pkg}: {policy.label_vi} -> xếp hàng mở lại")
+            else:
+                delay = compute_backoff(
+                    tab.retry_count,
+                    self._cfg_num("base_backoff_sec", 20.0),
+                    self._cfg_num("max_backoff_sec", 600.0),
+                    self._cfg_num("backoff_jitter_ratio", 0.2),
+                    rng=self._rng,
+                )
+                self._queue_tab(tab, now_m, priority=2, reason=f"{policy.code} backoff {int(delay)}s", delay_sec=delay)
+                self.emit("WARN", f"{tab.pkg}: {policy.label_vi} x{tab.retry_count} -> backoff {int(delay)}s")
+
+        if self.hwid_worker is not None and policy.category not in ("CONFLICT", "VIP_PERM", "AUTH"):
+            self.hwid_worker.request_reset(f"{policy.code}: {tab.pkg}")
+
+    def _register_strike(self, tab: TabRuntime, now_m: float, reason: str, debounce_override: float = 0.0) -> bool:
+        """Returns True only when confirm_strikes consecutive debounced strikes are reached."""
+        debounce = debounce_override if debounce_override > 0 else max(1.0, self._cfg_num("strike_debounce_sec", 10.0))
+        needed = max(1, int(self._cfg_num("confirm_strikes", 3)))
+        if tab.strikes == 0 or (now_m - tab.last_strike_mono) >= debounce:
+            tab.strikes += 1
+            tab.last_strike_mono = now_m
+            tab.suspected_reason = reason
+            self._set_state(tab, TabState.SUSPECTED_ERROR, f"{reason} ({tab.strikes}/{needed})")
+            self.emit("WARN", f"{tab.pkg}: nghi lỗi '{reason}' strike {tab.strikes}/{needed}")
+        return tab.strikes >= needed
+
+    # --- Runtime Controls (for TUI Hotkeys & Tests) ---
+    def toggle_pause_all(self) -> bool:
+        with self._control_lock:
+            self.global_paused_manual = not self.global_paused_manual
+            for tab in self.tabs.values():
+                if self.global_paused_manual:
+                    if tab.state != TabState.PAUSED_MANUAL:
+                        tab.pre_pause_state = tab.state
+                        self._set_state(tab, TabState.PAUSED_MANUAL, "Tạm dừng thủ công")
+                elif tab.state == TabState.PAUSED_MANUAL:
+                    restored = tab.pre_pause_state if tab.pre_pause_state != TabState.PAUSED_MANUAL else TabState.QUEUED_REJOIN
+                    self._set_state(tab, restored, "Đã tiếp tục")
+            self.emit("INFO", "Tạm dừng toàn bộ tab" if self.global_paused_manual else "Tiếp tục theo dõi toàn bộ tab")
+            return self.global_paused_manual
+
+    def toggle_pause_tab(self, pkg: str) -> bool | None:
+        with self._control_lock:
+            tab = self.tabs.get(pkg)
+            if tab is None:
+                return None
+            if tab.state == TabState.PAUSED_MANUAL:
+                restored = tab.pre_pause_state if tab.pre_pause_state != TabState.PAUSED_MANUAL else TabState.QUEUED_REJOIN
+                self._set_state(tab, restored, "Đã tiếp tục")
+                self.emit("INFO", f"{pkg}: tiếp tục theo dõi")
+                return False
+            tab.pre_pause_state = tab.state
+            self._set_state(tab, TabState.PAUSED_MANUAL, "Tạm dừng thủ công")
+            self.emit("INFO", f"{pkg}: tạm dừng thủ công")
+            return True
+
+    def force_rejoin_tab(self, pkg: str) -> bool:
+        with self._control_lock:
+            tab = self.tabs.get(pkg)
+            if tab is None:
+                return False
+            now_m = self.adapter.monotonic()
+            if tab.pid > 0:
+                self.adapter.force_stop_and_verify(pkg, old_pid=tab.pid, timeout=5.0)
+            self._mark_session_cleared(tab, now_m)
+            tab.executor_timeout_retried = False
+            self._queue_tab(tab, now_m, priority=0, reason="Ép rejoin thủ công", delay_sec=0.0)
+            self.emit("INFO", f"{pkg}: ép rejoin ngay")
+            return True
+
+    def unquarantine_tab(self, pkg: str | None = None) -> int:
+        with self._control_lock:
+            now_m = self.adapter.monotonic()
+            count = 0
+            targets = [self.tabs[pkg]] if (pkg and pkg in self.tabs) else list(self.tabs.values())
+            for tab in targets:
+                if tab.state == TabState.QUARANTINED:
+                    tab.retry_count = 0
+                    self._queue_tab(tab, now_m, priority=1, reason="Gỡ cách ly -> chờ mở", delay_sec=0.0)
+                    count += 1
+            if count > 0:
+                self.emit("INFO", f"Đã gỡ cách ly {count} tab")
+            return count
+
+    def _enter_global_pause(self, now_m: float, reason: str, is_529: bool = False) -> None:
+        self.breaker.paused_global = True
+        self.breaker.is_529_outage = bool(is_529 or ("529" in reason))
+        self.breaker.last_probe_mono = now_m
+        self.breaker.reason = reason
+        for tab in self.tabs.values():
+            if tab.state in (TabState.QUEUED_REJOIN, TabState.BACKOFF, TabState.SUSPECTED_ERROR):
+                tab.pre_pause_state = tab.state
+                self._set_state(tab, TabState.PAUSED_GLOBAL, f"Chờ mạng ({reason})")
+        self.emit("NET", f"Circuit Breaker MỞ: {reason} -> tạm dừng launch")
+        self._notify(
+            "cb:open",
+            "Tạm dừng toàn bộ launch (Circuit Breaker)",
+            f"Lý do: {reason}\nHệ thống sẽ ngừng spam kill/launch và probe định kỳ cho tới khi hồi phục.",
+            color=0xEF4444,
+            cooldown=180.0,
+        )
+
+    def _exit_global_pause(self, now_m: float) -> None:
+        stagger = max(1.0, self._cfg_num("launch_stagger_seconds", 35.0))
+        self.breaker.reset()
+        q_idx = 0
+        for p in sorted(self.tabs.keys()):
+            tab = self.tabs[p]
+            if tab.state == TabState.PAUSED_GLOBAL:
+                tab.queued_at_mono = now_m + (q_idx * 0.001)
+                tab.backoff_until_mono = now_m + (q_idx * stagger) if q_idx > 0 else now_m
+                tab.queue_priority = 1
+                self._set_state(tab, TabState.QUEUED_REJOIN, "Mạng hồi - chờ lượt")
+                q_idx += 1
+        self.next_launch_allowed_mono = now_m
+        self.emit("OK", f"Mạng/Roblox đã hồi phục -> xả hàng đợi giãn cách ({q_idx} tab)")
+        self._notify(
+            "cb:close",
+            "Mạng đã hồi phục",
+            f"Circuit Breaker đã đóng. Đang xả lại hàng đợi giãn cách ({q_idx} tab, stagger {int(stagger)}s).",
+            color=0x22C55E,
+            cooldown=120.0,
+        )
+
+    def step(self) -> float:
+        """Executes exactly one deterministic engine tick. Returns recommended sleep seconds."""
+        self.total_ticks += 1
+        now_m = self.adapter.monotonic()
+        now_w = self.adapter.wall_time()
+        self._hot_reload_config(now_m)
+
+        # Periodic autoexec audit (stat-gated, near-zero cost)
+        autoexec_sec = max(12.0, self._cfg_num("autoexec_audit_sec", 12.0))
+        if self.cfg.get("auto_deploy_lua", True) and (now_m - self.last_autoexec_mono) >= autoexec_sec:
+            self.last_autoexec_mono = now_m
+            d_cnt, rep_cnt, _ = self.adapter.audit_autoexec_cached(sorted(self.tabs.keys()), force_rewrite=False)
+            if rep_cnt > 0:
+                self.emit("INFO", f"Autoexec: tự khôi phục {rep_cnt} file Lua ({d_cnt} thư mục)")
+
+        # Periodic package sync (stat-gated on packages.list)
+        sync_sec = max(10.0, self._cfg_num("sync_interval_sec", 15.0))
+        if (now_m - self.last_sync_mono) >= sync_sec:
+            self.last_sync_mono = now_m
+            _, rem_pkgs, add_pkgs = self.adapter.sync_packages_cached(self.cfg, self.pkg_map, allow_auto_add=True)
+            for rp in rem_pkgs:
+                self.tabs.pop(rp, None)
+                self.emit("INFO", f"Đã gỡ app đã xóa: {rp}")
+            for ap in add_pkgs:
+                self.tabs[ap] = TabRuntime(pkg=ap, state=TabState.QUEUED_REJOIN, queued_at_mono=now_m, reason="App mới")
+                if self.cfg.get("auto_deploy_lua", True):
+                    self.adapter.audit_autoexec_cached([ap], force_rewrite=True)
+                self.emit("INFO", f"Phát hiện app mới: {ap}")
+
+        pkg_list = sorted(self.tabs.keys())
+        cpu_pct, tool_ram_pct, sys_ram_pct, avail_ram_mb = self.adapter.read_mem_stats()
+        self.last_cpu_pct = cpu_pct
+        self.last_tool_ram_pct = tool_ram_pct
+        self.last_sys_ram_pct = sys_ram_pct
+        self.last_avail_ram_mb = avail_ram_mb
+
+        ram_kill_pct = self._cfg_num("ram_kill_threshold", 96.0)
+        ram_pause_pct = self._cfg_num("ram_pause_threshold", 90.0)
+        min_free_mb = self._cfg_num("min_free_ram_mb", 450.0)
+        if (sys_ram_pct >= ram_kill_pct or avail_ram_mb < min_free_mb * 0.6) and (now_m - self.last_cache_drop_mono) > 35.0:
+            self.adapter.relieve_memory()
+            self.last_cache_drop_mono = now_m
+            self.emit("WARN", f"RAM thấp (trống {avail_ram_mb:.0f}MB, {sys_ram_pct:.1f}%) -> xả page cache an toàn")
+            self._notify(
+                "sys:lowram",
+                "Cảnh báo RAM máy thấp",
+                f"RAM trống còn `{avail_ram_mb:.0f} MB` (`{sys_ram_pct:.1f}%` đang dùng). Đã kéo giãn stagger & xả cache an toàn.",
+                color=0xF59E0B,
+                cooldown=300.0,
+            )
+
+        # If global circuit breaker is OPEN -> only keep 1 periodic probe (rate-limited)
+        probe_sec = max(5.0, self._cfg_num("circuit_breaker_probe_sec", 20.0))
+        if self.breaker.paused_global:
+            if (now_m - self.breaker.last_probe_mono) >= probe_sec:
+                self.breaker.last_probe_mono = now_m
+                if self.adapter.probe_network(timeout=3.0, check_http_529=self.breaker.is_529_outage):
+                    self._exit_global_pause(now_m)
+            self._maybe_write_heartbeat(now_m, now_w)
+            self.next_sleep_sec = max(2.0, min(probe_sec, self._cfg_num("idle_loop_interval_sec", 8.0)))
+            return self.next_sleep_sec
+
+        # TIER 1: Cheap O(tabs) PID liveness check (skip full /proc scan for stopped inactive tabs)
+        tracked_pids = {p: self.tabs[p].pid for p in pkg_list}
+        inactive_pkgs = {
+            p for p in pkg_list
+            if self.tabs[p].pid == 0
+            and self.tabs[p].state in (
+                TabState.PAUSED_MANUAL,
+                TabState.QUARANTINED,
+                TabState.BACKOFF,
+                TabState.QUEUED_REJOIN,
+            )
+        }
+        force_init_scan = self._need_initial_scan and any(
+            self.tabs[p].state == TabState.QUEUED_REJOIN and self.tabs[p].pid == 0 for p in pkg_list
+        )
+        self._need_initial_scan = False
+        live_pids = self.adapter.get_running_pids_fast(
+            tracked_pids,
+            pkg_list,
+            force_full_scan=force_init_scan,
+            inactive_pkgs=inactive_pkgs,
+        )
+        self.adapter.shield_pids_once(live_pids)
+
+        # Read bridge heartbeats ONLY if at least 1 tab has a live PID
+        hb_uid: dict[str, dict[str, object]] = {}
+        hb_user: dict[str, dict[str, object]] = {}
+        farm_uid: dict[str, dict[str, object]] = {}
+        farm_user: dict[str, dict[str, object]] = {}
+        farm_enabled = bool(self.cfg.get("farm_heartbeat_enabled", False))
+        farm_fname = str(self.cfg.get("farm_heartbeat_filename", "farm_heartbeat.json")) if farm_enabled else ""
+        if live_pids:
+            hb_uid, hb_user, farm_uid, farm_user = self.adapter.read_heartbeats(pkg_list, extra_filename=farm_fname)
+
+        # Gather params once per tick
+        grace_sec = max(30.0, self._cfg_num("post_launch_grace_period", self._cfg_num("boot_grace_sec", 130.0)))
+        loading_timeout = max(grace_sec, self._cfg_num("loading_timeout_sec", self._cfg_num("check_ui_time", 180.0)))
+        teleport_timeout = max(20.0, self._cfg_num("teleport_timeout_sec", 75.0))
+        hb_timeout = max(30.0, self._cfg_num("heartbeat_timeout_sec", 105.0))
+        farm_timeout = max(30.0, self._cfg_num("farm_heartbeat_timeout_sec", 150.0))
+        stable_reset_sec = max(60.0, self._cfg_num("stable_uptime_reset_seconds", 420.0))
+        ps99_universe = int(self._cfg_num("ps99_universe_id", PS99_UNIVERSE_ID))
+        log_tail_on = bool(self.cfg.get("enable_native_log_tail", True))
+        dumpsys_on = bool(self.cfg.get("enable_dumpsys_verify", True))
+        blocked_set = {str(x) for x in (self.cfg.get("blocked_accounts") or [])}  # type: ignore[union-attr]
+        need_dumpsys_pkgs: list[str] = []
+
+        for p in pkg_list:
+            tab = self.tabs[p]
+            info = self.pkg_map.get(p, {})
+            if tab.state in (TabState.PAUSED_MANUAL, TabState.QUARANTINED):
+                tab.pid = live_pids.get(p, 0)
+                continue
+
+            uname = str(info.get("username", "Unknown"))
+            uid = str(info.get("user_id", ""))
+            if self.cfg.get("auto_block") and (uname in blocked_set or uid in blocked_set or p in blocked_set):
+                self._set_state(tab, TabState.QUARANTINED, "Bị chặn (auto_block)")
+                continue
+
+            pid = live_pids.get(p, 0)
+            # --- TIER 1 SHORT-CIRCUIT: Dead PID -> handle crash immediately, skip Tiers 2-4 ---
+            if pid <= 0:
+                if tab.state in (
+                    TabState.HEALTHY,
+                    TabState.LOADING,
+                    TabState.TRANSITIONING,
+                    TabState.SUSPECTED_ERROR,
+                    TabState.LAUNCHING,
+                ) or tab.pid > 0:
+                    # Process disappeared (crash / OOM kill) - local event, NEVER trip network CircuitBreaker
+                    tab.crash_mono.append(now_m)
+                    recent_crashes = sum(1 for t in tab.crash_mono if (now_m - t) < 240.0)
+                    self._count_error("CRASH")
+                    tab.last_error_code = "OOM/CRASH"
+                    self._mark_session_cleared(tab, now_m, now_w)
+                    tab.retry_count += 1
+                    if self.cfg.get("auto_clear_cache_on_crash", True) and recent_crashes >= 2:
+                        self.adapter.clear_transient_cache(p)
+                    max_fail = max(2, int(self._cfg_num("max_consecutive_failures", 6)))
+                    if tab.retry_count >= max_fail:
+                        self._set_state(tab, TabState.QUARANTINED, f"Crash lặp x{tab.retry_count}")
+                        self.emit("ERR", f"{p}: CÁCH LY do crash/OOM liên tiếp x{tab.retry_count}")
+                        self._notify(
+                            f"crashquar:{p}",
+                            "Tab crash liên tiếp - đã cách ly",
+                            f"Gói `{p}` crash/OOM {tab.retry_count} lần liên tiếp.",
+                            color=0xEF4444,
+                            cooldown=300.0,
+                        )
+                    elif tab.retry_count <= 1:
+                        cd = max(5.0, self._cfg_num("crash_cooldown_sec", 18.0))
+                        self._queue_tab(tab, now_m, priority=0, reason=f"Crash/OOM (chờ {int(cd)}s)", delay_sec=cd)
+                        self.emit("ERR", f"{p}: crash/OOM -> xếp ưu tiên cao (nghỉ {int(cd)}s)")
+                    else:
+                        delay = compute_backoff(
+                            tab.retry_count,
+                            self._cfg_num("base_backoff_sec", 20.0),
+                            self._cfg_num("max_backoff_sec", 600.0),
+                            self._cfg_num("backoff_jitter_ratio", 0.2),
+                            rng=self._rng,
+                        )
+                        self._queue_tab(tab, now_m, priority=1, reason=f"Crash x{tab.retry_count} ({int(delay)}s)", delay_sec=delay)
+                        self.emit("ERR", f"{p}: crash/OOM x{tab.retry_count} -> backoff {int(delay)}s")
+                    if self.hwid_worker is not None:
+                        self.hwid_worker.request_reset(f"Crash recovery: {p}")
+                elif tab.state == TabState.BACKOFF and now_m >= tab.backoff_until_mono:
+                    tab.backoff_until_mono = 0.0
+                    self._set_state(tab, TabState.QUEUED_REJOIN, "Hết cooldown -> chờ mở")
+                continue
+
+            # Process is alive
+            if tab.pid == 0:
+                # Attached to an already-running process
+                tab.pid = pid
+                if tab.launched_mono <= 0:
+                    tab.launched_mono = now_m
+                    tab.launched_wall = now_w
+                    tab.last_force_kill_mono = now_m
+                if tab.state in (TabState.QUEUED_REJOIN, TabState.BACKOFF, TabState.LAUNCHING):
+                    self._set_state(tab, TabState.LOADING, "Đang tải game")
+            else:
+                tab.pid = pid
+
+            # Scheduled preventive restart
+            if self.force_kill_min > 0 and (now_m - tab.last_force_kill_mono) >= (self.force_kill_min * 60.0):
+                self.adapter.force_stop_and_verify(p, old_pid=pid, timeout=5.0)
+                self._mark_session_cleared(tab, now_m, now_w)
+                cd = max(5.0, self._cfg_num("crash_cooldown_sec", 18.0))
+                self._queue_tab(tab, now_m, priority=2, reason=f"Restart định kỳ ({int(cd)}s)", delay_sec=cd)
+                self.emit("INFO", f"{p}: restart định kỳ {self.force_kill_min}p")
+                continue
+
+            uptime = now_m - tab.launched_mono
+
+            # --- TIER 2: Stat-cached Bridge Heartbeat (+ optional Companion Farm Heartbeat) ---
+            hb = hb_uid.get(uid) if uid else None
+            if hb is None and uname != "Unknown":
+                hb = hb_user.get(uname.lower())
+            if hb is not None:
+                if hb.get("username"):
+                    uname = str(hb["username"])
+                    info["username"] = uname
+                if hb.get("user_id"):
+                    uid = str(hb["user_id"])
+                    info["user_id"] = uid
+                try:
+                    hb_ts = int(hb.get("ts", 0))
+                except (TypeError, ValueError):
+                    hb_ts = 0
+                hb_floor = tab.min_session_hb_ts if tab.min_session_hb_ts > 0 else int(tab.launched_wall - 3)
+                is_session_hb = hb_ts >= hb_floor
+                if is_session_hb:
+                    if hb_ts > tab.last_hb_ts:
+                        tab.last_hb_ts = hb_ts
+                        tab.last_hb_observed_mono = now_m
+                        tab.session_hb_seen = True
+                        tab.no_hb_warned = False
+                    # Check explicit error from bridge immediately
+                    if hb.get("error_prompt") or hb.get("error_code"):
+                        ecode = str(hb.get("error_code") or "")
+                        emsg = str(hb.get("error_message") or "")
+                        policy = classify_roblox_error(ecode, emsg)
+                        # Require 2 confirmations for ambiguous PROMPT without code; immediate for known codes
+                        if (
+                            ecode in ("", "PROMPT")
+                            and policy.category != "AUTH"
+                            and not self._register_strike(tab, now_m, "Hộp thoại lỗi", debounce_override=3.0)
+                        ):
+                            continue
+                        self._kill_and_schedule(tab, now_m, policy, source="bridge")
+                        continue
+
+                    # Check Universe-Aware PS99 sub-place transitions (never cut initial boot grace!)
+                    hb_place = str(hb.get("place_id") or "")
+                    try:
+                        hb_uni = int(hb.get("game_id") or 0)
+                    except (TypeError, ValueError):
+                        hb_uni = 0
+                    tp_state = str(hb.get("teleport_state") or "")
+                    if hb_uni > 0:
+                        tab.last_universe_id = hb_uni
+                    place_changed = bool(hb_place and tab.last_place_id and hb_place != tab.last_place_id)
+                    same_universe = (hb_uni == ps99_universe) or (tab.last_universe_id == ps99_universe)
+                    is_subplace_transition = (tp_state in ("Started", "InProgress")) or (
+                        tab.session_world_ready and place_changed and same_universe and not hb.get("world_ready")
+                    )
+                    if is_subplace_transition:
+                        if tab.state != TabState.TRANSITIONING:
+                            tab.transition_started_mono = now_m
+                            tab.strikes = 0
+                            tab.healthy_since_mono = 0.0
+                            self._set_state(tab, TabState.TRANSITIONING, f"Đổi map PS99 ({hb_place or '...'})")
+                            self.emit("INFO", f"{p}: đang chuyển sub-place PS99 ({tab.last_place_id} -> {hb_place})")
+                        if hb_place:
+                            tab.last_place_id = hb_place
+                        # Stay in TRANSITIONING unless teleport_timeout_sec is exceeded
+                        if (now_m - tab.transition_started_mono) <= teleport_timeout:
+                            continue
+                        self._kill_and_schedule(tab, now_m, classify_roblox_error("773", "teleport timeout"), source="teleport_timeout")
+                        continue
+                    if hb_place:
+                        tab.last_place_id = hb_place
+
+                    hb_age = now_m - tab.last_hb_observed_mono if tab.last_hb_observed_mono > 0 else 1e9
+                    if hb_age <= hb_timeout:
+                        if hb.get("world_ready") or hb.get("game_loaded"):
+                            # Optional companion farm heartbeat check (prefer farm_ts over alive ts)
+                            if farm_enabled:
+                                fhb = farm_uid.get(uid) if uid else None
+                                if fhb is None and uname != "Unknown":
+                                    fhb = farm_user.get(uname.lower())
+                                if fhb is not None:
+                                    try:
+                                        raw_farm_ts = int(fhb.get("farm_ts", 0) or 0)
+                                    except (TypeError, ValueError):
+                                        raw_farm_ts = 0
+                                    try:
+                                        raw_alive_ts = int(fhb.get("ts", 0) or 0)
+                                    except (TypeError, ValueError):
+                                        raw_alive_ts = 0
+                                    eff_fts = raw_farm_ts if raw_farm_ts > 0 else raw_alive_ts
+                                    farm_floor = tab.min_session_farm_ts if tab.min_session_farm_ts > 0 else int(tab.launched_wall - 3)
+                                    if eff_fts >= farm_floor and eff_fts > tab.last_farm_hb_ts:
+                                        tab.last_farm_hb_ts = eff_fts
+                                        tab.last_farm_hb_observed_mono = now_m
+                                        tab.farm_hb_seen = True
+                                if tab.farm_hb_seen and (now_m - tab.last_farm_hb_observed_mono) > farm_timeout:
+                                    if self._register_strike(tab, now_m, f"Farm đứng >{int(farm_timeout)}s"):
+                                        self._kill_and_schedule(
+                                            tab, now_m,
+                                            ErrorPolicy("FARM_FREEZE", "LOCAL", "QUEUE", "Treo script farm"),
+                                            source="farm_hb",
+                                        )
+                                    continue
+
+                            # Fully healthy!
+                            tab.session_world_ready = True
+                            tab.strikes = 0
+                            tab.suspected_reason = ""
+                            tab.transition_started_mono = 0.0
+                            if tab.healthy_since_mono <= 0:
+                                tab.healthy_since_mono = now_m
+                            # Reset retry_count ONLY after stable_uptime_reset_seconds of continuous HEALTHY
+                            if tab.retry_count > 0 and (now_m - tab.healthy_since_mono) >= stable_reset_sec:
+                                tab.retry_count = 0
+                                tab.executor_timeout_retried = False
+                                self.emit("OK", f"{p}: ổn định đủ {int(stable_reset_sec)}s -> reset retry_count=0")
+                            self._set_state(tab, TabState.HEALTHY, "Đang farm ổn")
+                        else:
+                            # Game still loading inside grace/loading timeout
+                            if tab.state == TabState.TRANSITIONING and (now_m - tab.transition_started_mono) <= teleport_timeout:
+                                continue
+                            if uptime <= loading_timeout:
+                                self._set_state(tab, TabState.LOADING, f"Đang tải map ({int(uptime)}s)")
+                            elif self._register_strike(tab, now_m, "Kẹt Loading quá hạn"):
+                                self._kill_and_schedule(
+                                    tab, now_m,
+                                    ErrorPolicy("LOAD_TIMEOUT", "LOCAL", "QUEUE", "Kẹt màn hình Loading"),
+                                    source="loading_timeout",
+                                )
+                        continue
+
+            # --- TIER 3: Incremental Native Log Tail (only reads new bytes if stat changed) ---
+            if log_tail_on:
+                min_log_mtime = (
+                    max(tab.launched_wall - 1.0, float(tab.min_session_hb_ts))
+                    if tab.min_session_hb_ts > 0
+                    else (tab.launched_wall - 1.0)
+                )
+                is_first_attach = tab.rejoin_count == 0 and tab.min_session_hb_ts == 0
+                lsig = self.adapter.tail_native_log(
+                    p,
+                    now_m,
+                    min_mtime_wall=min_log_mtime,
+                    skip_existing_on_attach=is_first_attach,
+                )
+                if lsig is not None:
+                    if lsig.auth_issue:
+                        policy = classify_roblox_error("AUTH", lsig.error_message)
+                        self._kill_and_schedule(tab, now_m, policy, source="log_tail")
+                        continue
+                    if lsig.error_code:
+                        policy = classify_roblox_error(lsig.error_code, lsig.error_message)
+                        self._kill_and_schedule(tab, now_m, policy, source="log_tail")
+                        continue
+                    if lsig.teleporting:
+                        if lsig.place_id:
+                            tab.last_place_id = lsig.place_id
+                        # NEVER cut initial boot grace (LOADING -> TRANSITIONING) before session_world_ready
+                        if tab.session_world_ready and tab.state != TabState.LOADING:
+                            if tab.state != TabState.TRANSITIONING:
+                                tab.transition_started_mono = now_m
+                                tab.strikes = 0
+                                tab.healthy_since_mono = 0.0
+                                self._set_state(tab, TabState.TRANSITIONING, f"Đang teleport ({lsig.place_id or '...'})")
+                            if (now_m - tab.transition_started_mono) <= teleport_timeout:
+                                continue
+
+            # Handle stale/missing heartbeat states
+            if tab.state == TabState.TRANSITIONING:
+                if (now_m - tab.transition_started_mono) <= teleport_timeout:
+                    continue
+                self._kill_and_schedule(
+                    tab, now_m,
+                    classify_roblox_error("773", "teleport timeout"),
+                    source="teleport_timeout",
+                )
+                continue
+
+            if tab.session_hb_seen:
+                hb_age = now_m - tab.last_hb_observed_mono
+                if hb_age > hb_timeout:
+                    if self._register_strike(tab, now_m, f"Treo HB >{int(hb_timeout)}s"):
+                        self._kill_and_schedule(
+                            tab, now_m,
+                            ErrorPolicy("FREEZE", "LOCAL", "QUEUE", f"Treo ngầm >{int(hb_timeout)}s"),
+                            source="hb_freeze",
+                        )
+                    elif dumpsys_on and tab.strikes >= 2:
+                        need_dumpsys_pkgs.append(p)
+                continue
+
+            # Never received session HB yet -> respect post_launch_grace_period / loading_timeout
+            if uptime <= max(grace_sec, loading_timeout):
+                self._set_state(tab, TabState.LOADING, f"Đang khởi động ({int(uptime)}s)")
+            else:
+                if dumpsys_on:
+                    need_dumpsys_pkgs.append(p)
+                if not tab.executor_timeout_retried:
+                    if self._register_strike(tab, now_m, "Chưa nhận HB"):
+                        tab.executor_timeout_retried = True
+                        if self.cfg.get("auto_deploy_lua", True):
+                            self.adapter.audit_autoexec_cached([p], force_rewrite=True)
+                        self._kill_and_schedule(
+                            tab, now_m,
+                            ErrorPolicy("NO_HB", "LOCAL", "QUEUE", "Executor chưa nạp Lua"),
+                            source="no_hb_timeout",
+                        )
+                else:
+                    if not tab.no_hb_warned:
+                        tab.no_hb_warned = True
+                        self.emit("WARN", f"{p}: chạy không có bridge HB (giữ sống, không spam rejoin)")
+                    self._set_state(tab, TabState.HEALTHY, "Sống (Không HB)")
+
+        # --- TIER 4: Expensive batched dumpsys verification (ONLY for suspected tabs) ---
+        if dumpsys_on and need_dumpsys_pkgs:
+            fg = self.adapter.check_foreground_packages_batch(need_dumpsys_pkgs)
+            if fg:
+                for p in need_dumpsys_pkgs:
+                    tab = self.tabs.get(p)
+                    if not tab or tab.state in (TabState.QUEUED_REJOIN, TabState.BACKOFF, TabState.QUARANTINED):
+                        continue
+                    if fg.get(p) == "ROBLOX_HOME":
+                        self._kill_and_schedule(
+                            tab, now_m,
+                            ErrorPolicy("HOME", "LOCAL", "QUEUE", "Văng về màn hình Roblox Home"),
+                            source="dumpsys",
+                        )
+
+        # Check Global Circuit Breaker after scanning all tabs (strictly rate-limited probes)
+        active_cnt = sum(
+            1 for t in self.tabs.values() if t.state not in (TabState.PAUSED_MANUAL, TabState.QUARANTINED)
+        )
+        should_trip, trip_reason = self.breaker.should_trip(
+            now_m,
+            active_cnt,
+            self._cfg_num("circuit_breaker_ratio", 0.5),
+            self._cfg_num("circuit_breaker_window_sec", 60.0),
+        )
+        if should_trip:
+            if "529" in trip_reason:
+                self._enter_global_pause(now_m, trip_reason, is_529=True)
+                self._maybe_write_heartbeat(now_m, now_w)
+                self.next_sleep_sec = max(2.0, self._cfg_num("idle_loop_interval_sec", 8.0))
+                return self.next_sleep_sec
+            if (now_m - self.breaker.last_probe_mono) >= probe_sec:
+                self.breaker.last_probe_mono = now_m
+                if not self.adapter.probe_network(timeout=3.0, check_http_529=False):
+                    self._enter_global_pause(now_m, trip_reason, is_529=False)
+                    self._maybe_write_heartbeat(now_m, now_w)
+                    self.next_sleep_sec = max(2.0, self._cfg_num("idle_loop_interval_sec", 8.0))
+                    return self.next_sleep_sec
+
+        # Process Staggered Rejoin Queue
+        self._process_launch_queue(now_m, now_w, ram_pause_pct, min_free_mb)
+
+        # Periodic daemon heartbeat & optional Discord summary
+        self._maybe_write_heartbeat(now_m, now_w)
+        self._maybe_send_periodic_report(now_m)
+
+        # Adaptive sleep: slower when every tab is HEALTHY/PAUSED, faster during transitions/loads
+        any_busy = any(
+            t.state in (TabState.LOADING, TabState.TRANSITIONING, TabState.SUSPECTED_ERROR, TabState.QUEUED_REJOIN, TabState.LAUNCHING)
+            for t in self.tabs.values()
+        )
+        idle_s = max(3.0, self._cfg_num("idle_loop_interval_sec", 8.0))
+        active_s = max(1.0, self._cfg_num("active_loop_interval_sec", 3.0))
+        self.next_sleep_sec = active_s if any_busy else idle_s
+        return self.next_sleep_sec
+
+    def _process_launch_queue(self, now_m: float, now_w: float, ram_pause_pct: float, min_free_mb: float) -> None:
+        if self.breaker.paused_global or self.global_paused_manual:
+            return
+        max_concurrent = max(1, int(self._cfg_num("max_concurrent_launches", 1)))
+        base_stagger = max(1.0, self._cfg_num("launch_stagger_seconds", 35.0))
+        ram_mult = max(1.0, self._cfg_num("ram_stagger_multiplier", 1.8))
+
+        # Promote expired BACKOFF tabs back to QUEUED_REJOIN
+        for tab in self.tabs.values():
+            if tab.state == TabState.BACKOFF and tab.backoff_until_mono > 0 and now_m >= tab.backoff_until_mono:
+                tab.backoff_until_mono = 0.0
+                self._set_state(tab, TabState.QUEUED_REJOIN, "Hết cooldown -> chờ mở")
+
+        if now_m < self.next_launch_allowed_mono:
+            return
+
+        # Enforce RAM safety threshold before launching
+        low_ram = (self.last_sys_ram_pct >= ram_pause_pct) or (self.last_avail_ram_mb < min_free_mb)
+        if low_ram:
+            if (now_m - self.last_cache_drop_mono) > 25.0:
+                self.adapter.relieve_memory()
+                self.last_cache_drop_mono = now_m
+            # Stretch stagger when RAM is tight rather than OOM-killing running tabs
+            if self.last_avail_ram_mb < min_free_mb * 0.7 or self.last_sys_ram_pct >= min(98.0, ram_pause_pct + 4.0):
+                for tab in self.tabs.values():
+                    if tab.state == TabState.QUEUED_REJOIN:
+                        self._set_state(tab, TabState.QUEUED_REJOIN, f"Chờ RAM ({self.last_avail_ram_mb:.0f}MB)")
+                return
+            effective_stagger = base_stagger * ram_mult
+        else:
+            effective_stagger = base_stagger
+
+        currently_launching = sum(1 for t in self.tabs.values() if t.state == TabState.LAUNCHING)
+        if currently_launching >= max_concurrent:
+            return
+
+        # Eligible queued tabs sorted by (priority ASC, queued_at_mono ASC)
+        candidates = [
+            t for t in self.tabs.values()
+            if t.state == TabState.QUEUED_REJOIN and now_m >= t.backoff_until_mono
+        ]
+        if not candidates:
+            return
+        candidates.sort(key=lambda t: (t.queue_priority, t.queued_at_mono, t.pkg))
+
+        for tab in candidates:
+            if currently_launching >= max_concurrent:
+                break
+            if not tab.launch_lock.acquire(blocking=False):
+                continue
+            try:
+                if not self.adapter.is_package_installed(tab.pkg):
+                    self.last_sync_mono = 0.0
+                    self._set_state(tab, TabState.QUARANTINED, "App đã gỡ")
+                    continue
+                if self.cfg.get("auto_deploy_lua", True):
+                    self.adapter.audit_autoexec_cached([tab.pkg], force_rewrite=False)
+
+                self._set_state(tab, TabState.LAUNCHING, "Đang mở Roblox...")
+                uri = str(self.pkg_map.get(tab.pkg, {}).get("launch_uri", f"roblox://placeId={PS99_PLACE_ID}"))
+                ok, new_pid = self.adapter.launch_package(
+                    tab.pkg,
+                    uri,
+                    bypass=self.bypass,
+                    change_face_id=bool(self.cfg.get("change_acc_face_id", False)),
+                    noka_auth_wait=float(self._cfg_num("noka_auth_wait_sec", 4.0)),
+                )
+                after_m = self.adapter.monotonic()
+                after_w = self.adapter.wall_time()
+                self.last_launch_mono = after_m
+                self.next_launch_allowed_mono = after_m + effective_stagger
+
+                if ok:
+                    tab.min_session_hb_ts = max(
+                        tab.min_session_hb_ts,
+                        (tab.last_hb_ts + 1) if tab.last_hb_ts > 0 else 0,
+                        int(after_w),
+                    )
+                    tab.min_session_farm_ts = max(
+                        tab.min_session_farm_ts,
+                        (tab.last_farm_hb_ts + 1) if tab.last_farm_hb_ts > 0 else 0,
+                        int(after_w),
+                    )
+                    tab.pid = new_pid
+                    tab.launched_mono = after_m
+                    tab.launched_wall = after_w
+                    tab.last_force_kill_mono = after_m
+                    tab.session_hb_seen = False
+                    tab.session_world_ready = False
+                    tab.farm_hb_seen = False
+                    tab.last_hb_ts = 0
+                    tab.last_hb_observed_mono = 0.0
+                    tab.last_farm_hb_ts = 0
+                    tab.last_farm_hb_observed_mono = 0.0
+                    tab.strikes = 0
+                    tab.suspected_reason = ""
+                    tab.rejoin_count += 1
+                    self.total_rejoins += 1
+                    self._set_state(tab, TabState.LOADING, "Mở OK - chờ tải map")
+                    self.emit("OK", f"{tab.pkg}: mở thành công (lần {tab.rejoin_count}, PID {new_pid or '?'})")
+                    if self.hwid_worker is not None:
+                        self.hwid_worker.request_reset(f"Rejoin launch: {tab.pkg}")
+                    currently_launching += 1
+                else:
+                    tab.retry_count += 1
+                    delay = compute_backoff(
+                        tab.retry_count,
+                        self._cfg_num("base_backoff_sec", 20.0),
+                        self._cfg_num("max_backoff_sec", 600.0),
+                        self._cfg_num("backoff_jitter_ratio", 0.2),
+                        rng=self._rng,
+                    )
+                    self._queue_tab(tab, after_m, priority=2, reason=f"Mở lỗi (thử {int(delay)}s)", delay_sec=delay)
+                    self.emit("WARN", f"{tab.pkg}: mở thất bại x{tab.retry_count} -> thử lại sau {int(delay)}s")
+                    break
+            finally:
+                tab.launch_lock.release()
+
+    def _maybe_write_heartbeat(self, now_m: float, now_w: float) -> None:
+        if not self.cfg.get("tool_heartbeat_enabled", True):
+            return
+        if (now_m - self.last_hb_write_mono) < 30.0:
+            return
+        self.last_hb_write_mono = now_m
+        online = sum(1 for t in self.tabs.values() if t.state == TabState.HEALTHY)
+        write_daemon_heartbeat(
+            self.heartbeat_path,
+            {
+                "version": APP_VERSION,
+                "ts": int(now_w),
+                "ticks": self.total_ticks,
+                "online": online,
+                "total": len(self.tabs),
+                "rejoins": self.total_rejoins,
+                "circuit_open": self.breaker.paused_global,
+                "avail_ram_mb": round(self.last_avail_ram_mb, 1),
+                "tool_cpu_pct": round(self.last_cpu_pct, 2),
+            },
+        )
+
+    def _maybe_send_periodic_report(self, now_m: float) -> None:
+        if self.notifier is None or not self.notifier.enabled:
+            return
+        interval = max(300.0, self._cfg_num("discord_report_interval_sec", 3600.0))
+        if (now_m - self.last_report_mono) < interval:
+            return
+        self.last_report_mono = now_m
+        online = sum(1 for t in self.tabs.values() if t.state == TabState.HEALTHY)
+        quar = sum(1 for t in self.tabs.values() if t.state == TabState.QUARANTINED)
+        top_err = ", ".join(f"{k}:{v}" for k, v in self.error_counts.most_common(4)) or "Không có"
+        self.notifier.enqueue(
+            "periodic:summary",
+            "Báo cáo định kỳ PS99 Fleet",
+            (
+                f"Online: `{online}/{len(self.tabs)}` • Cách ly: `{quar}`\n"
+                f"Tổng rejoin: `{self.total_rejoins}` • RAM trống: `{self.last_avail_ram_mb:.0f} MB`\n"
+                f"Top lỗi: `{top_err}`"
+            ),
+            color=0x22C55E if quar == 0 else 0xF59E0B,
+            cooldown_sec=interval * 0.8,
+        )
+
+
+# ==============================================================================
+# DECOUPLED RESPONSIVE DARK-SLATE ANSI TUI (TERMUX 44-COL + WIDE PC)
+# ==============================================================================
+_BADGE_MAP: dict[TabState, tuple[str, str]] = {
+    TabState.HEALTHY: (C_MINT, "● LIVE"),
+    TabState.LOADING: (C_SKY, "◐ LOAD"),
+    TabState.TRANSITIONING: (C_TEAL, "⇄ MAP"),
+    TabState.SUSPECTED_ERROR: (C_AMBER, "▲ WARN"),
+    TabState.QUEUED_REJOIN: (C_YELLOW, "◷ QUEUE"),
+    TabState.LAUNCHING: (C_CYAN, "▶ OPEN"),
+    TabState.BACKOFF: (C_AMBER, "↻ WAIT"),
+    TabState.QUARANTINED: (C_ROSE, "✖ QUAR"),
+    TabState.PAUSED_GLOBAL: (C_PURPLE, "⏸ NET"),
+    TabState.PAUSED_MANUAL: (C_SLATE, "⏸ PAUSE"),
+}
+
+
+def strip_ansi(text: str) -> str:
+    return _RE_ANSI.sub("", text)
+
+
+def _char_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def visible_len(text: str) -> int:
+    return sum(_char_width(ch) for ch in strip_ansi(text))
+
+
+def truncate_visible(text: str, max_cols: int) -> str:
+    if max_cols <= 0:
+        return ""
+    plain = strip_ansi(text)
+    if sum(_char_width(ch) for ch in plain) <= max_cols:
+        return plain
+    if max_cols <= 2:
+        return "." * max_cols
+    out: list[str] = []
+    used = 0
+    for ch in plain:
+        w = _char_width(ch)
+        if used + w > max_cols - 2:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out) + ".."
+
+
+def pad_visible(text: str, width: int) -> str:
+    vis = visible_len(text)
+    if vis >= width:
+        return text
+    return text + (" " * (width - vis))
+
+
+def fmt_duration(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s >= 86400:
+        return f"{s // 86400}d{(s % 86400) // 3600:02d}h"
+    if s >= 3600:
+        return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+    if s >= 60:
+        return f"{s // 60}m{s % 60:02d}s"
+    return f"{s}s"
+
+
+def short_pkg(pkg: str, max_len: int) -> str:
+    if len(pkg) <= max_len:
+        return pkg
+    if max_len <= 6:
+        return pkg[:max_len]
+    tail_len = max(3, max_len // 2 - 1)
+    head_len = max_len - tail_len - 2
+    return f"{pkg[:head_len]}..{pkg[-tail_len:]}"
+
+
+class DashboardTUI:
+    """Zero-bloat, decoupled ANSI dashboard with frame dedup & narrow Termux cards."""
+
+    def __init__(self, engine: RejoinEngine, stream=None, refresh_sec: float = 3.0) -> None:
+        self.engine = engine
+        self.stream = stream if stream is not None else sys.stdout
+        self.refresh_sec = max(1.0, float(refresh_sec))
+        self.show_help = False
+        self.errors_only = False
+        self.selected_idx = 0
+        self.render_count = 0
+        self._last_render_mono = -1e9
+        self._last_frame_sig = 0
+        self._alt_screen_active = False
+
+    def enter_alt_screen(self) -> None:
+        if getattr(self.stream, "isatty", lambda: False)():
+            try:
+                self.stream.write("\033[?1049h\033[?25l")
+                self.stream.flush()
+                self._alt_screen_active = True
+            except OSError:
+                pass
+
+    def leave_alt_screen(self) -> None:
+        if self._alt_screen_active:
+            try:
+                self.stream.write("\033[?25h\033[?1049l")
+                self.stream.flush()
+            except OSError:
+                pass
+            self._alt_screen_active = False
+
+    def build_frame(self, cols: int | None = None, now_m: float | None = None) -> str:
+        w = max(44, cols if cols is not None else get_term_cols(56))
+        now = self.engine.adapter.monotonic() if now_m is None else now_m
+        inner = w - 2
+        lines: list[str] = []
+
+        def box_top() -> str:
+            return f"{C_SLATE}╭{'─' * inner}╮{C_RESET}"
+
+        def box_mid() -> str:
+            return f"{C_SLATE}├{'─' * inner}┤{C_RESET}"
+
+        def box_bot() -> str:
+            return f"{C_SLATE}╰{'─' * inner}╯{C_RESET}"
+
+        def box_line(content: str) -> str:
+            if visible_len(content) > inner:
+                content = truncate_visible(content, inner)
+            return f"{C_SLATE}│{C_RESET}{pad_visible(content, inner)}{C_SLATE}│{C_RESET}"
+
+        tabs = [self.engine.tabs[p] for p in sorted(self.engine.tabs.keys())]
+        online = sum(1 for t in tabs if t.state == TabState.HEALTHY)
+        queued = sum(1 for t in tabs if t.state in (TabState.QUEUED_REJOIN, TabState.BACKOFF, TabState.LAUNCHING))
+        quar = sum(1 for t in tabs if t.state == TabState.QUARANTINED)
+        net_label = f"{C_ROSE}CB-OPEN{C_RESET}" if self.engine.breaker.paused_global else (
+            f"{C_SLATE}PAUSED{C_RESET}" if self.engine.global_paused_manual else f"{C_MINT}OK{C_RESET}"
+        )
+        up_str = fmt_duration(now - self.engine.started_mono)
+
+        # Header KPI block
+        lines.append(box_top())
+        title = f" {C_BOLD}{C_SKY}XUANTAM v{APP_VERSION}{C_RESET} {C_SLATE}• PS99 • Up {up_str}{C_RESET}"
+        if w >= 72:
+            title += f" {C_SLATE}• Mạng:{C_RESET} {net_label}"
+        lines.append(box_line(title))
+
+        if w < 76:
+            kpi1 = (
+                f" ON:{C_MINT}{online}/{len(tabs)}{C_RESET}"
+                f" Q:{C_YELLOW}{queued}{C_RESET}"
+                f" CL:{C_ROSE if quar else C_SLATE}{quar}{C_RESET}"
+                f" Mạng:{net_label}"
+            )
+            kpi2 = (
+                f" RAM:{self.engine.last_avail_ram_mb:.0f}M"
+                f" Tool:{self.engine.last_cpu_pct:.1f}%/{self.engine.last_tool_ram_pct:.1f}%"
+                f" ({int(self.engine.next_sleep_sec)}s)"
+            )
+            lines.append(box_line(kpi1))
+            lines.append(box_line(kpi2))
+        else:
+            kpi = (
+                f" Online: {C_MINT}{online}/{len(tabs)}{C_RESET}"
+                f"  Hàng đợi: {C_YELLOW}{queued}{C_RESET}"
+                f"  Cách ly: {C_ROSE if quar else C_SLATE}{quar}{C_RESET}"
+                f"  Rejoin: {C_WHITE}{self.engine.total_rejoins}{C_RESET}"
+                f"  RAM trống: {C_WHITE}{self.engine.last_avail_ram_mb:.0f}MB{C_RESET}"
+                f"  Tool: {C_WHITE}{self.engine.last_cpu_pct:.1f}%/{self.engine.last_tool_ram_pct:.1f}%{C_RESET}"
+                f"  Nhịp: {C_TEAL}{int(self.engine.next_sleep_sec)}s{C_RESET}"
+            )
+            lines.append(box_line(kpi))
+
+        lines.append(box_mid())
+
+        if self.selected_idx >= max(1, len(tabs)):
+            self.selected_idx = 0
+
+        mask_on = bool(self.engine.cfg.get("mask_usernames", True))
+        if w < 76:
+            # Responsive 2-line Card layout for narrow Termux phone screens
+            for idx, tab in enumerate(tabs):
+                color, badge = _BADGE_MAP[tab.state]
+                sel = f"{C_CYAN}>{C_RESET}" if idx == self.selected_idx else " "
+                info = self.engine.pkg_map.get(tab.pkg, {})
+                uname = mask_name(str(info.get("username", "Unknown")), mask_on)
+                pkg_s = short_pkg(tab.pkg, max(10, inner - 23))
+                up_t = fmt_duration(now - tab.launched_mono) if tab.launched_mono > 0 else "-"
+                cd_t = f" {int(tab.backoff_until_mono - now)}s" if tab.backoff_until_mono > now else ""
+                l1 = f"{sel}{color}{badge}{C_RESET} {C_CYAN}{pkg_s}{C_RESET} {C_SLATE}{truncate_visible(uname, 10)}{C_RESET}"
+                err_s = tab.last_error_code or "-"
+                reason_w = max(8, inner - 19)
+                l2 = f"  {C_SLATE}Up:{up_t} R:{tab.rejoin_count} E:{err_s}{cd_t}{C_RESET} {truncate_visible(tab.reason, reason_w)}"
+                lines.append(box_line(l1))
+                lines.append(box_line(l2))
+        else:
+            # Clean multi-column desktop table
+            c_st = 9
+            c_pkg = max(14, min(22, inner // 4))
+            c_usr = 12
+            c_up = 7
+            c_rj = 4
+            c_err = 9
+            c_rsn = max(10, inner - (2 + c_st + c_pkg + c_usr + c_up + c_rj + c_err + 6))
+            hdr = (
+                f"  {C_PURPLE}{pad_visible('TT', c_st)} "
+                f"{pad_visible('Gói', c_pkg)} "
+                f"{pad_visible('Tài khoản', c_usr)} "
+                f"{pad_visible('Uptime', c_up)} "
+                f"{pad_visible('RJ', c_rj)} "
+                f"{pad_visible('Mã lỗi', c_err)} "
+                f"{pad_visible('Trạng thái', c_rsn)}{C_RESET}"
+            )
+            lines.append(box_line(hdr))
+            lines.append(box_mid())
+            for idx, tab in enumerate(tabs):
+                color, badge = _BADGE_MAP[tab.state]
+                sel = f"{C_CYAN}>{C_RESET} " if idx == self.selected_idx else "  "
+                info = self.engine.pkg_map.get(tab.pkg, {})
+                uname = truncate_visible(mask_name(str(info.get("username", "Unknown")), mask_on), c_usr)
+                pkg_s = short_pkg(tab.pkg, c_pkg)
+                up_t = fmt_duration(now - tab.launched_mono) if tab.launched_mono > 0 else "-"
+                cd_t = f" ({int(tab.backoff_until_mono - now)}s)" if tab.backoff_until_mono > now else ""
+                rsn_s = truncate_visible(tab.reason + cd_t, c_rsn)
+                err_s = truncate_visible(tab.last_error_code or "-", c_err)
+                row = (
+                    f"{sel}{color}{pad_visible(badge, c_st)}{C_RESET} "
+                    f"{C_CYAN}{pad_visible(pkg_s, c_pkg)}{C_RESET} "
+                    f"{C_GREEN}{pad_visible(uname, c_usr)}{C_RESET} "
+                    f"{C_WHITE}{pad_visible(up_t, c_up)}{C_RESET} "
+                    f"{C_WHITE}{pad_visible(str(tab.rejoin_count), c_rj)}{C_RESET} "
+                    f"{C_AMBER if tab.last_error_code else C_SLATE}{pad_visible(err_s, c_err)}{C_RESET} "
+                    f"{C_WHITE}{pad_visible(rsn_s, c_rsn)}{C_RESET}"
+                )
+                lines.append(box_line(row))
+
+        # Event Feed (fixed 5-7 lines)
+        lines.append(box_mid())
+        feed_limit = 5 if w < 76 else 7
+        filt_tag = "CHỈ LỖI" if self.errors_only else "TẤT CẢ"
+        lines.append(box_line(f" {C_BOLD}{C_SKY}Sự kiện gần đây{C_RESET} {C_SLATE}({filt_tag}){C_RESET}"))
+        ev_list = list(self.engine.events)
+        if self.errors_only:
+            ev_list = [e for e in ev_list if e.level in ("WARN", "ERR", "NET")]
+        for ev in ev_list[-feed_limit:]:
+            ts = time.strftime("%H:%M:%S", time.localtime(ev.wall_ts))
+            lv_col = {
+                "OK": C_MINT, "WARN": C_AMBER, "ERR": C_ROSE, "NET": C_PURPLE,
+            }.get(ev.level, C_SKY)
+            ev_txt = f" {C_SLATE}{ts}{C_RESET} {lv_col}{ev.level:<4}{C_RESET} {ev.message}"
+            lines.append(box_line(ev_txt))
+
+        # Footer Hotkey Bar / Help
+        lines.append(box_mid())
+        if self.show_help:
+            lines.append(box_line(" [P]Dừng/Tiếp hết [M]Dừng 1 tab [R]Rejoin tab [U]Gỡ cách ly"))
+            lines.append(box_line(" [J/K]Chọn tab [L]Lọc lỗi [H]Ẩn HD [Q]Thoát sạch"))
+        elif w < 64:
+            lines.append(box_line(f" {C_SLATE}[P]Dừng [R]RJ [M]1Tab [U]Gỡ [L]Lỗi [H]HD [Q]Thoát{C_RESET}"))
+        else:
+            lines.append(box_line(f" {C_SLATE}[P]Tạm dừng [J/K]Chọn [M]Tab [R]Rejoin [U]Gỡ CL [L]Lọc lỗi [H]Trợ giúp [Q]Thoát{C_RESET}"))
+        lines.append(box_bot())
+        return "\n".join(lines)
+
+    def render(self, force: bool = False, cols: int | None = None) -> bool:
+        now_m = self.engine.adapter.monotonic()
+        if not force and not self.engine.dirty and (now_m - self._last_render_mono) < self.refresh_sec:
+            return False
+        if not force and (now_m - self._last_render_mono) < min(1.0, self.refresh_sec * 0.5):
+            return False
+        frame = self.build_frame(cols=cols, now_m=now_m)
+        sig = hash(frame)
+        self._last_render_mono = now_m
+        self.engine.dirty = False
+        if not force and sig == self._last_frame_sig:
+            return False
+        self._last_frame_sig = sig
+        prefix = "\033[H" if self._alt_screen_active else "\033[2J\033[H"
+        suffix = "\033[J" if self._alt_screen_active else "\n"
+        payload = prefix + frame.replace("\n", "\033[K\n") + suffix
+        try:
+            self.stream.write(payload)
+            self.stream.flush()
+        except OSError:
+            return False
+        self.render_count += 1
+        return True
+
+    def handle_key(self, key: str) -> bool:
+        """Handles a single hotkey or arrow escape sequence. Returns False if user asked to quit."""
+        if key in ("\x1b[A", "\x1bOA"):
+            k = "k"
+        elif key in ("\x1b[B", "\x1bOB"):
+            k = "j"
+        else:
+            k = (key or "").lower()
+        pkgs = sorted(self.engine.tabs.keys())
+        sel_pkg = pkgs[self.selected_idx % len(pkgs)] if pkgs else None
+        if k == "q":
+            return False
+        if k == "p":
+            self.engine.toggle_pause_all()
+        elif k == "j" and pkgs:
+            self.selected_idx = (self.selected_idx + 1) % len(pkgs)
+            self.engine.dirty = True
+        elif k == "k" and pkgs:
+            self.selected_idx = (self.selected_idx - 1) % len(pkgs)
+            self.engine.dirty = True
+        elif k == "m" and sel_pkg:
+            self.engine.toggle_pause_tab(sel_pkg)
+        elif k == "r" and sel_pkg:
+            self.engine.force_rejoin_tab(sel_pkg)
+        elif k == "u":
+            self.engine.unquarantine_tab(None)
+        elif k == "l":
+            self.errors_only = not self.errors_only
+            self.engine.dirty = True
+        elif k == "h":
+            self.show_help = not self.show_help
+            self.engine.dirty = True
+        return True
+
+
+def _poll_nonblocking_key(timeout_sec: float) -> str:
+    """Reads raw bytes via os.read(fd, 16) after select so arrow keys work without buffer drift."""
+    if termios is None or tty is None or not getattr(sys.stdin, "isatty", lambda: False)():
+        return ""
+    try:
+        fd = sys.stdin.fileno()
+        rlist, _, _ = select.select([fd], [], [], max(0.0, timeout_sec))
+        if not rlist:
+            return ""
+        raw = os.read(fd, 16)
+        if not raw:
+            return ""
+        if raw.startswith((b"\x1b[A", b"\x1bOA")):
+            return "k"
+        if raw.startswith((b"\x1b[B", b"\x1bOB")):
+            return "j"
+        return raw[:1].decode("utf-8", errors="ignore")
+    except (OSError, ValueError):
+        return ""
+
+
+# ==============================================================================
+# AUTO REJOIN RUNNER (WIRED ENGINE + OPTIONAL TUI / HEADLESS)
+# ==============================================================================
+def run_auto_rejoin(
+    cfg: dict[str, object],
+    pkg_map: dict[str, dict[str, object]],
+    bypass: bool = False,
+    headless: bool = False,
+    force_kill_min: int | None = None,
+) -> None:
+    protect_termux_from_oom()
+    nice_val = int(cfg.get("nice_priority", 0) or 0)
+    if nice_val != 0:
+        try:
+            os.nice(max(-5, min(10, nice_val)))
+        except OSError:
+            pass
+
+    adapter = SystemAdapter()
+    pkg_map, rem_init, add_init = adapter.sync_packages_cached(cfg, pkg_map, allow_auto_add=True)
+    if not pkg_map:
+        adapter.close()
+        print(f"{C_RED}[✗] Không tìm thấy gói Roblox nào trên máy!{C_RESET}")
+        if not headless and getattr(sys.stdin, "isatty", lambda: False)():
+            input("Nhấn Enter để quay lại...")
+        return
+
+    if force_kill_min is None:
+        if headless or not getattr(sys.stdin, "isatty", lambda: False)():
+            force_kill_min = 0
+        else:
+            try:
+                raw_min = input(f"{C_WHITE}Nhập chu kỳ restart phòng ngừa (phút, 0 = tắt): {C_RESET}").strip()
+                force_kill_min = int(raw_min) if raw_min.isdigit() else 0
+            except (EOFError, KeyboardInterrupt, ValueError):
+                force_kill_min = 0
+
+    if cfg.get("auto_deploy_lua", True):
+        adapter.audit_autoexec_cached(sorted(pkg_map.keys()), force_rewrite=True)
+
+    notifier = DiscordWebhookNotifier(cfg, log_cb=lambda m: _LOGGER.info(m))
+    hwid_worker = HwidResetWorker(cfg, log_cb=lambda m: _LOGGER.info(m))
+    engine = RejoinEngine(
+        cfg=cfg,
+        pkg_map=pkg_map,
+        adapter=adapter,
+        bypass=bypass,
+        force_kill_min=force_kill_min,
+        notifier=notifier,
+        hwid_worker=hwid_worker,
+    )
+    notifier._log_cb = lambda m: engine.emit("WARN", m)
+    hwid_worker._log_cb = lambda m: engine.emit("INFO", m)
+
+    if rem_init:
+        engine.emit("INFO", f"Đã gỡ app không còn cài: {', '.join(rem_init)}")
+    if add_init:
+        engine.emit("INFO", f"Đã thêm app mới: {', '.join(add_init)}")
+    if cfg.get("auto_reset_hwid") and clean_discord_token(str(cfg.get("discord_token", ""))):
+        hwid_worker.request_reset("Initial Rejoin Start")
+
+    ui_on = (not headless) and bool(cfg.get("ui_enabled", True)) and getattr(sys.stdout, "isatty", lambda: False)()
+    tui = DashboardTUI(engine, refresh_sec=float(cfg.get("ui_refresh_seconds", 3.0))) if ui_on else None
+
+    stop_event = threading.Event()
+
+    def _sig_handler(_sig, _frame) -> None:
+        stop_event.set()
+
+    old_sigint = signal.signal(signal.SIGINT, _sig_handler)
+    old_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
+
+    old_term_attrs = None
+    if tui is not None:
+        tui.enter_alt_screen()
+        if termios is not None and tty is not None and getattr(sys.stdin, "isatty", lambda: False)():
+            try:
+                old_term_attrs = termios.tcgetattr(sys.stdin.fileno())
+                tty.setcbreak(sys.stdin.fileno())
+            except (OSError, termios.error):
+                old_term_attrs = None
+    else:
+        _LOGGER.info("Running in headless/quiet mode (UI render disabled = 0%% overhead).")
+
+    try:
+        while not stop_event.is_set():
+            sleep_sec = engine.step()
+            if tui is not None:
+                tui.render()
+                deadline = adapter.monotonic() + sleep_sec
+                while not stop_event.is_set():
+                    rem = deadline - adapter.monotonic()
+                    if rem <= 0:
+                        break
+                    ch = _poll_nonblocking_key(min(0.4, rem))
+                    if ch:
+                        if not tui.handle_key(ch):
+                            stop_event.set()
+                            break
+                        tui.render(force=True)
+                        if ch.lower() in ("r", "u", "p", "m"):
+                            break
+                    elif stop_event.is_set():
+                        break
+            else:
+                stop_event.wait(timeout=sleep_sec)
+    finally:
+        if old_term_attrs is not None and termios is not None:
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_term_attrs)
+            except (OSError, termios.error):
+                pass
+        if tui is not None:
+            tui.leave_alt_screen()
+        hwid_worker.stop()
+        notifier.stop()
+        adapter.close()
+        signal.signal(signal.SIGINT, old_sigint)
+        signal.signal(signal.SIGTERM, old_sigterm)
+        atomic_write_json(PACKAGES_PATH, pkg_map)
+        restore_tty_mode()
+        print(f"\n{C_YELLOW}[!] Đã dừng XUANTAM REJOIN v{APP_VERSION} an toàn.{C_RESET}")
+
+
+# ==============================================================================
+# MODERNIZED MENU & GROUPED CONFIGURATION (OPTIONS 1–15 PRESERVED)
+# ==============================================================================
+def print_header(cfg: dict[str, object], cpu_pct: float | None = None, ram_pct: float | None = None) -> None:
+    cols = get_term_cols()
+    if cols >= 68:
+        print(ASCII_BANNER)
+    else:
+        w_box = max(36, cols - 2)
+        title = f"XUANTAM REJOIN v{APP_VERSION}"
+        print(f"{C_BOLD}{C_SKY}╭{'─' * w_box}╮{C_RESET}")
+        print(f"{C_BOLD}{C_SKY}│{C_CYAN}{title:^{w_box}}{C_SKY}│{C_RESET}")
+        print(f"{C_BOLD}{C_SKY}╰{'─' * w_box}╯{C_RESET}")
+    def _yn(val: object) -> str:
+        return f"{C_MINT}ON{C_RESET}" if val else f"{C_ROSE}OFF{C_RESET}"
+    hwid_on = bool(cfg.get("auto_reset_hwid") and clean_discord_token(str(cfg.get("discord_token", ""))))
+    wh_on = bool(str(cfg.get("discord_webhook_url", "") or "").strip())
+    print(f"{C_SLATE}PS99 Place:{C_WHITE} {cfg.get('default_place_id', PS99_PLACE_ID)}{C_SLATE} | UI:{_yn(cfg.get('ui_enabled', True))} | Webhook:{_yn(wh_on)} | HWID:{_yn(hwid_on)}{C_RESET}")
+    print(f"{C_SLATE}ChgAcc:{_yn(cfg.get('change_accounts'))} | FaceID:{_yn(cfg.get('change_acc_face_id'))} | CaptchaLock:{_yn(cfg.get('change_acc_captcha_lock'))} | AutoBlock:{_yn(cfg.get('auto_block'))}{C_RESET}")
+    dev_model, dev_aid = get_device_hw_info()
+    print(f"{C_DIM}Thiết bị: {C_WHITE}{truncate_visible(dev_model, max(16, cols - 14))}{C_DIM} | ID: {C_WHITE}{dev_aid}{C_RESET}")
+    if cpu_pct is not None and ram_pct is not None:
+        print(f"{C_DIM}CPU: {C_WHITE}{cpu_pct:.2f}%{C_DIM} | RAM Tool: {C_WHITE}{ram_pct:.1f}%{C_RESET}")
+
+
+def print_menu(cfg: dict[str, object]) -> None:
+    clear_screen()
+    print_header(cfg)
+    cols = get_term_cols()
+    W1 = 4
+    W2 = max(36, min(50, cols - W1 - 3))
+    top = f"{C_SLATE}╭{'─' * W1}┬{'─' * W2}╮{C_RESET}"
+    mid = f"{C_SLATE}├{'─' * W1}┼{'─' * W2}┤{C_RESET}"
+    bot = f"{C_SLATE}╰{'─' * W1}┴{'─' * W2}╯{C_RESET}"
+
+    def sec(title: str) -> None:
+        print(f"{C_SLATE}│{C_RESET}{'':^{W1}}{C_SLATE}│{C_RESET} {C_DIM}{pad_visible(truncate_visible(title, W2 - 1), W2 - 1)}{C_RESET}{C_SLATE}│{C_RESET}")
+
+    def row(num: int, text: str, color: str = C_MINT) -> None:
+        t = pad_visible(truncate_visible(text, W2 - 1), W2 - 1)
+        print(f"{C_SLATE}│{C_RESET} {C_PURPLE}{num!s:<{W1 - 1}}{C_RESET}{C_SLATE}│{C_RESET} {color}{t}{C_RESET}{C_SLATE}│{C_RESET}")
+
+    print(f"{C_AMBER}XUANTAM Rejoin v{APP_VERSION} • Menu Điều Khiển{C_RESET}")
+    print(top)
+    sec("— Auto Rejoin (PS99 Ultra-Low) —")
+    row(1, "Start auto rejoin (TUI mới)")
+    row(2, "Start auto rejoin with bypass")
+    print(mid)
+    sec("— Server Setup (QT + VNG) —")
+    row(3, "Chọn package & gán link VIP/Place ID")
+    row(4, "Danh sách package đã chọn")
+    row(5, "Tự động chọn tất cả QT & VNG + link VIP")
+    print(mid)
+    sec("— Tabs —")
+    row(6, "Mở toàn bộ tab Roblox (giãn cách)")
+    print(mid)
+    sec("— Account / Cookie —")
+    row(7, "Đăng nhập bằng cookie")
+    row(8, "Đăng xuất Roblox")
+    row(9, "Fix cookie đăng nhập (sao chép tab)")
+    row(10, "Xuất cookie từ các package")
+    print(mid)
+    sec("— System —")
+    row(11, "Đặt Android ID")
+    row(12, "Tải / Cài APK từ GoFile hoặc Download")
+    print(mid)
+    row(13, "Cấu hình chi tiết (chia nhóm)", C_AMBER)
+    row(14, "Thoát", C_ROSE)
+    row(15, "Auto Reset HWID (Discord + Token)", C_CYAN)
+    print(bot)
+    print(f"{C_DIM}{truncate_visible('Mẹo: chạy nền siêu nhẹ bằng tham số --start --headless', cols - 1)}{C_RESET}")
+
+
+def option_select_packages_and_link(cfg: dict[str, object], pkg_map: dict[str, dict[str, object]]) -> dict[str, dict[str, object]]:
+    clear_screen()
+    print_header(cfg)
+    pkgs = get_installed_roblox_packages()
+    if not pkgs:
+        print(f"{C_RED}[✗] Không tìm thấy gói Roblox nào!{C_RESET}")
+        input("Press Enter to return...")
+        return pkg_map
+    print(f"\n{C_CYAN}Installed Roblox Packages (QT & VNG):{C_RESET}")
+    for i, p in enumerate(pkgs, 1):
+        uname, _ = extract_account_info(p)
+        ed_tag = f"{C_YELLOW}[VNG]{C_RESET}" if is_vng_package(p) else f"{C_CYAN}[QT]{C_RESET}"
+        print(f"  {C_PURPLE}[{i}]{C_RESET} {ed_tag} {C_WHITE}{p}{C_RESET} ({C_GREEN}{uname}{C_RESET})")
+    sel = input(f"\n{C_WHITE}Select package numbers (e.g. 1,2,3 or 'qt', 'vng', 'all'): {C_RESET}").strip().lower()
+    if sel == "qt":
+        chosen = [p for p in pkgs if not is_vng_package(p)]
+    elif sel == "vng":
+        chosen = [p for p in pkgs if is_vng_package(p)]
+    elif sel in ("all", ""):
+        chosen = pkgs
+    else:
+        chosen = [
+            pkgs[int(tok.strip()) - 1]
+            for tok in sel.split(",")
+            if tok.strip().isdigit() and 1 <= int(tok.strip()) <= len(pkgs)
+        ]
+    if not chosen:
+        print(f"{C_RED}[✗] Lựa chọn không hợp lệ.{C_RESET}")
+        input("Press Enter to return...")
+        return pkg_map
+    default_pid = str(cfg.get("default_place_id", PS99_PLACE_ID))
+    raw_link = input(
+        f"{C_WHITE}Nhập VIP Server link hoặc Place ID [Enter = PS99 ({default_pid})]: {C_RESET}"
+    ).strip()
+    has_qt = any(not is_vng_package(p) for p in chosen)
+    has_vng = any(is_vng_package(p) for p in chosen)
+    if has_qt:
+        _, qt_uri, qt_label = parse_server_target(raw_link, default_pid, is_vng=False)
+        cfg["active_launch_uri"] = qt_uri
+        cfg["active_label"] = qt_label
+    if has_vng:
+        _, vng_uri, vng_label = parse_server_target(raw_link, default_pid, is_vng=True)
+        cfg["active_vng_launch_uri"] = vng_uri
+        cfg["active_vng_label"] = vng_label
+    atomic_write_json(CONFIG_PATH, cfg)
+    live_set = set(pkgs)
+    new_map = {p: info for p, info in pkg_map.items() if p in live_set}
+    for p in chosen:
+        uname, uid = extract_account_info(p)
+        vng = is_vng_package(p)
+        p_place, p_uri, p_label = parse_server_target(raw_link, default_pid, is_vng=vng)
+        new_map[p] = {
+            "package": p,
+            "edition": "VNG" if vng else "QT",
+            "username": uname,
+            "user_id": uid,
+            "place_id": p_place,
+            "launch_uri": p_uri,
+            "label": p_label,
+        }
+    atomic_write_json(PACKAGES_PATH, new_map)
+    sample_lbl = parse_server_target(raw_link, default_pid, is_vng=(has_vng and not has_qt))[2]
+    print(f"{C_GREEN}[✓] Đã lưu {len(chosen)} package -> {sample_lbl}{C_RESET}")
+    input("Press Enter to return...")
+    return new_map
+
+
+def option_list_selected(cfg: dict[str, object], pkg_map: dict[str, dict[str, object]]) -> None:
+    clear_screen()
+    print_header(cfg)
+    pkg_map, removed, _ = sync_package_map(cfg, pkg_map, allow_auto_add=False)
+    if removed:
+        print(f"{C_YELLOW}[Sync] Đã gỡ package không còn cài: {', '.join(removed)}{C_RESET}")
+    print(f"\n{C_YELLOW}Selected Packages ({len(pkg_map)}):{C_RESET}")
+    if not pkg_map:
+        print(f"{C_DIM}  (Chưa cấu hình. Dùng mục 3 hoặc 5){C_RESET}")
+    else:
+        for i, (p, info) in enumerate(sorted(pkg_map.items()), 1):
+            ck = read_cookie_from_package(p)
+            ck_stat = f"{C_GREEN}Cookie OK{C_RESET}" if ck else f"{C_RED}No Cookie{C_RESET}"
+            ed = info.get("edition") or ("VNG" if is_vng_package(p) else "QT")
+            ed_tag = f"{C_YELLOW}[VNG]{C_RESET}" if ed == "VNG" else f"{C_CYAN}[QT]{C_RESET}"
+            print(f"  {C_PURPLE}[{i}]{C_RESET} {ed_tag} {C_CYAN}{p}{C_RESET} | User: {C_GREEN}{info.get('username','Unknown')}{C_RESET} | {C_WHITE}{info.get('label','Pet Sim 99')}{C_RESET} | {ck_stat}")
+    input("\nPress Enter to return...")
+
+
+def option_auto_select_all(cfg: dict[str, object]) -> dict[str, dict[str, object]]:
+    clear_screen()
+    print_header(cfg)
+    pkgs = get_installed_roblox_packages()
+    if not pkgs:
+        print(f"{C_RED}[✗] Không tìm thấy gói Roblox nào!{C_RESET}")
+        input("Press Enter to return...")
+        return {}
+    qt_pkgs = [p for p in pkgs if not is_vng_package(p)]
+    vng_pkgs = [p for p in pkgs if is_vng_package(p)]
+    default_pid = str(cfg.get("default_place_id", PS99_PLACE_ID))
+    print(f"\n{C_CYAN}Phát hiện: {len(qt_pkgs)} tab QT | {len(vng_pkgs)} tab VNG{C_RESET}")
+    raw_qt = input(f"{C_WHITE}Link VIP/Place ID cho QT/ALL [Enter = PS99 ({default_pid})]: {C_RESET}").strip()
+    raw_vng = raw_qt
+    if vng_pkgs:
+        vng_in = input(f"{C_WHITE}Link VIP riêng cho VNG ({len(vng_pkgs)} tab) [Enter = dùng chung]: {C_RESET}").strip()
+        if vng_in:
+            raw_vng = vng_in
+    qt_place, qt_uri, qt_label = parse_server_target(raw_qt, default_pid, is_vng=False)
+    vng_place, vng_uri, vng_label = parse_server_target(raw_vng, default_pid, is_vng=True)
+    cfg["active_launch_uri"] = qt_uri
+    cfg["active_label"] = qt_label
+    cfg["active_vng_launch_uri"] = vng_uri
+    cfg["active_vng_label"] = vng_label
+    atomic_write_json(CONFIG_PATH, cfg)
+    new_map: dict[str, dict[str, object]] = {}
+    for p in pkgs:
+        uname, uid = extract_account_info(p)
+        vng = is_vng_package(p)
+        new_map[p] = {
+            "package": p,
+            "edition": "VNG" if vng else "QT",
+            "username": uname,
+            "user_id": uid,
+            "place_id": vng_place if vng else qt_place,
+            "launch_uri": vng_uri if vng else qt_uri,
+            "label": vng_label if vng else qt_label,
+        }
+    atomic_write_json(PACKAGES_PATH, new_map)
+    if qt_pkgs:
+        print(f"{C_GREEN}[✓] QT ({len(qt_pkgs)} tab) -> {qt_label}{C_RESET}")
+    if vng_pkgs:
+        print(f"{C_GREEN}[✓] VNG ({len(vng_pkgs)} tab) -> {vng_label}{C_RESET}")
+    input("Press Enter to return...")
+    return new_map
+
+
+def option_open_all_tabs(cfg: dict[str, object], pkg_map: dict[str, dict[str, object]]) -> None:
+    clear_screen()
+    print_header(cfg)
+    pkg_map, _, _ = sync_package_map(cfg, pkg_map, allow_auto_add=True)
+    pkgs = sorted(pkg_map.keys()) if pkg_map else get_installed_roblox_packages()
+    if not pkgs:
+        print(f"{C_RED}[✗] Không tìm thấy gói Roblox nào!{C_RESET}")
+        input("Press Enter to return...")
+        return
+    if cfg.get("auto_deploy_lua", True):
+        d_cnt, rep, ok = verify_and_repair_autoexecute(pkgs, force_rewrite=True)
+        print(f"{C_CYAN}[Autoexec] Imported {rep + ok} Lua file(s) into {d_cnt} folder(s).{C_RESET}")
+    delay = max(5, int(cfg.get("launch_stagger_seconds", cfg.get("stagger_delay_sec", 35))))
+    default_pid = str(cfg.get("default_place_id", PS99_PLACE_ID))
+    print(f"\n{C_CYAN}Mở {len(pkgs)} tab với giãn cách {delay}s...{C_RESET}")
+    shell = PersistentShell()
+    try:
+        for i, p in enumerate(pkgs, 1):
+            relieve_system_memory()
+            uri = str(pkg_map.get(p, {}).get("launch_uri", f"roblox://placeId={default_pid}"))
+            print(f"  [{i}/{len(pkgs)}] Opening {C_GREEN}{p}{C_RESET} -> {uri}")
+            ok = launch_roblox_package(
+                p, uri, bypass=False,
+                change_face_id=bool(cfg.get("change_acc_face_id", False)),
+                noka_auth_wait=float(cfg.get("noka_auth_wait_sec", 4)),
+                shell=shell,
+            )
+            if not ok:
+                print(f"  {C_RED}[!] {p} mở thất bại - bỏ qua.{C_RESET}")
+                continue
+            if i < len(pkgs):
+                time.sleep(delay)
+    finally:
+        shell.close()
+    print(f"{C_GREEN}[✓] Đã mở toàn bộ tab Roblox.{C_RESET}")
+    input("Press Enter to return...")
+
+
+def option_login_cookie(cfg: dict[str, object]) -> None:
+    clear_screen()
+    print_header(cfg)
+    pkgs = get_installed_roblox_packages()
+    if not pkgs:
+        print(f"{C_RED}[✗] Không tìm thấy gói Roblox nào!{C_RESET}")
+        input("Press Enter to return...")
+        return
+    for i, p in enumerate(pkgs, 1):
+        print(f"  {C_PURPLE}[{i}]{C_RESET} {p}")
+    print(f"  {C_PURPLE}[B]{C_RESET} Bulk import from {COOKIES_POOL_PATH}")
+    choice = input(f"\n{C_WHITE}Chọn số package hoặc 'B': {C_RESET}").strip().upper()
+    if choice == "B":
+        if not os.path.exists(COOKIES_POOL_PATH):
+            print(f"{C_RED}[✗] Không thấy file: {COOKIES_POOL_PATH}{C_RESET}")
+            input("Press Enter to return...")
+            return
+        with open(COOKIES_POOL_PATH, "r", encoding="utf-8", errors="ignore") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+        for p, ck in zip(pkgs, lines, strict=False):
+            if "_|WARNING:" in ck:
+                ck = ck[ck.index("_|WARNING:") :]
+            ok, msg = inject_cookie_to_package(p, ck)
+            print(f"  {p}: {C_GREEN if ok else C_RED}{msg}{C_RESET}")
+    elif choice.isdigit() and 1 <= int(choice) <= len(pkgs):
+        target_pkg = pkgs[int(choice) - 1]
+        ck = input(f"{C_WHITE}Dán .ROBLOSECURITY cookie: {C_RESET}").strip()
+        if "_|WARNING:" in ck:
+            ck = ck[ck.index("_|WARNING:") :]
+        ok, msg = inject_cookie_to_package(target_pkg, ck)
+        print(f"  {target_pkg}: {C_GREEN if ok else C_RED}{msg}{C_RESET}")
+    else:
+        print(f"{C_RED}[✗] Lựa chọn không hợp lệ.{C_RESET}")
+    input("Press Enter to return...")
+
+
+def option_logout_roblox(cfg: dict[str, object]) -> None:
+    clear_screen()
+    print_header(cfg)
+    pkgs = get_installed_roblox_packages()
+    for i, p in enumerate(pkgs, 1):
+        print(f"  {C_PURPLE}[{i}]{C_RESET} {p}")
+    sel = input(f"\n{C_WHITE}Chọn số package để logout (vd 1,2 hoặc 'all'): {C_RESET}").strip().lower()
+    targets = pkgs if sel == "all" else [
+        pkgs[int(x) - 1] for x in sel.split(",") if x.strip().isdigit() and 1 <= int(x.strip()) <= len(pkgs)
+    ]
+    for p in targets:
+        force_stop_package(p)
+        for rel in ("app_webview/Default/Cookies", "app_webview/Default/Cookies-journal", "app_webview/Default/Local Storage"):
+            fp = f"{get_pkg_data_dir(p)}/{rel}"
+            try:
+                if os.path.isdir(fp):
+                    shutil.rmtree(fp, ignore_errors=True)
+                elif os.path.exists(fp):
+                    os.remove(fp)
+            except OSError:
+                pass
+        print(f"  {C_GREEN}[✓] Đã logout {p}{C_RESET}")
+    input("Press Enter to return...")
+
+
+def option_fix_login_cookie(cfg: dict[str, object]) -> None:
+    clear_screen()
+    print_header(cfg)
+    pkgs = get_installed_roblox_packages()
+    if len(pkgs) < 2:
+        print(f"{C_YELLOW}[!] Cần ít nhất 2 package để sao chép cookie.{C_RESET}")
+        input("Press Enter to return...")
+        return
+    for i, p in enumerate(pkgs, 1):
+        uname, _ = extract_account_info(p)
+        print(f"  {C_PURPLE}[{i}]{C_RESET} {p} ({uname})")
+    src_i = input(f"\n{C_WHITE}Package nguồn (đã đăng nhập): {C_RESET}").strip()
+    dst_s = input(f"{C_WHITE}Package đích (vd 2,3 hoặc 'all'): {C_RESET}").strip().lower()
+    if not (src_i.isdigit() and 1 <= int(src_i) <= len(pkgs)):
+        print(f"{C_RED}[✗] Nguồn không hợp lệ.{C_RESET}")
+        input("Press Enter to return...")
+        return
+    src_pkg = pkgs[int(src_i) - 1]
+    targets = [p for p in pkgs if p != src_pkg] if dst_s == "all" else [
+        pkgs[int(x) - 1]
+        for x in dst_s.split(",")
+        if x.strip().isdigit() and 1 <= int(x.strip()) <= len(pkgs) and pkgs[int(x.strip()) - 1] != src_pkg
+    ]
+    src_db = f"{get_pkg_data_dir(src_pkg)}/app_webview/Default/Cookies"
+    if not os.path.exists(src_db):
+        print(f"{C_RED}[✗] Package nguồn không có file Cookies!{C_RESET}")
+        input("Press Enter to return...")
+        return
+    for dst_pkg in targets:
+        force_stop_package(dst_pkg)
+        dst_dir = f"{get_pkg_data_dir(dst_pkg)}/app_webview/Default"
+        os.makedirs(dst_dir, exist_ok=True)
+        dst_db = os.path.join(dst_dir, "Cookies")
+        shutil.copy2(src_db, dst_db)
+        fix_pkg_permissions(dst_pkg, dst_db)
+        print(f"  {C_GREEN}[✓] Đã sao chép cookie -> {dst_pkg}{C_RESET}")
+    input("Press Enter to return...")
+
+
+def option_export_cookies(cfg: dict[str, object]) -> None:
+    clear_screen()
+    print_header(cfg)
+    pkgs = get_installed_roblox_packages()
+    out_file = os.path.join(BASE_DIR, "exported_cookies.txt")
+    exported: list[str] = []
+    for p in pkgs:
+        ck = read_cookie_from_package(p)
+        uname, _ = extract_account_info(p)
+        if ck:
+            exported.append(f"{p}|{uname}|{ck}")
+            print(f"  {C_GREEN}[✓] {p} ({uname}){C_RESET}")
+        else:
+            print(f"  {C_DIM}[-] {p} (no cookie){C_RESET}")
+    atomic_write_text(out_file, "\n".join(exported))
+    print(f"\n{C_CYAN}Đã lưu {len(exported)} cookie vào: {out_file}{C_RESET}")
+    input("Press Enter to return...")
+
+
+def option_set_android_id(cfg: dict[str, object]) -> None:
+    clear_screen()
+    print_header(cfg)
+    _, cur_id, _ = run_cmd(["settings", "get", "secure", "android_id"], timeout=5)
+    print(f"\n{C_CYAN}Android ID hiện tại: {C_WHITE}{cur_id}{C_RESET}")
+    val = input(f"{C_WHITE}Nhập Android ID 16 hex [Enter = ngẫu nhiên]: {C_RESET}").strip()
+    if not val:
+        val = "".join(random.choices("0123456789abcdef", k=16))
+    rc, _, err = run_cmd(["settings", "put", "secure", "android_id", val], timeout=5)
+    if rc == 0:
+        invalidate_hw_cache()
+        print(f"{C_GREEN}[✓] Đã cập nhật Android ID: {val}{C_RESET}")
+    else:
+        print(f"{C_RED}[✗] Lỗi: {err}{C_RESET}")
+    input("Press Enter to return...")
+
+
+def option_download_apk(cfg: dict[str, object]) -> None:
+    clear_screen()
+    print_header(cfg)
+    print(f"\n{C_CYAN}Tải / Cài đặt APK{C_RESET}")
+    dl_dir = "/storage/emulated/0/Download"
+    apks = glob.glob(os.path.join(dl_dir, "*.apk")) if os.path.isdir(dl_dir) else []
+    if apks:
+        for i, a in enumerate(apks, 1):
+            print(f"  [{i}] {os.path.basename(a)}")
+    choice = input(f"\n{C_WHITE}Nhập số APK, 'all', hoặc dán URL: {C_RESET}").strip()
+    if choice.lower() == "all" and apks:
+        for a in apks:
+            rc, out, err = run_cmd(["pm", "install", "-r", a], timeout=120)
+            print(f"  {C_GREEN if rc == 0 else C_RED}{out or err}{C_RESET}")
+    elif choice.isdigit() and 1 <= int(choice) <= len(apks):
+        a = apks[int(choice) - 1]
+        rc, out, err = run_cmd(["pm", "install", "-r", a], timeout=120)
+        print(f"  {C_GREEN if rc == 0 else C_RED}{out or err}{C_RESET}")
+    elif choice.startswith(("http://", "https://")):
+        dest = os.path.join(BASE_DIR, "roblox_clone.apk")
+        print(f"  Đang tải về {dest}...")
+        try:
+            if HAS_WORKING_SSL:
+                req = urllib.request.Request(choice, headers={"User-Agent": DISCORD_USER_AGENT})
+                with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as out_f:
+                    shutil.copyfileobj(resp, out_f, length=65536)
+            else:
+                curl_bin = "/data/data/com.termux/files/usr/bin/curl" if os.path.isfile("/data/data/com.termux/files/usr/bin/curl") else "curl"
+                rc_d, _, err_d = run_cmd([curl_bin, "-fL", choice, "-o", dest], timeout=180)
+                if rc_d != 0:
+                    raise RuntimeError(err_d or "curl download failed")
+            rc, out, err = run_cmd(["pm", "install", "-r", dest], timeout=120)
+            print(f"  {C_GREEN if rc == 0 else C_RED}{out or err}{C_RESET}")
+        except (OSError, urllib.error.URLError, RuntimeError) as e:
+            print(f"  {C_RED}[✗] Lỗi: {e}{C_RESET}")
+    input("Press Enter to return...")
+
+
+def _validate_cfg_value(key: str, typ: type, raw: str) -> tuple[bool, object, str]:
+    try:
+        if typ is int:
+            val = int(raw)
+            if val < 0:
+                return False, None, "Giá trị phải >= 0"
+            return True, val, ""
+        if typ is float:
+            val_f = float(raw)
+            if val_f < 0 or (key.endswith("threshold") and val_f > 100):
+                return False, None, "Giá trị ngoài biên hợp lệ"
+            return True, val_f, ""
+        return True, raw, ""
+    except ValueError:
+        return False, None, f"Cần nhập kiểu {typ.__name__}"
+
+
+def option_configuration(cfg: dict[str, object]) -> dict[str, object]:
+    groups = [
+        ("Cơ bản", [
+            ("default_place_id", "Place ID mặc định (PS99)", str),
+            ("ui_enabled", "Bật giao diện TUI", bool),
+            ("ui_refresh_seconds", "Nhịp làm mới TUI (giây)", int),
+            ("mask_usernames", "Che tên tài khoản (***name)", bool),
+            ("auto_deploy_lua", "Tự cài Lua Headless + Bridge", bool),
+            ("auto_sync_packages", "Tự đồng bộ app cài/gỡ", bool),
+            ("log_level", "Mức log file (INFO/WARN/ERROR)", str),
+        ]),
+        ("Hàng đợi & RAM", [
+            ("max_concurrent_launches", "Số tab mở đồng thời tối đa", int),
+            ("launch_stagger_seconds", "Giãn cách mở giữa 2 tab (giây)", int),
+            ("stagger_delay_sec", "Stagger legacy v4.4 (giây)", int),
+            ("min_free_ram_mb", "RAM trống tối thiểu trước mở (MB)", int),
+            ("ram_pause_threshold", "Ngưỡng RAM tạm dừng mở (%)", float),
+            ("ram_kill_threshold", "Ngưỡng RAM xả page cache (%)", float),
+            ("idle_loop_interval_sec", "Nhịp ngủ khi tất cả khỏe (giây)", int),
+            ("active_loop_interval_sec", "Nhịp quét khi đang mở/lỗi (giây)", int),
+            ("auto_clear_cache_on_crash", "Xóa cache GPU tạm khi crash lặp", bool),
+        ]),
+        ("Chống lỗi PS99", [
+            ("post_launch_grace_period", "Grace sau khi launch (giây)", int),
+            ("loading_timeout_sec", "Timeout màn Loading (giây)", int),
+            ("teleport_timeout_sec", "Timeout đổi sub-place PS99 (giây)", int),
+            ("confirm_strikes", "Số lần xác nhận lỗi ngầm (strikes)", int),
+            ("heartbeat_timeout_sec", "Timeout bridge HB (giây)", int),
+            ("base_backoff_sec", "Backoff cơ bản (giây)", int),
+            ("max_backoff_sec", "Backoff trần tối đa (giây)", int),
+            ("stable_uptime_reset_seconds", "Thời gian khỏe reset retry (giây)", int),
+            ("max_consecutive_failures", "Lỗi liên tiếp -> cách ly", int),
+            ("cooldown_267_sec", "Cooldown lỗi 267 (giây)", int),
+            ("cooldown_268_sec", "Cooldown lỗi 268 (giây)", int),
+            ("cooldown_273_264_sec", "Cooldown lỗi 273/264 (giây)", int),
+            ("cooldown_524_sec", "Cooldown lỗi VIP 524 (giây)", int),
+            ("fallback_public_on_524", "Tự chuyển Public khi VIP 524", bool),
+            ("farm_heartbeat_enabled", "Bật companion farm heartbeat", bool),
+            ("enable_native_log_tail", "Bật đọc log Roblox tăng dần", bool),
+            ("enable_dumpsys_verify", "Bật xác minh dumpsys khi nghi lỗi", bool),
+        ]),
+        ("Discord & Bảo vệ", [
+            ("discord_webhook_url", "URL Discord Webhook cảnh báo", str),
+            ("discord_report_interval_sec", "Chu kỳ báo cáo Discord (giây)", int),
+            ("auto_reset_hwid", "Auto Reset HWID (Mục 15)", bool),
+            ("hwid_reset_cooldown_sec", "Cooldown Reset HWID (giây)", int),
+            ("change_accounts", "Đổi acc khi lỗi 267/273", bool),
+            ("change_accounts_custom", "Dùng custom_accounts.txt", bool),
+            ("change_acc_face_id", "Đổi Android ID khi mở", bool),
+            ("change_acc_captcha_lock", "Khóa captcha đổi acc", bool),
+            ("auto_block", "Auto block tài khoản", bool),
+        ]),
+    ]
+
+    flat: list[tuple[str, str, type]] = []
+    while True:
+        clear_screen()
+        print_header(cfg)
+        print(f"\n{C_AMBER}⚙ Cấu hình v{APP_VERSION} (chia nhóm){C_RESET}")
+        flat.clear()
+        for gname, gitems in groups:
+            print(f"{C_CYAN}  ── {gname} ──{C_RESET}")
+            for k, label, typ in gitems:
+                flat.append((k, label, typ))
+                idx = len(flat)
+                val_disp = mask_token(str(cfg.get(k, ""))) if k == "discord_webhook_url" and cfg.get(k) else cfg.get(k)
+                print(f"  {C_PURPLE}[{idx:2d}]{C_RESET} {label:<36}: {C_WHITE}{val_disp}{C_RESET}")
+        print(f"  {C_PURPLE}[ 0]{C_RESET} Quay lại Menu")
+        sel = input(f"\n{C_WHITE}Chọn mục cần sửa: {C_RESET}").strip()
+        if sel in ("0", ""):
+            break
+        if sel.isdigit() and 1 <= int(sel) <= len(flat):
+            key, label, typ = flat[int(sel) - 1]
+            if typ is bool:
+                cfg[key] = not bool(cfg.get(key))
+                atomic_write_json(CONFIG_PATH, cfg)
+            else:
+                raw_val = input(f"Nhập giá trị mới cho {label}: ").strip()
+                if raw_val or key == "discord_webhook_url":
+                    ok, parsed, err_msg = _validate_cfg_value(key, typ, raw_val)
+                    if ok:
+                        cfg[key] = parsed
+                        if key == "launch_stagger_seconds":
+                            cfg["stagger_delay_sec"] = parsed
+                        elif key == "stagger_delay_sec":
+                            cfg["launch_stagger_seconds"] = parsed
+                        atomic_write_json(CONFIG_PATH, cfg)
+                    else:
+                        print(f"{C_RED}[✗] {err_msg}{C_RESET}")
+                        time.sleep(1.0)
+    return cfg
+
+
+def option_auto_reset_hwid(cfg: dict[str, object]) -> dict[str, object]:
+    while True:
+        clear_screen()
+        print_header(cfg)
+        tok = clean_discord_token(str(cfg.get("discord_token", "")))
+        url = str(cfg.get("discord_hwid_url", DEFAULT_DISCORD_HWID_URL))
+        enabled = bool(cfg.get("auto_reset_hwid"))
+        cd = int(cfg.get("hwid_reset_cooldown_sec", 60))
+        print(f"\n{C_CYAN}Auto Reset HWID (Discord Luarmor Panel){C_RESET}")
+        print(f"  Auto Reset on Rejoin & Crash : {C_GREEN if enabled else C_RED}{'ENABLED' if enabled else 'DISABLED'}{C_RESET}")
+        print(f"  Discord Account Token        : {C_WHITE}{mask_token(tok)}{C_RESET}")
+        print(f"  Target Message Link          : {C_YELLOW}{url}{C_RESET}")
+        print(f"  Reset Cooldown (sec)         : {C_WHITE}{cd}s{C_RESET}\n")
+        print(f"  {C_PURPLE}[1]{C_RESET} Nhập / Đổi Discord Token")
+        print(f"  {C_PURPLE}[2]{C_RESET} Bật / Tắt Auto Reset HWID ({'ON' if enabled else 'OFF'})")
+        print(f"  {C_PURPLE}[3]{C_RESET} Đổi link tin nhắn Discord [Enter = mặc định]")
+        print(f"  {C_PURPLE}[4]{C_RESET} Test bấm nút Reset HWID ngay")
+        print(f"  {C_PURPLE}[5]{C_RESET} Xóa Discord Token")
+        print(f"  {C_PURPLE}[0]{C_RESET} Quay lại Menu chính")
+        sel = input(f"\n{C_WHITE}Chọn mục (0-5): {C_RESET}").strip()
+        if sel in ("0", ""):
+            break
+        if sel == "1":
+            cleaned = clean_discord_token(input(f"{C_WHITE}Nhập Discord Token: {C_RESET}").strip())
+            if not cleaned:
+                print(f"{C_RED}[✗] Token trống!{C_RESET}")
+                input("Press Enter...")
+                continue
+            ok, info = validate_discord_token(cleaned)
+            cfg["discord_token"] = cleaned
+            if ok:
+                cfg["auto_reset_hwid"] = True
+                atomic_write_json(CONFIG_PATH, cfg)
+                print(f"{C_GREEN}[✓] Token hợp lệ: {info} -> Đã BẬT!{C_RESET}")
+            else:
+                atomic_write_json(CONFIG_PATH, cfg)
+                print(f"{C_RED}[✗] Token lỗi ({info}).{C_RESET}")
+            input("Press Enter...")
+        elif sel == "2":
+            if not enabled and not tok:
+                print(f"{C_YELLOW}[!] Nhập Token ở mục [1] trước.{C_RESET}")
+                input("Press Enter...")
+                continue
+            cfg["auto_reset_hwid"] = not enabled
+            atomic_write_json(CONFIG_PATH, cfg)
+            time.sleep(0.5)
+        elif sel == "3":
+            new_url = input(f"{C_WHITE}Dán link Discord [Enter = mặc định]: {C_RESET}").strip() or DEFAULT_DISCORD_HWID_URL
+            g_id, c_id, m_id = parse_discord_message_url(new_url)
+            if not c_id or not m_id:
+                print(f"{C_RED}[✗] Link không hợp lệ!{C_RESET}")
+            else:
+                cfg["discord_hwid_url"] = new_url
+                atomic_write_json(CONFIG_PATH, cfg)
+                print(f"{C_GREEN}[✓] Đã lưu (Guild={g_id}, Channel={c_id}, Msg={m_id}){C_RESET}")
+            input("Press Enter...")
+        elif sel == "4":
+            if not tok:
+                print(f"{C_RED}[✗] Chưa nhập Token!{C_RESET}")
+                input("Press Enter...")
+                continue
+            ok, msg = trigger_discord_hwid_reset(tok, url)
+            print(f"{C_GREEN if ok else C_RED}[{'✓' if ok else '✗'}] {msg}{C_RESET}")
+            input("Press Enter...")
+        elif sel == "5":
+            cfg["discord_token"] = ""
+            cfg["auto_reset_hwid"] = False
+            atomic_write_json(CONFIG_PATH, cfg)
+            print(f"{C_YELLOW}[✓] Đã xóa token.{C_RESET}")
+            time.sleep(0.5)
+    return cfg
+
+
+# ==============================================================================
+# CLI ENTRYPOINT & MAIN LOOP
+# ==============================================================================
+def _background_boot_tasks(cfg: dict[str, object], initial_pkgs: list[str]) -> None:
+    try:
+        if is_root():
+            protect_termux_from_oom()
+        if cfg.get("auto_deploy_lua", True):
+            verify_and_repair_autoexecute(initial_pkgs, force_rewrite=False)
+    except OSError as exc:
+        _LOGGER.debug("boot task error: %s", exc)
+
+
+def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="xuantam_rejoin",
+        description=f"XUANTAM REJOIN v{APP_VERSION} - PS99 Ultra-Low Footprint Auto-Rejoin",
+    )
+    parser.add_argument("--start", action="store_true", help="Chạy thẳng engine auto-rejoin")
+    parser.add_argument("--bypass", action="store_true", help="Bật chế độ bypass cache khi mở")
+    parser.add_argument("--headless", action="store_true", help="Chạy nền không vẽ TUI (0%% UI CPU)")
+    parser.add_argument("--quiet", action="store_true", help="Đồng nghĩa --headless")
+    parser.add_argument("--force-kill-min", type=int, default=None, help="Restart phòng ngừa mỗi N phút (0 = tắt)")
+    parser.add_argument("--config", type=str, default=None, help="Đường dẫn file config.json tùy chọn")
+    parser.add_argument("--log-level", type=str, default=None, help="Mức log: DEBUG, INFO, WARN, ERROR")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    global CONFIG_PATH
+    args = parse_cli_args(argv)
+    if args.config:
+        CONFIG_PATH = os.path.abspath(args.config)
+
+    install_tty_guard()
+    ensure_system_path()
+    ensure_dirs(BASE_DIR)
+
+    cfg, cfg_status = load_config_with_status(CONFIG_PATH, fallback=DEFAULT_CONFIG)
+    effective_log_level = args.log_level.upper() if args.log_level else str(cfg.get("log_level", "INFO"))
+    setup_rotating_logger(
+        LOGS_DIR,
+        level=effective_log_level,
+        max_bytes=int(cfg.get("log_max_bytes", 2097152)),
+        backup_count=int(cfg.get("log_backup_count", 3)),
+    )
+    if cfg_status == "error":
+        _LOGGER.warning("Config %s bị lỗi JSON/IO; giữ nguyên file gốc (không ghi đè), chạy bằng mặc định.", CONFIG_PATH)
+    elif cfg_status in ("missing", "upgraded"):
+        atomic_write_json(CONFIG_PATH, cfg)
+    pkg_map_raw = load_json(PACKAGES_PATH, {})
+    pkg_map: dict[str, dict[str, object]] = pkg_map_raw if isinstance(pkg_map_raw, dict) else {}
+
+    headless_mode = bool(args.headless or args.quiet or not cfg.get("ui_enabled", True))
+    if args.start or args.headless or args.quiet:
+        run_auto_rejoin(
+            cfg,
+            pkg_map,
+            bypass=bool(args.bypass),
+            headless=headless_mode,
+            force_kill_min=args.force_kill_min,
+        )
+        return
+
+    sys.stdout.write(f"{C_CYAN}[*] Loading XUANTAM REJOIN v{APP_VERSION}...{C_RESET}\n")
+    sys.stdout.flush()
+    if not is_root():
+        print(f"{C_YELLOW}[!] Đang chạy không có root (su). Chạy bằng 'su -c' để đủ quyền.{C_RESET}")
+        time.sleep(0.5)
+
+    threading.Thread(
+        target=_background_boot_tasks,
+        args=(cfg, list(pkg_map.keys())),
+        name="xt-boot",
+        daemon=True,
+    ).start()
+
+    while True:
+        try:
+            print_menu(cfg)
+            restore_tty_mode()
+            choice = input(f"{C_WHITE}Nhập lựa chọn: {C_RESET}").strip()
+        except (EOFError, KeyboardInterrupt):
+            restore_tty_mode()
+            print(f"\n{C_GREEN}Đã thoát XUANTAM REJOIN v{APP_VERSION}.{C_RESET}")
+            break
+        if choice == "1":
+            run_auto_rejoin(cfg, pkg_map, bypass=False, headless=not cfg.get("ui_enabled", True))
+        elif choice == "2":
+            run_auto_rejoin(cfg, pkg_map, bypass=True, headless=not cfg.get("ui_enabled", True))
+        elif choice == "3":
+            pkg_map = option_select_packages_and_link(cfg, pkg_map)
+        elif choice == "4":
+            option_list_selected(cfg, pkg_map)
+        elif choice == "5":
+            pkg_map = option_auto_select_all(cfg)
+        elif choice == "6":
+            option_open_all_tabs(cfg, pkg_map)
+        elif choice == "7":
+            option_login_cookie(cfg)
+        elif choice == "8":
+            option_logout_roblox(cfg)
+        elif choice == "9":
+            option_fix_login_cookie(cfg)
+        elif choice == "10":
+            option_export_cookies(cfg)
+        elif choice == "11":
+            option_set_android_id(cfg)
+        elif choice == "12":
+            option_download_apk(cfg)
+        elif choice == "13":
+            cfg = option_configuration(cfg)
+        elif choice == "14":
+            print(f"{C_GREEN}Đã thoát XUANTAM REJOIN v{APP_VERSION}.{C_RESET}")
+            break
+        elif choice == "15":
+            cfg = option_auto_reset_hwid(cfg)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        restore_tty_mode()
+    except Exception:  # noqa: BLE001
+        restore_tty_mode()
+        traceback.print_exc()
