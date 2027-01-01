@@ -306,7 +306,7 @@ ASCII_BANNER = f"""{C_BOLD}{C_SKY}
 # EMBEDDED LUA AUTOEXECUTE SUITE (OPTIMIZED & ZERO-LEAK v5.3)
 # ==============================================================================
 _LUA_HEADLESS_RAM_TEMPLATE = r"""--!optimize 2
--- Managed by XUANTAM REJOIN v5.3: Peak Multi-Tab Headless (Zero-Leak + __IDLE_FPS_CAP__ FPS Idle)
+-- Managed by XUANTAM REJOIN v5.3: Deep-Strip Multi-Tab Headless (Zero-Leak + __IDLE_FPS_CAP__ FPS Idle)
 local HEADLESS_CFG_SIG = "__HEADLESS_CFG_SIG__"
 local gEnv = (type(getgenv) == "function" and getgenv()) or nil
 if gEnv and gEnv.__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and gEnv.__XUANTAM_HEADLESS_ACTIVE then return end
@@ -1137,10 +1137,11 @@ taskSpawn(function()
         scanSignal(RunService.Stepped, true)
     end
 
-    -- 4. Disable CoreGui / Chat / Audio / Sky / MaterialService excess (keeps RobloxPromptGui/RobloxGui/TopBarApp)
+    -- 4. Deep-strip GUI/CoreGui/Chat/Audio/Sky/MaterialService + O(1) 3D/Prefab Stripper
     local PROTECTED_GUI_KEYWORDS = {
         "xuantam", "eblans", "luarmor", "delta", "fluent", "rayfield",
-        "orion", "hub", "kaitun", "dashboard", "windui", "linoria", "maclib",
+        "orion", "windui", "linoria", "maclib", "kaitun", "dashboard",
+        "hub", "redz", "hoho", "banana", "speedhub",
     }
     local function isProtectedGui(sg)
         if not sg then return true end
@@ -1152,11 +1153,556 @@ taskSpawn(function()
         for _, kw in ipairs(PROTECTED_GUI_KEYWORDS) do
             if low:find(kw, 1, true) ~= nil then return true end
         end
-        if isPs99Game() and PS99_RUNTIME_MUTE_GUIS[n] then
-            return false
-        end
-        return true
+        local okDyn, isDyn = pcall(function()
+            if n == "_FullscreenTestGui" or n == "_DeviceTestGui" then
+                return false
+            end
+            local isPs99 = isPs99Game()
+            if isPs99 and PS99_RUNTIME_MUTE_GUIS[n] then
+                return false
+            end
+            if StarterGui and StarterGui:FindFirstChild(n) ~= nil then
+                if n ~= "ScreenGui" or sg:FindFirstChildWhichIsA("LocalScript", true) ~= nil then
+                    return false
+                end
+            end
+            local rsA = ReplicatedStorage:FindFirstChild("Assets")
+            local rsUi = rsA and rsA:FindFirstChild("UI")
+            if rsUi and rsUi:FindFirstChild(n) ~= nil then
+                return false
+            end
+            if not isPs99 then
+                return true
+            end
+            return sg:FindFirstChildWhichIsA("LocalScript", true) == nil
+        end)
+        return okDyn and isDyn == true
     end
+
+    local function isLocalAnimator(anim)
+        local ch = lp and lp.Character
+        if ch and anim:IsDescendantOf(ch) then return true end
+        local okM, m = pcall(function() return anim:FindFirstAncestorOfClass("Model") end)
+        return okM and m ~= nil and lp ~= nil and m.Name == lp.Name
+    end
+
+    local function silenceAnimator(anim)
+        if not anim or not anim:IsA("Animator") then return end
+        if isLocalAnimator(anim) then return end
+        pcall(function() anim.PreferLodEnabled = true end)
+        pcall(function()
+            for _, trk in ipairs(anim:GetPlayingAnimationTracks()) do
+                pcall(function() trk:Stop(0) end)
+            end
+        end)
+        if not animConns[anim] then
+            local okC, connA = pcall(function()
+                return anim.AnimationPlayed:Connect(function(trk)
+                    if not isCurrentRun() then return end
+                    pcall(function() trk:Stop(0) end)
+                end)
+            end)
+            if okC and connA then
+                animConns[anim] = connA
+            end
+        end
+    end
+
+    -- Scoped O(1) ClassName stripper & GUI deep-stripper (keeps outer closure well under Luau 200-local cap)
+    local STRIP_INITIAL_CLASSES = {
+        ParticleEmitter = true, Trail = true, Beam = true, Fire = true, Smoke = true, Sparkles = true,
+        Decal = true, Texture = true, Sound = true, AudioPlayer = true, AudioFader = true, AudioDeviceInput = true,
+        BillboardGui = true, SurfaceGui = true,
+        PointLight = true, SpotLight = true, SurfaceLight = true, Explosion = true, Highlight = true,
+        ForceField = true, SelectionBox = true, SelectionSphere = true,
+        BoxHandleAdornment = true, SphereHandleAdornment = true, CylinderHandleAdornment = true,
+        ConeHandleAdornment = true, LineHandleAdornment = true, ImageHandleAdornment = true,
+        WireframeHandleAdornment = true, Path2D = true,
+        SpecialMesh = true, MeshPart = true, Part = true, WedgePart = true, CornerWedgePart = true,
+        TrussPart = true, UnionOperation = true, SpawnLocation = true, Seat = true, VehicleSeat = true,
+        Model = true, Shirt = true, Pants = true, ShirtGraphic = true, CharacterMesh = true,
+        ViewportFrame = true, VideoFrame = true, Animator = true, Humanoid = true, IKControl = true,
+        ProximityPrompt = true, SurfaceAppearance = true, WrapLayer = true, WrapTarget = true,
+        ImageLabel = true, ImageButton = true, UIGradient = true, UIStroke = true,
+        AudioReverb = true, AudioEcho = true, AudioChorus = true, AudioEqualizer = true,
+        AudioDistortion = true, AudioFlanger = true, AudioPitchShifter = true,
+        AudioCompressor = true, AudioLimiter = true, AudioFilter = true,
+        AudioEmitter = true, AudioListener = true,
+    }
+    -- Pre-strip visual prefabs in ReplicatedStorage (strictly omits ImageLabel/ImageButton to keep icon/item readers intact)
+    local STRIP_REP_CLASSES = {
+        Sound = true, AudioPlayer = true, AudioFader = true, AudioDeviceInput = true,
+        ParticleEmitter = true, Trail = true, Beam = true, Fire = true, Smoke = true, Sparkles = true,
+        PointLight = true, SpotLight = true, SurfaceLight = true, Highlight = true, Explosion = true,
+        ForceField = true, SelectionBox = true, SelectionSphere = true,
+        BoxHandleAdornment = true, SphereHandleAdornment = true, CylinderHandleAdornment = true,
+        ConeHandleAdornment = true, LineHandleAdornment = true, ImageHandleAdornment = true,
+        WireframeHandleAdornment = true, Path2D = true,
+        Decal = true, Texture = true, SurfaceAppearance = true, VideoFrame = true,
+        MeshPart = true, SpecialMesh = true, Model = true,
+        BillboardGui = true, SurfaceGui = true, ViewportFrame = true,
+        UIGradient = true, UIStroke = true,
+        Shirt = true, Pants = true, ShirtGraphic = true, CharacterMesh = true,
+    }
+
+    local expStrip
+    do
+        local function _setTextureIdProp(inst) inst.TextureID = "" end
+        local function _setTextureIdLower(inst) inst.TextureId = "" end
+        local function _setImageProp(inst) inst.Image = "" end
+        local function _setTextureProp(inst) inst.Texture = "" end
+        local function _setSoundIdProp(inst) inst.SoundId = "" end
+        local function _stopSound(inst) inst:Stop() end
+        local function _disableEnabled(inst) inst.Enabled = false end
+        local function _disableBillboard(inst) inst.Enabled = false; inst.MaxDistance = 1 end
+        local ZERO_LIFETIME = NumberRange.new(0)
+        local ZERO_SIZE = NumberSequence.new(0)
+        local ONE_TRANSP = NumberSequence.new(1)
+        local function _clearParticle(inst)
+            inst.Enabled = false
+            inst.Rate = 0
+            inst.Lifetime = ZERO_LIFETIME
+            inst.Size = ZERO_SIZE
+            inst.Transparency = ONE_TRANSP
+            inst.Texture = ""
+            inst:Clear()
+        end
+        local function _clearBeam(inst)
+            inst.Enabled = false
+            inst.Texture = ""
+            inst.Segments = 1
+            inst.Transparency = ONE_TRANSP
+            inst.Width0 = 0
+            inst.Width1 = 0
+        end
+        local function _clearTrail(inst)
+            inst.Enabled = false
+            inst.Texture = ""
+            inst.Lifetime = 0
+            inst.MinLength = 9999
+            inst.Transparency = ONE_TRANSP
+        end
+        local function _clearFire(inst)
+            inst.Enabled = false
+            inst.Size = 0
+            inst.Heat = 0
+        end
+        local function _clearSmoke(inst)
+            inst.Enabled = false
+            inst.Opacity = 0
+            inst.Size = 0
+            inst.RiseVelocity = 0
+        end
+        local function _disableLight(inst) inst.Enabled = false; inst.Brightness = 0 end
+        local function _disableHighlight(inst) inst.Enabled = false; inst.FillTransparency = 1; inst.OutlineTransparency = 1 end
+        local function _clearShirt(inst) inst.ShirtTemplate = "" end
+        local function _clearPants(inst) inst.PantsTemplate = "" end
+        local function _clearGraphic(inst) inst.Graphic = "" end
+        local function _clearCharMesh(inst) inst.BaseTextureId = 0; inst.OverlayTextureId = 0 end
+        local function _setMeshSingleSided(inst) inst.DoubleSided = false end
+        local function _setModelLodDis(inst) inst.LevelOfDetail = Enum.ModelLevelOfDetail.Disabled end
+        local function _setAudioCollideOff(inst) inst.AudioCanCollide = false end
+        local function _setFluidForcesOff(inst) inst.EnableFluidForces = false end
+        local function _setMeshFluidGeo(inst) inst.FluidFidelity = Enum.FluidFidelity.UseCollisionGeometry end
+
+        local meshTexMode = nil
+        local meshDblMode = nil
+        local meshFluidMode = nil
+        local modelLodMode = nil
+        local audioCollideMode = nil
+        local fluidForcesMode = nil
+
+        local function probeMeshFluid(sample)
+            if meshFluidMode ~= nil then return end
+            if pcall(_setMeshFluidGeo, sample) then
+                meshFluidMode = "direct"
+            elseif sethiddenproperty and pcall(sethiddenproperty, sample, "FluidFidelity", Enum.FluidFidelity.UseCollisionGeometry) then
+                meshFluidMode = "hidden"
+            else
+                meshFluidMode = "none"
+            end
+        end
+        local function probeAudioCollide(sample)
+            if audioCollideMode ~= nil then return end
+            if pcall(_setAudioCollideOff, sample) then
+                audioCollideMode = "direct"
+            elseif sethiddenproperty and pcall(sethiddenproperty, sample, "AudioCanCollide", false) then
+                audioCollideMode = "hidden"
+            else
+                audioCollideMode = "none"
+            end
+        end
+        local function probeFluidForces(sample)
+            if fluidForcesMode ~= nil then return end
+            if pcall(_setFluidForcesOff, sample) then
+                fluidForcesMode = "direct"
+            elseif sethiddenproperty and pcall(sethiddenproperty, sample, "EnableFluidForces", false) then
+                fluidForcesMode = "hidden"
+            else
+                fluidForcesMode = "none"
+            end
+        end
+        local function probeMeshTex(sample)
+            if meshTexMode ~= nil then return end
+            if pcall(_setTextureIdProp, sample) then
+                meshTexMode = "direct"
+            elseif sethiddenproperty and pcall(sethiddenproperty, sample, "TextureID", "") then
+                meshTexMode = "hidden"
+            else
+                meshTexMode = "none"
+            end
+        end
+        local function probeMeshDbl(sample)
+            if meshDblMode ~= nil then return end
+            if pcall(_setMeshSingleSided, sample) then
+                meshDblMode = "direct"
+            elseif sethiddenproperty and pcall(sethiddenproperty, sample, "DoubleSided", false) then
+                meshDblMode = "hidden"
+            else
+                meshDblMode = "none"
+            end
+        end
+        local function probeModelLod(sample)
+            if modelLodMode ~= nil then return end
+            if pcall(_setModelLodDis, sample) then
+                modelLodMode = "direct"
+            elseif sethiddenproperty and pcall(sethiddenproperty, sample, "LevelOfDetail", Enum.ModelLevelOfDetail.Disabled) then
+                modelLodMode = "hidden"
+            else
+                modelLodMode = "none"
+            end
+        end
+
+        local function stripBasePart(inst)
+            inst.Material = Enum.Material.SmoothPlastic
+            inst.Reflectance = 0
+            inst.CastShadow = false
+            if audioCollideMode == nil then
+                probeAudioCollide(inst)
+            elseif audioCollideMode == "direct" then
+                pcall(_setAudioCollideOff, inst)
+            elseif audioCollideMode == "hidden" and sethiddenproperty then
+                pcall(sethiddenproperty, inst, "AudioCanCollide", false)
+            end
+            if fluidForcesMode == nil then
+                probeFluidForces(inst)
+            elseif fluidForcesMode == "direct" then
+                pcall(_setFluidForcesOff, inst)
+            elseif fluidForcesMode == "hidden" and sethiddenproperty then
+                pcall(sethiddenproperty, inst, "EnableFluidForces", false)
+            end
+            if not inst.CanCollide and not inst:IsA("Seat") and not inst:IsA("VehicleSeat") and inst:IsDescendantOf(Workspace) then
+                local okQ, quiet = pcall(function()
+                    local cur = inst.Parent
+                    while cur and cur ~= Workspace do
+                        local cn = cur.Name
+                        if cn == "INTERACT" or cn == "Breakables" or cn == "Lootbags" or cn == "Orbs" or cur:FindFirstChildOfClass("Humanoid") ~= nil then
+                            return false
+                        end
+                        cur = cur.Parent
+                    end
+                    for _, ch in ipairs(inst:GetChildren()) do
+                        if ch:IsA("TouchTransmitter") or ch:IsA("ClickDetector") or ch:IsA("ProximityPrompt") then
+                            return false
+                        end
+                    end
+                    return true
+                end)
+                if okQ and quiet then
+                    pcall(function()
+                        inst.CanTouch = false
+                        inst.CanQuery = false
+                    end)
+                end
+            end
+        end
+        local function stripMeshPart(inst)
+            stripBasePart(inst)
+            if meshTexMode == nil then
+                probeMeshTex(inst)
+            elseif meshTexMode == "direct" then
+                pcall(_setTextureIdProp, inst)
+            elseif meshTexMode == "hidden" and sethiddenproperty then
+                pcall(sethiddenproperty, inst, "TextureID", "")
+            end
+            if inst.DoubleSided then
+                if meshDblMode == nil then
+                    probeMeshDbl(inst)
+                elseif meshDblMode == "direct" then
+                    pcall(_setMeshSingleSided, inst)
+                elseif meshDblMode == "hidden" and sethiddenproperty then
+                    pcall(sethiddenproperty, inst, "DoubleSided", false)
+                end
+            end
+            if meshFluidMode == nil then
+                probeMeshFluid(inst)
+            elseif meshFluidMode == "direct" then
+                pcall(_setMeshFluidGeo, inst)
+            elseif meshFluidMode == "hidden" and sethiddenproperty then
+                pcall(sethiddenproperty, inst, "FluidFidelity", Enum.FluidFidelity.UseCollisionGeometry)
+            end
+        end
+        local function stripSurfaceAppearance(inst)
+            for _, prop in ipairs({"ColorMap", "MetalnessMap", "NormalMap", "RoughnessMap"}) do
+                if not pcall(function() inst[prop] = "" end) and sethiddenproperty then
+                    pcall(sethiddenproperty, inst, prop, "")
+                end
+            end
+        end
+        local function stripHumanoid(hum)
+            if not hum or not hum:IsA("Humanoid") then return end
+            if isLocalAnimator(hum) then return end
+            pcall(function() hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None end)
+            pcall(function() hum.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff end)
+        end
+        local function stripModelLod(inst)
+            if not DISABLE_3D_RENDER then return end
+            if inst.LevelOfDetail ~= Enum.ModelLevelOfDetail.Disabled then
+                if modelLodMode == nil then
+                    probeModelLod(inst)
+                elseif modelLodMode == "direct" then
+                    pcall(_setModelLodDis, inst)
+                elseif modelLodMode == "hidden" and sethiddenproperty then
+                    pcall(sethiddenproperty, inst, "LevelOfDetail", Enum.ModelLevelOfDetail.Disabled)
+                end
+            end
+        end
+        local function stripBillboardGui(inst) pcall(_disableBillboard, inst) end
+        local function stripSurfaceGui(inst)
+            pcall(function()
+                inst.Enabled = false
+                inst.PixelsPerStud = 1
+                inst.LightInfluence = 0
+            end)
+        end
+        local function stripProximityPrompt(inst)
+            if not DISABLE_3D_RENDER then return end
+            pcall(function() inst.Style = Enum.ProximityPromptStyle.Custom end)
+        end
+        local function stripIkControl(inst)
+            if not inst or isLocalAnimator(inst) then return end
+            pcall(function() inst.Enabled = false end)
+        end
+        local function stripAudioDsp(inst) pcall(function() inst.Bypass = true end) end
+        local function stripAudioSpatial(inst) pcall(function() inst.AcousticSimulationEnabled = false end) end
+        local function stripEnabledFalse(inst) pcall(_disableEnabled, inst) end
+        local function stripDecalOrTexture(inst)
+            inst.Transparency = 1
+            pcall(_setTextureProp, inst)
+        end
+        local function stripParticleEmitter(inst) pcall(_clearParticle, inst) end
+        local function stripBeam(inst) pcall(_clearBeam, inst) end
+        local function stripTrail(inst) pcall(_clearTrail, inst) end
+        local function stripFire(inst) pcall(_clearFire, inst) end
+        local function stripSmoke(inst) pcall(_clearSmoke, inst) end
+        local function stripLight(inst) pcall(_disableLight, inst) end
+        local function stripExplosion(inst)
+            inst.BlastPressure = 1
+            inst.BlastRadius = 1
+            inst.Visible = false
+        end
+        local function stripHighlight(inst) pcall(_disableHighlight, inst) end
+        local function stripSpecialMesh(inst) pcall(_setTextureIdLower, inst) end
+        local function stripSound(inst)
+            inst.Volume = 0
+            if inst.Looped then
+                inst.Looped = false
+                pcall(_stopSound, inst)
+                pcall(_setSoundIdProp, inst)
+            end
+        end
+        local function stripAudioPlayer(inst)
+            pcall(function()
+                inst.Volume = 0
+                if inst.Looping then
+                    inst.Looping = false
+                    inst:Stop()
+                    inst.Asset = ""
+                end
+            end)
+        end
+        local function stripAudioFader(inst) pcall(function() inst.Volume = 0 end) end
+        local function stripAudioDeviceInput(inst) pcall(function() inst.Muted = true end) end
+        local function stripVideoFrame(inst)
+            inst.Visible = false
+            pcall(function()
+                inst.Playing = false
+                inst.Volume = 0
+            end)
+        end
+        local function stripVisibleFalse(inst) inst.Visible = false end
+        local function stripImage(inst) pcall(_setImageProp, inst) end
+        local function _clearBtnImages(inst)
+            inst.Image = ""
+            inst.HoverImage = ""
+            inst.PressedImage = ""
+        end
+        local function stripImageButton(inst) pcall(_clearBtnImages, inst) end
+        local function _clearScrollImages(inst)
+            inst.TopImage = ""
+            inst.MidImage = ""
+            inst.BottomImage = ""
+        end
+        local function stripScrollingFrame(inst) pcall(_clearScrollImages, inst) end
+
+        local STRIP_HANDLERS = {
+            MeshPart = stripMeshPart,
+            Part = stripBasePart,
+            WedgePart = stripBasePart,
+            CornerWedgePart = stripBasePart,
+            TrussPart = stripBasePart,
+            UnionOperation = stripBasePart,
+            SpawnLocation = stripBasePart,
+            Seat = stripBasePart,
+            VehicleSeat = stripBasePart,
+            SurfaceAppearance = stripSurfaceAppearance,
+            WrapLayer = stripEnabledFalse,
+            BillboardGui = stripBillboardGui,
+            SurfaceGui = stripSurfaceGui,
+            ProximityPrompt = stripProximityPrompt,
+            IKControl = stripIkControl,
+            AudioReverb = stripAudioDsp,
+            AudioEcho = stripAudioDsp,
+            AudioChorus = stripAudioDsp,
+            AudioEqualizer = stripAudioDsp,
+            AudioDistortion = stripAudioDsp,
+            AudioFlanger = stripAudioDsp,
+            AudioPitchShifter = stripAudioDsp,
+            AudioCompressor = stripAudioDsp,
+            AudioLimiter = stripAudioDsp,
+            AudioFilter = stripAudioDsp,
+            AudioEmitter = stripAudioSpatial,
+            AudioListener = stripAudioSpatial,
+            Decal = stripDecalOrTexture,
+            Texture = stripDecalOrTexture,
+            ParticleEmitter = stripParticleEmitter,
+            Trail = stripTrail,
+            Beam = stripBeam,
+            Fire = stripFire,
+            Smoke = stripSmoke,
+            Sparkles = stripEnabledFalse,
+            PointLight = stripLight,
+            SpotLight = stripLight,
+            SurfaceLight = stripLight,
+            Explosion = stripExplosion,
+            Highlight = stripHighlight,
+            ForceField = stripVisibleFalse,
+            SelectionBox = stripVisibleFalse,
+            SelectionSphere = stripVisibleFalse,
+            BoxHandleAdornment = stripVisibleFalse,
+            SphereHandleAdornment = stripVisibleFalse,
+            CylinderHandleAdornment = stripVisibleFalse,
+            ConeHandleAdornment = stripVisibleFalse,
+            LineHandleAdornment = stripVisibleFalse,
+            ImageHandleAdornment = stripVisibleFalse,
+            WireframeHandleAdornment = stripVisibleFalse,
+            Path2D = stripVisibleFalse,
+            SpecialMesh = stripSpecialMesh,
+            Sound = stripSound,
+            AudioPlayer = stripAudioPlayer,
+            AudioFader = stripAudioFader,
+            AudioDeviceInput = stripAudioDeviceInput,
+            Shirt = function(inst) pcall(_clearShirt, inst) end,
+            Pants = function(inst) pcall(_clearPants, inst) end,
+            ShirtGraphic = function(inst) pcall(_clearGraphic, inst) end,
+            CharacterMesh = function(inst) pcall(_clearCharMesh, inst) end,
+            ViewportFrame = stripVisibleFalse,
+            VideoFrame = stripVideoFrame,
+            ImageLabel = stripImage,
+            ImageButton = stripImageButton,
+            ScrollingFrame = stripScrollingFrame,
+            UIGradient = stripEnabledFalse,
+            UIStroke = stripEnabledFalse,
+            Animator = silenceAnimator,
+            Humanoid = stripHumanoid,
+            Model = stripModelLod,
+        }
+
+        local function stripInstance(inst, _unused)
+            if not inst then return end
+            local iName = inst.Name
+            if iName:find("SafeFloor", 1, true) then return end
+            if iName == "Highlight" and inst.Parent and inst.Parent.Name == "RenderedEggs" then return end
+            local handler = STRIP_HANDLERS[inst.ClassName]
+            if handler then
+                handler(inst)
+            elseif inst:IsA("SoundEffect") then
+                pcall(_disableEnabled, inst)
+            elseif inst:IsA("BasePart") then
+                stripBasePart(inst)
+            end
+        end
+
+        local GUI_STRIP_HANDLERS = {
+            ViewportFrame = stripVisibleFalse,
+            VideoFrame = stripVideoFrame,
+            Path2D = stripVisibleFalse,
+            BillboardGui = stripEnabledFalse,
+            SurfaceGui = stripEnabledFalse,
+            ImageLabel = stripImage,
+            ImageButton = stripImageButton,
+            ScrollingFrame = stripScrollingFrame,
+            UIGradient = stripEnabledFalse,
+            UIStroke = stripEnabledFalse,
+            Sound = stripSound,
+            AudioPlayer = stripAudioPlayer,
+            AudioFader = stripAudioFader,
+        }
+        local GUI_3D_STRIP_CLASSES = {
+            MeshPart = true, SpecialMesh = true, Part = true,
+            Decal = true, Texture = true, SurfaceAppearance = true,
+            ParticleEmitter = true, Trail = true, Beam = true,
+            PointLight = true, SpotLight = true, SurfaceLight = true, Highlight = true,
+        }
+        local OFF_SHOP_TEXT_GUIS = {
+            ExclusiveShop = true,
+            EventPass = true,
+            FeastPass = true,
+            PaidPowerup = true,
+            ExclusiveRaffle = true,
+            WagerWindow = true,
+        }
+        local function stripGuiSubtreeVisuals(root, keepUi)
+            local hideCanvas = DISABLE_3D_RENDER and not keepUi
+            local clearOffShopText = hideCanvas and root:IsA("ScreenGui") and (not root.Enabled) and OFF_SHOP_TEXT_GUIS[root.Name] == true
+            local t0 = osClock()
+            local okD, desc = pcall(function() return root:GetDescendants() end)
+            if not okD or not desc then return end
+            for gi, inst in ipairs(desc) do
+                if not isCurrentRun() then break end
+                local cls = inst.ClassName
+                local fn = GUI_STRIP_HANDLERS[cls]
+                if fn then
+                    pcall(fn, inst)
+                elseif (not keepUi) and GUI_3D_STRIP_CLASSES[cls] then
+                    local h3d = STRIP_HANDLERS[cls]
+                    if h3d then
+                        pcall(h3d, inst)
+                    elseif inst:IsA("BasePart") then
+                        pcall(stripBasePart, inst)
+                    end
+                elseif hideCanvas and cls == "CanvasGroup" then
+                    pcall(stripVisibleFalse, inst)
+                elseif clearOffShopText and cls == "TextLabel" then
+                    pcall(function()
+                        if inst.Text ~= "" then inst.Text = "" end
+                    end)
+                end
+                if (gi % 64) == 0 and (osClock() - t0) >= SWEEP_FRAME_BUDGET then
+                    taskWait()
+                    t0 = osClock()
+                end
+            end
+        end
+
+        expStrip = { _disableEnabled, stripHumanoid, stripInstance, stripGuiSubtreeVisuals }
+    end
+    local disableEnabled, stripHumanoid, stripInstance, stripGuiSubtreeVisuals =
+        expStrip[1], expStrip[2], expStrip[3], expStrip[4]
+
+    local strippedGuiRoots = {}
+    local starterGuiStripped = false
+    local repFirstStripped = false
 
     local NON_CRITICAL_COREGUIS = {
         "ExperienceChat",
@@ -1182,28 +1728,42 @@ taskSpawn(function()
     local function muteNonCriticalCoreGuis()
         if not DISABLE_3D_RENDER or not CoreGuiSvc then return end
         local disabledCG = (gEnv and gEnv.__XUANTAM_DISABLED_CGUIS) or {}
+        if type(disabledCG) ~= "table" then disabledCG = {} else pruneDeadInstanceKeys(disabledCG) end
         if gEnv then gEnv.__XUANTAM_DISABLED_CGUIS = disabledCG end
         local hiddenRF = (gEnv and gEnv.__XUANTAM_HIDDEN_RGUI_FRAMES) or {}
+        if type(hiddenRF) ~= "table" then hiddenRF = {} else pruneDeadInstanceKeys(hiddenRF) end
         if gEnv then gEnv.__XUANTAM_HIDDEN_RGUI_FRAMES = hiddenRF end
         pcall(function()
             for _, cgName in ipairs(NON_CRITICAL_COREGUIS) do
                 local cg = CoreGuiSvc:FindFirstChild(cgName)
-                if cg and cg:IsA("ScreenGui") and cg.Enabled then
-                    pcall(function()
-                        cg.Enabled = false
-                        disabledCG[cg] = true
-                    end)
+                if cg and cg:IsA("ScreenGui") then
+                    if cg.Enabled then
+                        pcall(function()
+                            cg.Enabled = false
+                            disabledCG[cg] = true
+                        end)
+                    end
+                    if not strippedGuiRoots[cg] then
+                        strippedGuiRoots[cg] = true
+                        pcall(stripGuiSubtreeVisuals, cg, false)
+                    end
                 end
             end
             local rg = CoreGuiSvc:FindFirstChild("RobloxGui")
             if rg then
                 for _, fName in ipairs(ROBLOXGUI_HIDE_FRAMES) do
                     local fr = rg:FindFirstChild(fName)
-                    if fr and fr:IsA("GuiObject") and fr.Visible then
-                        pcall(function()
-                            fr.Visible = false
-                            hiddenRF[fr] = true
-                        end)
+                    if fr and fr:IsA("GuiObject") then
+                        if fr.Visible then
+                            pcall(function()
+                                fr.Visible = false
+                                hiddenRF[fr] = true
+                            end)
+                        end
+                        if not strippedGuiRoots[fr] then
+                            strippedGuiRoots[fr] = true
+                            pcall(stripGuiSubtreeVisuals, fr, false)
+                        end
                     end
                 end
             end
@@ -1250,22 +1810,52 @@ taskSpawn(function()
         end)
     end
 
-    local function mutePlayerGuiViewports()
-        local disabledGuis = (gEnv and gEnv.__XUANTAM_DISABLED_GUIS) or {}
+    local function mutePlayerGuiViewports(topOnly, forceResweep)
+        local disabledGuis = (gEnv and gEnv.__XUANTAM_DISABLED_GUIS) or nil
+        if type(disabledGuis) ~= "table" then
+            disabledGuis = {}
+        else
+            pruneDeadInstanceKeys(disabledGuis)
+        end
+        pruneDeadInstanceKeys(strippedGuiRoots)
         if gEnv then gEnv.__XUANTAM_DISABLED_GUIS = disabledGuis end
         pcall(function()
             local pg = lp:FindFirstChildOfClass("PlayerGui")
-            if not pg then return end
-            for _, sg in ipairs(pg:GetChildren()) do
-                if sg:IsA("ScreenGui") then
-                    if DISABLE_3D_RENDER and sg.Enabled and not isProtectedGui(sg) then
-                        pcall(function()
-                            sg.Enabled = false
-                            disabledGuis[sg] = true
-                        end)
+            if pg then
+                for _, sg in ipairs(pg:GetChildren()) do
+                    if sg:IsA("ScreenGui") then
+                        local keepUi = isProtectedGui(sg)
+                        if DISABLE_3D_RENDER and sg.Enabled and not keepUi then
+                            pcall(function()
+                                sg.Enabled = false
+                                disabledGuis[sg] = true
+                            end)
+                        end
+                        if not topOnly and (forceResweep or not strippedGuiRoots[sg]) and (sg.Name == "Main" or not keepUi) then
+                            strippedGuiRoots[sg] = true
+                            stripGuiSubtreeVisuals(sg, keepUi)
+                        end
+                    elseif sg:IsA("BillboardGui") or sg:IsA("SurfaceGui") then
+                        pcall(function() sg.Enabled = false end)
+                    elseif sg:IsA("Folder") and not isProtectedGui(sg) then
+                        if not topOnly and (forceResweep or not strippedGuiRoots[sg]) then
+                            strippedGuiRoots[sg] = true
+                            stripGuiSubtreeVisuals(sg, false)
+                        end
                     end
-                elseif sg:IsA("BillboardGui") or sg:IsA("SurfaceGui") then
-                    pcall(function() sg.Enabled = false end)
+                end
+            end
+            if not topOnly and not starterGuiStripped then
+                starterGuiStripped = true
+                if StarterGui then
+                    stripGuiSubtreeVisuals(StarterGui, true)
+                end
+            end
+            if not topOnly and not repFirstStripped then
+                repFirstStripped = true
+                local rf = game:GetService("ReplicatedFirst")
+                if rf then
+                    stripGuiSubtreeVisuals(rf, true)
                 end
             end
         end)
@@ -1388,30 +1978,25 @@ taskSpawn(function()
         end)
     end
 
-    -- Minimal in-place visual stripper (never destroys game/event children)
-    local function disableEnabled(inst) inst.Enabled = false end
-    local function stripVisualNode(inst)
-        if not inst then return end
-        local cls = inst.ClassName
-        if cls == "BillboardGui" or cls == "SurfaceGui" or cls == "Sparkles" then
-            pcall(disableEnabled, inst)
-        elseif cls == "ParticleEmitter" then
-            pcall(function() inst.Enabled = false; inst.Rate = 0; inst:Clear() end)
-        elseif cls == "Trail" or cls == "Beam" or cls == "Fire" or cls == "Smoke" then
-            pcall(disableEnabled, inst)
-        elseif cls == "PointLight" or cls == "SpotLight" or cls == "SurfaceLight" then
-            pcall(function() inst.Enabled = false; inst.Brightness = 0 end)
-        elseif cls == "Highlight" then
-            if not (inst.Parent and inst.Parent.Name == "RenderedEggs") then
-                pcall(disableEnabled, inst)
+    local function sweepSubtree(container, classSet, isRep)
+        if not container or not container.Parent then return end
+        local okD, desc = pcall(function()
+            if container == Workspace then
+                return Workspace:GetDescendants()
             end
-        elseif cls == "Decal" or cls == "Texture" then
-            pcall(function() inst.Transparency = 1; inst.Texture = "" end)
-        elseif cls == "Sound" then
-            pcall(function()
-                inst.Volume = 0
-                if inst.Looped then inst.Looped = false; inst:Stop(); inst.SoundId = "" end
-            end)
+            return container:GetDescendants()
+        end)
+        if not okD or not desc then return end
+        local t0 = osClock()
+        for i, inst in ipairs(desc) do
+            if not isCurrentRun() then break end
+            if classSet[inst.ClassName] then
+                pcall(stripInstance, inst, isRep)
+            end
+            if (i % 48) == 0 and (osClock() - t0) >= SWEEP_FRAME_BUDGET then
+                taskWait()
+                t0 = osClock()
+            end
         end
     end
 
@@ -1422,35 +2007,6 @@ taskSpawn(function()
         Enum.HumanoidStateType.GettingUp,
         Enum.HumanoidStateType.PlatformStanding,
     }
-
-    local function isLocalAnimator(anim)
-        local ch = lp and lp.Character
-        if ch and anim:IsDescendantOf(ch) then return true end
-        local okM, m = pcall(function() return anim:FindFirstAncestorOfClass("Model") end)
-        return okM and m ~= nil and lp ~= nil and m.Name == lp.Name
-    end
-
-    local function silenceAnimator(anim)
-        if not anim or not anim:IsA("Animator") then return end
-        if isLocalAnimator(anim) then return end
-        pcall(function() anim.PreferLodEnabled = true end)
-        pcall(function()
-            for _, trk in ipairs(anim:GetPlayingAnimationTracks()) do
-                pcall(function() trk:Stop(0) end)
-            end
-        end)
-        if not animConns[anim] then
-            local okC, connA = pcall(function()
-                return anim.AnimationPlayed:Connect(function(trk)
-                    if not isCurrentRun() then return end
-                    pcall(function() trk:Stop(0) end)
-                end)
-            end)
-            if okC and connA then
-                animConns[anim] = connA
-            end
-        end
-    end
 
     local function freezeCharacterAnimations(char, isOtherPlayer)
         if not char then return end
@@ -1463,8 +2019,7 @@ taskSpawn(function()
             if hum then
                 if isOtherPlayer then
                     pcall(function() hum.EvaluateStateMachine = false end)
-                    pcall(function() hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None end)
-                    pcall(function() hum.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff end)
+                    stripHumanoid(hum)
                 else
                     pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Climbing, true) end)
                     pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Swimming, true) end)
@@ -1501,7 +2056,7 @@ taskSpawn(function()
                 ) then
                     pcall(disableEnabled, inst)
                 else
-                    stripVisualNode(inst)
+                    pcall(stripInstance, inst, not isOtherPlayer)
                     if isOtherPlayer and inst:IsA("BasePart") then
                         pcall(function()
                             inst.Transparency = 1
@@ -1547,7 +2102,7 @@ taskSpawn(function()
         end)
     end
 
-    -- 6. Budgeted non-collidable scenery cull (purgePureScenery) & __DEBRIS cleanup (cleanTopDebrisFolder)
+    -- 6. Scenery cull, __THINGS / WORLD_CLUTTER / __DEBRIS cleanup, other-player plots & Map decor
     local function _destroyInst(inst)
         inst:Destroy()
     end
@@ -1589,16 +2144,97 @@ taskSpawn(function()
         ArrowPointer = true,
         ArrowPointer3D = true,
     }
-
     local PURE_FX_DEBRIS_CLASSES = {
         ParticleEmitter = true, Explosion = true, Beam = true, Trail = true,
         Sound = true, BillboardGui = true, Decal = true, Texture = true,
         PointLight = true, SpotLight = true, SurfaceLight = true, Fire = true,
         Smoke = true, Sparkles = true,
     }
+    local WORLD_CLUTTER = {
+        ["PSX Portal"] = true, ["Border"] = true, ["PSX Hall"] = true,
+        ["FlyBorder"] = true, ["GREYBOX_WIP"] = true, ["Tiles"] = true,
+        ["__INSTANCE_SCENERY"] = true,
+    }
+    local WORLD_CLUTTER_DECOR = {
+        ["PSX Portal"] = true, ["PSX Hall"] = true,
+        ["GREYBOX_WIP"] = true, ["__INSTANCE_SCENERY"] = true,
+    }
+    local CLUTTER_DESTROY_CLASSES = {
+        Decal = true, Texture = true, ParticleEmitter = true, Trail = true, Beam = true,
+        Fire = true, Smoke = true, Sparkles = true, PointLight = true, SpotLight = true,
+        SurfaceLight = true, SurfaceAppearance = true, Sound = true, Highlight = true,
+        BillboardGui = true, SurfaceGui = true,
+    }
+    local INSTANCE_FX_CLASSES = {
+        ParticleEmitter = true, BillboardGui = true, SurfaceGui = true,
+        Trail = true, Beam = true, PointLight = true, SpotLight = true, SurfaceLight = true,
+    }
+
+    local clutterHidden = {}
+    local function hideWorldClutter(wc)
+        if clutterHidden[wc] then return end
+        clutterHidden[wc] = true
+        local isDecor = WORLD_CLUTTER_DECOR[wc.Name] == true
+        local n = 0
+        local t0 = osClock()
+        local function processNode(d, allowDestroy)
+            if allowDestroy and CLUTTER_DESTROY_CLASSES[d.ClassName] then
+                pcall(_destroyInst, d)
+            else
+                pcall(stripInstance, d, true)
+                if d:IsA("BasePart") then
+                    pcall(function()
+                        d.Transparency = 1
+                        d.CastShadow = false
+                        if isDecor then
+                            d.CanTouch = false
+                            d.CanQuery = false
+                            d.CanCollide = false
+                        end
+                    end)
+                end
+            end
+            n = n + 1
+            if (n % 48) == 0 and (osClock() - t0) >= SWEEP_FRAME_BUDGET then
+                taskWait()
+                t0 = osClock()
+            end
+        end
+        processNode(wc, false)
+        local okD, desc = pcall(function() return wc:GetDescendants() end)
+        if okD and desc then
+            for _, d in ipairs(desc) do
+                if not isCurrentRun() then break end
+                if d and d.Parent then
+                    processNode(d, isDecor)
+                end
+            end
+        end
+    end
+
+    local function sweepStreamedInstanceFx()
+        pcall(function()
+            local things = Workspace:FindFirstChild("__THINGS")
+            local instF = things and things:FindFirstChild("Instances")
+            if not instF then return end
+            local n = 0
+            local tInst = osClock()
+            for _, d in ipairs(instF:GetDescendants()) do
+                if not isCurrentRun() then break end
+                if INSTANCE_FX_CLASSES[d.ClassName] then
+                    pcall(stripInstance, d, true)
+                end
+                n = n + 1
+                if (n % 64) == 0 and (osClock() - tInst) >= SWEEP_FRAME_BUDGET then
+                    taskWait()
+                    tInst = osClock()
+                end
+            end
+        end)
+    end
 
     local function hidePooledDebris(inst)
-        stripVisualNode(inst)
+        pcall(stripInstance, inst, true)
         if inst:IsA("BasePart") then
             pcall(function()
                 inst.Transparency = 1
@@ -1611,7 +2247,7 @@ taskSpawn(function()
         local okD, desc = pcall(function() return inst:GetDescendants() end)
         if okD and desc then
             for _, d in ipairs(desc) do
-                stripVisualNode(d)
+                pcall(stripInstance, d, true)
                 if d:IsA("BasePart") then
                     pcall(function()
                         d.Transparency = 1
@@ -1672,7 +2308,7 @@ taskSpawn(function()
             end
         end
         local function stripNonDestructive(node)
-            stripVisualNode(node)
+            pcall(stripInstance, node, true)
             if node:IsA("BasePart") then
                 pcall(function() node.Transparency = 1; node.CastShadow = false end)
             end
@@ -1680,7 +2316,7 @@ taskSpawn(function()
             if okD and desc then
                 for _, d in ipairs(desc) do
                     if not isCurrentRun() then break end
-                    stripVisualNode(d)
+                    pcall(stripInstance, d, true)
                     if d:IsA("BasePart") then
                         pcall(function() d.Transparency = 1; d.CastShadow = false end)
                     end
@@ -1754,6 +2390,215 @@ taskSpawn(function()
                 end
             end
         end
+    end
+
+    local function purgeGameDebris()
+        pcall(function()
+            pruneDeadInstanceKeys(clutterHidden)
+            pcall(purgePureScenery)
+            for _, plr in ipairs(Players:GetPlayers()) do
+                local ch = plr and plr.Character
+                local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    for _, s in ipairs(hrp:GetChildren()) do
+                        if s:IsA("Sound") and s.Name == "Sound" and s.SoundId == "" and s.Volume == 0 and not s.IsPlaying then
+                            pcall(_destroyInst, s)
+                        end
+                    end
+                end
+            end
+            local things = Workspace:FindFirstChild("__THINGS")
+            local ic = things and things:FindFirstChild("__INSTANCE_CONTAINER")
+            local activeEvt = ic and ic:FindFirstChild("Active")
+            local inActiveEvt = (activeEvt and #activeEvt:GetChildren() > 0) == true
+            for _, wc in ipairs(Workspace:GetChildren()) do
+                if WORLD_CLUTTER_DECOR[wc.Name] or (inActiveEvt and WORLD_CLUTTER[wc.Name]) then
+                    hideWorldClutter(wc)
+                end
+            end
+            for _, dName in ipairs({"__DEBRIS", "Debris", "__THINGS"}) do
+                local folder = Workspace:FindFirstChild(dName)
+                if folder then
+                    if dName == "__THINGS" then
+                        for _, subName in ipairs({"Pets", "Orbs", "Lootbags", "Ornaments", "Ski Chairs"}) do
+                            local sub = folder:FindFirstChild(subName)
+                            if sub then
+                                local isPickup = (subName == "Orbs" or subName == "Lootbags")
+                                local tSub = osClock()
+                                for pi, item in ipairs(sub:GetDescendants()) do
+                                    if not isCurrentRun() then break end
+                                    pcall(stripInstance, item, true)
+                                    if item:IsA("BasePart") then
+                                        pcall(function()
+                                            item.Transparency = 1
+                                            item.CastShadow = false
+                                            item.CanCollide = false
+                                            if not isPickup then
+                                                item.CanTouch = false
+                                                item.CanQuery = false
+                                            end
+                                        end)
+                                    end
+                                    if (pi % 64) == 0 and (osClock() - tSub) >= SWEEP_FRAME_BUDGET then
+                                        taskWait()
+                                        tSub = osClock()
+                                    end
+                                end
+                            end
+                        end
+                    else
+                        cleanTopDebrisFolder(folder)
+                    end
+                end
+            end
+        end)
+    end
+
+    local OTHER_PLOT_VISUAL_SUBS = {
+        Sections = true, Booth = true, Plinths = true, ShopSign = true,
+        Decorations = true, DECORATIONS = true, Props = true,
+    }
+    local MAP_DECOR_FOLDERS = {
+        DECORATIONS = true, Decorations = true, Props = true,
+        Trees = true, Foliage = true, Clouds = true,
+    }
+    local MAP_SKIP_FOLDERS = {
+        INTERACT = true, PERSISTENT = true, SPAWNS = true,
+    }
+    local prunedPlotShells = {}
+    local prunedDecorFolders = {}
+    local clientPlotModRef = nil
+
+    local function resolveLocalPlotModel()
+        if not isPs99Game() then return nil end
+        local okR, cp = pcall(function()
+            if not clientPlotModRef or not clientPlotModRef.Parent then
+                local lib = ReplicatedStorage:FindFirstChild("Library")
+                local cli = lib and lib:FindFirstChild("Client")
+                local pc = cli and cli:FindFirstChild("PlotCmds")
+                local cpInst = (pc and pc:FindFirstChild("ClientPlot")) or (cli and cli:FindFirstChild("ClientPlot"))
+                if cpInst and cpInst:IsA("ModuleScript") then
+                    clientPlotModRef = cpInst
+                end
+            end
+            if not clientPlotModRef then return nil end
+            local okM, mod = safeRequire(clientPlotModRef, 3)
+            return okM and mod or nil
+        end)
+        if not okR or type(cp) ~= "table" then return nil end
+        local myModel = nil
+        if type(cp.GetLocal) == "function" then
+            for idx = 1, 2 do
+                local plotType = (idx == 1) and "MysteryStore" or nil
+                local okP, pObj = pcall(cp.GetLocal, plotType)
+                if okP and type(pObj) == "table" and type(pObj.GetModel) == "function" then
+                    local okM, mdl = pcall(pObj.GetModel, pObj)
+                    if okM and typeof(mdl) == "Instance" and mdl.Parent then
+                        myModel = mdl
+                        break
+                    end
+                end
+            end
+        end
+        if not myModel and type(cp.GetAll) == "function" then
+            local okA, allPlots = pcall(cp.GetAll)
+            if okA and type(allPlots) == "table" then
+                for _, pObj in pairs(allPlots) do
+                    if type(pObj) == "table" then
+                        local own = pObj.Owner
+                        if not own and type(pObj.GetOwner) == "function" then
+                            local okO, ov = pcall(pObj.GetOwner, pObj)
+                            if okO then own = ov end
+                        end
+                        if own == lp and type(pObj.GetModel) == "function" then
+                            local okM, mdl = pcall(pObj.GetModel, pObj)
+                            if okM and typeof(mdl) == "Instance" and mdl.Parent then
+                                myModel = mdl
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return myModel
+    end
+
+    local function pruneOneOtherPlot(plotModel, myPlot)
+        if not plotModel or not plotModel.Parent or not myPlot or plotModel == myPlot then return end
+        if prunedPlotShells[plotModel] then return end
+        prunedPlotShells[plotModel] = true
+        local destroyed = 0
+        local t0 = osClock()
+        for _, sub in ipairs(plotModel:GetChildren()) do
+            if not isCurrentRun() then break end
+            if OTHER_PLOT_VISUAL_SUBS[sub.Name] then
+                for _, item in ipairs(sub:GetChildren()) do
+                    if not isCurrentRun() then break end
+                    pcall(_destroyInst, item)
+                    destroyed = destroyed + 1
+                    if (destroyed % 64) == 0 and (osClock() - t0) >= SWEEP_FRAME_BUDGET then
+                        taskWait()
+                        t0 = osClock()
+                    end
+                end
+            end
+        end
+    end
+
+    local function pruneOtherPlayerPlots()
+        if not isPs99Game() then return end
+        pcall(function()
+            pruneDeadInstanceKeys(prunedPlotShells)
+            local things = Workspace:FindFirstChild("__THINGS")
+            local plots = things and things:FindFirstChild("Plots")
+            if not plots then return end
+            local myPlot = resolveLocalPlotModel()
+            if not myPlot then return end
+            for _, pModel in ipairs(plots:GetChildren()) do
+                if not isCurrentRun() then break end
+                if pModel ~= myPlot then
+                    pruneOneOtherPlot(pModel, myPlot)
+                end
+            end
+        end)
+    end
+
+    local function stripMapDecorFolders()
+        if not isPs99Game() then return end
+        pcall(function()
+            pruneDeadInstanceKeys(prunedDecorFolders)
+            local mapF = Workspace:FindFirstChild("Map")
+            if not mapF then return end
+            local destroyed = 0
+            local t0 = osClock()
+            local function walkDecor(node, depth)
+                if not node or not node.Parent or depth > 3 or not isCurrentRun() then return end
+                if node:IsA("Folder") then
+                    if MAP_SKIP_FOLDERS[node.Name] then return end
+                    if MAP_DECOR_FOLDERS[node.Name] then
+                        if prunedDecorFolders[node] then return end
+                        prunedDecorFolders[node] = true
+                        for _, item in ipairs(node:GetChildren()) do
+                            if not isCurrentRun() then break end
+                            pcall(_destroyInst, item)
+                            destroyed = destroyed + 1
+                            if (destroyed % 64) == 0 and (osClock() - t0) >= SWEEP_FRAME_BUDGET then
+                                taskWait()
+                                t0 = osClock()
+                            end
+                        end
+                        return
+                    end
+                end
+                for _, ch in ipairs(node:GetChildren()) do
+                    if ch:IsA("Folder") or ch:IsA("Model") then
+                        walkDecor(ch, depth + 1)
+                    end
+                end
+            end
+            walkDecor(mapF, 0)
+        end)
     end
 
     -- Anti-AFK (zero-idle-CPU)
@@ -1885,16 +2730,115 @@ taskSpawn(function()
                             end
                         end
                     end)
+                    if not strippedGuiRoots[sg] then
+                        strippedGuiRoots[sg] = true
+                        taskDefer(function()
+                            if isCurrentRun() and sg.Parent then
+                                pcall(stripGuiSubtreeVisuals, sg, false)
+                            end
+                        end)
+                    end
                 end
             end)
             if gEnv then gEnv.__XUANTAM_HEADLESS_PG_CONN = pgConn end
         end
     end)
 
+    -- Watchers for Plots, MysteryStoreCustomers, and Active Event/Zone transitions (all tracked in extraConns)
+    pcall(function()
+        local watchedPlotsF, watchedCustF, watchedThingsF, watchedActF = nil, nil, nil, nil
+        local lastZonePrune = 0
+        local function attachPlotsWatcher(plotsF)
+            if not plotsF or watchedPlotsF == plotsF then return end
+            watchedPlotsF = plotsF
+            table.insert(extraConns, plotsF.ChildAdded:Connect(function(pModel)
+                if not isCurrentRun() then return end
+                taskDelay(1.5, function()
+                    if not isCurrentRun() or not pModel or not pModel.Parent then return end
+                    local myPlot = resolveLocalPlotModel()
+                    if myPlot and pModel ~= myPlot then
+                        pruneOneOtherPlot(pModel, myPlot)
+                    end
+                end)
+            end))
+            taskDefer(pruneOtherPlayerPlots)
+        end
+        local function attachCustWatcher(custF)
+            if not custF or watchedCustF == custF then return end
+            watchedCustF = custF
+            table.insert(extraConns, custF.ChildAdded:Connect(function(npc)
+                if not isCurrentRun() then return end
+                taskDefer(function()
+                    taskWait(0.2)
+                    if isCurrentRun() and npc and npc.Parent then
+                        freezeOneNpcCustomer(npc)
+                    end
+                end)
+            end))
+            taskDefer(pruneNpcCustomers)
+        end
+        local function attachActiveZoneWatcher(actF)
+            if not actF or watchedActF == actF then return end
+            watchedActF = actF
+            table.insert(extraConns, actF.ChildAdded:Connect(function(zone)
+                if not isCurrentRun() then return end
+                local nowZ = osClock()
+                if (nowZ - lastZonePrune) < 5 then return end
+                lastZonePrune = nowZ
+                taskDelay(1.5, function()
+                    if not isCurrentRun() then return end
+                    pcall(purgeGameDebris)
+                    pcall(pruneOtherPlayerPlots)
+                    pcall(pruneNpcCustomers)
+                    pcall(stripMapDecorFolders)
+                    pcall(sweepStreamedInstanceFx)
+                    pcall(sweepSubtree, zone, STRIP_INITIAL_CLASSES, false)
+                    pcall(mutePlayerGuiViewports, false)
+                    pcall(syncNo3dBackdrop)
+                    pcall(syncStreamingFocus)
+                    pcall(muteNonCriticalCoreGuis)
+                    pcall(unbindVisualRenderSteps)
+                    pcall(pruneVisualRenderLoops)
+                    pcall(muteVisualRemoteListeners)
+                end)
+            end))
+        end
+        local function attachThingsWatcher(thingsF)
+            if not thingsF or watchedThingsF == thingsF then return end
+            watchedThingsF = thingsF
+            attachPlotsWatcher(thingsF:FindFirstChild("Plots"))
+            local icF = thingsF:FindFirstChild("__INSTANCE_CONTAINER")
+            if icF then attachActiveZoneWatcher(icF:FindFirstChild("Active")) end
+            table.insert(extraConns, thingsF.ChildAdded:Connect(function(ch)
+                if not isCurrentRun() or not ch then return end
+                if ch.Name == "Plots" then
+                    attachPlotsWatcher(ch)
+                elseif ch.Name == "__INSTANCE_CONTAINER" then
+                    attachActiveZoneWatcher(ch:FindFirstChild("Active"))
+                    table.insert(extraConns, ch.ChildAdded:Connect(function(sub)
+                        if isCurrentRun() and sub and sub.Name == "Active" then
+                            attachActiveZoneWatcher(sub)
+                        end
+                    end))
+                end
+            end))
+        end
+        attachThingsWatcher(Workspace:FindFirstChild("__THINGS"))
+        attachCustWatcher(Workspace:FindFirstChild("__MysteryStoreCustomers"))
+        table.insert(extraConns, Workspace.ChildAdded:Connect(function(ch)
+            if not isCurrentRun() or not ch then return end
+            if ch.Name == "__MysteryStoreCustomers" then
+                attachCustWatcher(ch)
+            elseif ch.Name == "__THINGS" then
+                attachThingsWatcher(ch)
+            end
+        end))
+    end)
+
     -- Initial optimization pass
     stripLightingAndTerrain()
     syncNo3dBackdrop()
-    mutePlayerGuiViewports()
+    mutePlayerGuiViewports(false)
     muteNonCriticalCoreGuis()
     unbindVisualRenderSteps()
     syncStreamingFocus()
@@ -1906,39 +2850,30 @@ taskSpawn(function()
     end
     taskSpawn(function()
         if not isCurrentRun() then return end
+        pcall(purgeGameDebris)
+        pcall(pruneOtherPlayerPlots)
         pcall(pruneNpcCustomers)
-        pcall(purgePureScenery)
-        for _, dName in ipairs({"__DEBRIS", "Debris"}) do
-            local df = Workspace:FindFirstChild(dName)
-            if df then pcall(cleanTopDebrisFolder, df) end
-        end
+        pcall(stripMapDecorFolders)
+        pcall(sweepStreamedInstanceFx)
     end)
 
-    -- One-shot initial budgeted pass on Workspace:GetDescendants() (BillboardGui/SurfaceGui)
+    -- One-shot initial budgeted deep-strip sweep on Workspace & ReplicatedStorage prefabs
     taskSpawn(function()
-        local okD, desc = pcall(function() return Workspace:GetDescendants() end)
-        if okD and desc then
-            local t0 = osClock()
-            for i, inst in ipairs(desc) do
-                if not isCurrentRun() then break end
-                local cls = inst.ClassName
-                if cls == "BillboardGui" or cls == "SurfaceGui" then
-                    pcall(disableEnabled, inst)
-                end
-                if (i % 128) == 0 and (osClock() - t0) >= SWEEP_FRAME_BUDGET then
-                    taskWait()
-                    t0 = osClock()
-                end
-            end
-        end
+        sweepSubtree(Workspace, STRIP_INITIAL_CLASSES, false)
+        if not isCurrentRun() then return end
+        sweepSubtree(ReplicatedStorage, STRIP_REP_CLASSES, true)
     end)
 
     if gEnv then
         gEnv.__XUANTAM_HEADLESS_DONE = true
     end
 
-    -- 7. Prune dead refs, GPU Geom GC pulse, anti-277 ping burst boost, 25s delayed pass & phase-jittered keepalive
+    -- 7. Prune dead refs, GPU Geom GC pulse, High-Mem guard + dynamic LuauGcGoal, anti-277 boost & phase-jittered keepalive
     local function pruneAllDeadRefs()
+        pruneDeadInstanceKeys(strippedGuiRoots)
+        pruneDeadInstanceKeys(clutterHidden)
+        pruneDeadInstanceKeys(prunedPlotShells)
+        pruneDeadInstanceKeys(prunedDecorFolders)
         pruneDeadInstanceKeys(sceneryCleaned)
         pruneDeadInstanceKeys(frozenNpcModels)
         for anim, ac in pairs(animConns) do
@@ -1973,6 +2908,40 @@ taskSpawn(function()
 
     local bootClock = osClock()
     local lastGpuGcPulse = 0
+    local lastHighMemFlush = 0
+
+    local function tuneDynamicLuauGcGoal()
+        if not setfflag then return end
+        local luaMb = 0
+        pcall(function()
+            local v = Stats:GetMemoryUsageMbForTag(Enum.DeveloperMemoryTag.LuaHeap)
+            if type(v) == "number" and v > 0 then luaMb = v end
+        end)
+        if luaMb <= 0 then
+            local pscrMb = 0
+            pcall(function()
+                local ps = Stats:FindFirstChild("PerformanceStats")
+                local mn = ps and ps:FindFirstChild("Memory")
+                local nd = mn and mn:FindFirstChild("PlaceScriptMemory")
+                if nd then
+                    local v = nd:GetValue()
+                    if type(v) == "number" and v > 0 then pscrMb = v end
+                end
+            end)
+            local gcMb = 0
+            pcall(function()
+                local kb = collectgarbage("count")
+                if type(kb) == "number" and kb > 0 then gcMb = kb / 1024 end
+            end)
+            luaMb = math.max(pscrMb, gcMb)
+        end
+        if luaMb >= 65 then
+            pcall(setfflag, "LuauGcGoal", "118")
+        elseif luaMb > 0 and luaMb < 45 then
+            pcall(setfflag, "LuauGcGoal", "105")
+        end
+    end
+
     local function maybePulseGpuGeomGc(nowC)
         if not DISABLE_3D_RENDER or (nowC - bootClock) < 180 or (nowC - lastGpuGcPulse) < 600 then return end
         local coreMb = 0
@@ -1994,6 +2963,26 @@ taskSpawn(function()
             end
         end)
         pcall(function() RunService:Set3dRenderingEnabled(false) end)
+    end
+
+    local function checkHighMemGuard()
+        if not DISABLE_3D_RENDER then return end
+        local nowC = osClock()
+        if (nowC - bootClock) < 120 or (nowC - lastHighMemFlush) < 180 then return end
+        local gp = false
+        pcall(function() gp = (lp and lp.GameplayPaused == true) end)
+        if gp then return end
+        pcall(maybePulseGpuGeomGc, nowC)
+        pcall(tuneDynamicLuauGcGoal)
+        local totMb = 0
+        pcall(function() totMb = Stats:GetTotalMemoryUsageMb() end)
+        if totMb >= 1100 then
+            lastHighMemFlush = nowC
+            pcall(purgeGameDebris)
+            pcall(sweepStreamedInstanceFx)
+            pcall(mutePlayerGuiViewports, false, true)
+            pcall(pruneAllDeadRefs)
+        end
     end
 
     local lastPingBoostAt = 0
@@ -2029,10 +3018,14 @@ taskSpawn(function()
         end
     end
 
-    -- Delayed 25s pass: catches late-loaded VFX remotes, BindToRenderStep, CoreGuis & scenery
+    -- Delayed 25s pass: catches late-loaded VFX remotes, BindToRenderStep, CoreGuis, plots, decor & late GUIs
     taskDelay(25, function()
         if not isCurrentRun() then return end
-        pcall(mutePlayerGuiViewports)
+        pcall(pruneOtherPlayerPlots)
+        pcall(pruneNpcCustomers)
+        pcall(stripMapDecorFolders)
+        pcall(sweepStreamedInstanceFx)
+        pcall(mutePlayerGuiViewports, false)
         pcall(syncNo3dBackdrop)
         pcall(syncStreamingFocus)
         pcall(muteNonCriticalCoreGuis)
@@ -2040,13 +3033,13 @@ taskSpawn(function()
         pcall(pruneVisualRenderLoops)
         pcall(muteVisualRemoteListeners)
         pcall(muteOtherPlayers)
-        pcall(pruneNpcCustomers)
         pcall(purgePureScenery)
         for _, dName in ipairs({"__DEBRIS", "Debris"}) do
             local df = Workspace:FindFirstChild(dName)
             if df then pcall(cleanTopDebrisFolder, df) end
         end
         reapplyDynamicFastFlags()
+        pcall(tuneDynamicLuauGcGoal)
         if lp and lp.Character and (not isPs99Game() or lp:GetAttribute("__LOADED") == true) then
             local settleAt = osClock() + 15
             local minBootFloor = GOVERNOR_BOOT_CLOCK + 90
@@ -2090,21 +3083,26 @@ taskSpawn(function()
         if (tickCount % 4) == 0 then
             pcall(function()
                 if DISABLE_3D_RENDER then
-                    mutePlayerGuiViewports()
+                    mutePlayerGuiViewports(true)
                     muteNonCriticalCoreGuis()
                 end
                 unbindVisualRenderSteps()
                 pruneVisualRenderLoops()
                 pruneAllDeadRefs()
-                local gpNow = false
-                pcall(function() gpNow = (lp and lp.GameplayPaused == true) end)
-                if not gpNow then
-                    maybePulseGpuGeomGc(osClock())
+                if (tickCount % 12) == 0 then
+                    sweepStreamedInstanceFx()
+                    pcall(purgePureScenery)
                 end
+                if DISABLE_3D_RENDER and (tickCount % 48) == 0 then
+                    local gpNow = false
+                    pcall(function() gpNow = (lp and lp.GameplayPaused == true) end)
+                    if not gpNow then
+                        mutePlayerGuiViewports(false, true)
+                        purgeGameDebris()
+                    end
+                end
+                checkHighMemGuard()
             end)
-        end
-        if (tickCount % 12) == 0 then
-            pcall(purgePureScenery)
         end
         if (tickCount % 120) == 0 then
             reapplyDynamicFastFlags()
@@ -2121,7 +3119,7 @@ def build_lua_headless_ram(idle_fps: int = 5) -> str:
     except (TypeError, ValueError):
         fps = 5
     target_fps = max(10, fps)
-    sig = f"xuantam_v95_peak_{fps}fps"
+    sig = f"xuantam_v96_deepstrip_{fps}fps"
     return (
         _LUA_HEADLESS_RAM_TEMPLATE
         .replace("__HEADLESS_CFG_SIG__", sig)
