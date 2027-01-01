@@ -47,6 +47,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -58,6 +59,11 @@ import urllib.request
 import uuid
 import zipfile
 from urllib.parse import parse_qs, urlparse
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 try:
     import ssl as _ssl_mod  # noqa: F401
@@ -76,7 +82,7 @@ except ImportError:
 # CONSTANTS, VERSION & PRE-COMPILED REGEXES
 # ==============================================================================
 APP_TITLE = "XUANTAM"
-APP_VERSION = "5.0"
+APP_VERSION = "5.2"
 PS99_PLACE_ID = "8737899170"
 PS99_UNIVERSE_ID = 3317771874
 
@@ -157,6 +163,7 @@ _RE_ROBLOX_APP_HOME = re.compile(
     r"(?:LoginActivity|MainActivity|AppShell|SplashActivity|WebViewActivity|ProtocolLaunch)",
     re.IGNORECASE,
 )
+_RE_ROBLOX_GAME_ACTIVITY = re.compile(r"(?:ActivityNativeMain|GameActivity)", re.IGNORECASE)
 _RE_HTTP_ERR_CODE = re.compile(r"\b(403|524|529|260|264|267|268|272|273|277|278|279|769|772|773)\b")
 
 # Original 34 keys preserved 100% + additive v5.0 keys with safe defaults
@@ -241,9 +248,26 @@ ADDITIVE_DEFAULT_CONFIG: dict[str, object] = {
     "log_level": "INFO",
     "log_max_bytes": 2097152,
     "log_backup_count": 3,
-    # Smart Discord Webhook
+    # Smart Discord Webhook & Machine Identity
     "discord_webhook_url": "",
     "discord_report_interval_sec": 3600,
+    "machine_name": "",
+    # v5.1 Sequential Boot, Not-In-Game Recovery, 3-Layer Freeze & Smart RAM Rotation
+    "sequential_boot_wait_ready": True,
+    "post_ready_settle_sec": 15,
+    "sequential_boot_max_wait_sec": 160,
+    "deeplink_retry_after_sec": 45,
+    "not_in_game_timeout_sec": 115,
+    "freeze_dgt_timeout_sec": 120,
+    "proc_freeze_timeout_sec": 90,
+    "ram_rotate_enabled": True,
+    "ram_rotate_free_mb": 850,
+    "ram_tab_max_rss_mb": 1400,
+    "ram_rotate_cooldown_sec": 180,
+    "force_kill_min": 0,
+    # v5.2 Configurable Headless Idle FPS & Safe Android OS Auto-Tune
+    "headless_idle_fps": 5,
+    "auto_tune_android_os": True,
 }
 
 DEFAULT_CONFIG: dict[str, object] = {**LEGACY_DEFAULT_CONFIG, **ADDITIVE_DEFAULT_CONFIG}
@@ -275,11 +299,11 @@ ASCII_BANNER = f"""{C_BOLD}{C_SKY}
  ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚═╝     ╚═╝{C_RESET}"""
 
 # ==============================================================================
-# EMBEDDED LUA AUTOEXECUTE SUITE (OPTIMIZED & ZERO-LEAK v5.0)
+# EMBEDDED LUA AUTOEXECUTE SUITE (OPTIMIZED & ZERO-LEAK v5.2)
 # ==============================================================================
-LUA_HEADLESS_RAM = r"""--!optimize 2
--- Managed by XUANTAM REJOIN v5.0: Crash-Safe Multi-Tab Headless (Zero-Leak + 5 FPS Idle)
-local HEADLESS_CFG_SIG = "xuantam_v92_safe_10tab_8_5"
+_LUA_HEADLESS_RAM_TEMPLATE = r"""--!optimize 2
+-- Managed by XUANTAM REJOIN v5.2: Ultra-Light Multi-Tab Headless (Zero-Leak + __IDLE_FPS_CAP__ FPS Idle)
+local HEADLESS_CFG_SIG = "__HEADLESS_CFG_SIG__"
 local gEnv = (type(getgenv) == "function" and getgenv()) or nil
 if gEnv and gEnv.__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and gEnv.__XUANTAM_HEADLESS_ACTIVE then return end
 
@@ -352,8 +376,8 @@ local taskSpawn = task.spawn
 local osClock = os.clock
 
 local DISABLE_3D_RENDER = true
-local TARGET_FPS_CAP = 10
-local IDLE_FPS_CAP = 5
+local TARGET_FPS_CAP = __TARGET_FPS_CAP__
+local IDLE_FPS_CAP = __IDLE_FPS_CAP__
 local GOVERNOR_BOOT_CLOCK = osClock()
 local fpsBoostUntil = GOVERNOR_BOOT_CLOCK + 140
 
@@ -456,8 +480,10 @@ local FAST_FLAGS = {
 local function applyFastFlags()
     if not setfflag then return end
     for _, item in ipairs(FAST_FLAGS) do
-        pcall(setfflag, item[2], item[3])
-        pcall(setfflag, item[1], item[3])
+        local ok = pcall(setfflag, item[2], item[3])
+        if not ok then
+            pcall(setfflag, item[1], item[3])
+        end
     end
 end
 
@@ -465,8 +491,10 @@ local function reapplyDynamicFastFlags()
     if not setfflag then return end
     for _, item in ipairs(FAST_FLAGS) do
         if item[1]:sub(1, 1) == "D" then
-            pcall(setfflag, item[2], item[3])
-            pcall(setfflag, item[1], item[3])
+            local ok = pcall(setfflag, item[2], item[3])
+            if not ok then
+                pcall(setfflag, item[1], item[3])
+            end
         end
     end
 end
@@ -630,41 +658,13 @@ taskSpawn(function()
         end
     end)
 
-    local function stripInst(inst)
-        if not inst then return end
-        local cls = inst.ClassName
-        if cls == "ParticleEmitter" or cls == "Trail" or cls == "Beam" or cls == "Fire" or cls == "Smoke" or cls == "Sparkles" then
-            pcall(function() inst.Enabled = false end)
-        elseif cls == "PointLight" or cls == "SpotLight" or cls == "SurfaceLight" or cls == "Highlight" then
-            pcall(function() inst.Enabled = false end)
-        elseif cls == "BillboardGui" or cls == "SurfaceGui" then
-            pcall(function() inst.Enabled = false end)
-        elseif cls == "Decal" or cls == "Texture" then
-            pcall(function() inst.Transparency = 1; inst.Texture = "" end)
-        elseif cls == "Sound" then
-            pcall(function()
-                inst.Volume = 0
-                if inst.Looped then inst.Looped = false; inst:Stop(); inst.SoundId = "" end
-            end)
-        elseif cls == "MeshPart" then
-            pcall(function()
-                inst.Material = Enum.Material.SmoothPlastic
-                inst.CastShadow = false
-                inst.Reflectance = 0
-                inst.TextureID = ""
-            end)
-        elseif cls == "Part" or cls == "WedgePart" or cls == "CornerWedgePart" then
-            pcall(function()
-                inst.Material = Enum.Material.SmoothPlastic
-                inst.CastShadow = false
-                inst.Reflectance = 0
-            end)
-        end
+    local function disableGui(inst)
+        inst.Enabled = false
     end
 
     pcall(function()
         for _, c in ipairs(Lighting:GetChildren()) do
-            if c:IsA("PostEffect") then pcall(function() c.Enabled = false end) end
+            if c:IsA("PostEffect") then pcall(disableGui, c) end
         end
         local ter = Workspace:FindFirstChildOfClass("Terrain")
         if ter then
@@ -677,14 +677,18 @@ taskSpawn(function()
         SoundService.AmbientReverb = Enum.ReverbType.NoReverb
     end)
 
+    -- One-shot initial pass: disable BillboardGui/SurfaceGui only (3D render & global volume are already off)
     taskSpawn(function()
         local okD, desc = pcall(function() return Workspace:GetDescendants() end)
         if okD and desc then
             local t0 = osClock()
             for i, inst in ipairs(desc) do
                 if not isCurrentRun() then break end
-                stripInst(inst)
-                if (i % 64) == 0 and (osClock() - t0) >= 0.002 then
+                local cls = inst.ClassName
+                if cls == "BillboardGui" or cls == "SurfaceGui" then
+                    pcall(disableGui, inst)
+                end
+                if (i % 128) == 0 and (osClock() - t0) >= 0.002 then
                     taskWait()
                     t0 = osClock()
                 end
@@ -692,11 +696,7 @@ taskSpawn(function()
         end
     end)
 
-    local conn = Workspace.DescendantAdded:Connect(function(inst)
-        if isCurrentRun() then stripInst(inst) end
-    end)
     if gEnv then
-        gEnv.__XUANTAM_HEADLESS_CONN = conn
         gEnv.__XUANTAM_HEADLESS_DONE = true
     end
 
@@ -709,18 +709,34 @@ taskSpawn(function()
         if DISABLE_3D_RENDER then
             pcall(function() RunService:Set3dRenderingEnabled(false) end)
         end
-        if (tickCount % 2) == 0 then
-            pcall(collectgarbage, "step", 200)
-        end
-        if (tickCount % 20) == 0 then
+        if (tickCount % 120) == 0 then
             reapplyDynamicFastFlags()
         end
     end
 end)
 """
 
-LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.0: Local File-System Heartbeat Bridge (Zero Network Upload)
-local BRIDGE_VER = 18
+
+def build_lua_headless_ram(idle_fps: int = 5) -> str:
+    """Generates xuantam_headless_ram.lua with clamped idle_fps (3..15) and versioned signature."""
+    try:
+        fps = max(3, min(15, int(idle_fps)))
+    except (TypeError, ValueError):
+        fps = 5
+    target_fps = max(10, fps)
+    sig = f"xuantam_v94_ultralight_{fps}fps"
+    return (
+        _LUA_HEADLESS_RAM_TEMPLATE
+        .replace("__HEADLESS_CFG_SIG__", sig)
+        .replace("__TARGET_FPS_CAP__", str(target_fps))
+        .replace("__IDLE_FPS_CAP__", str(fps))
+    )
+
+
+LUA_HEADLESS_RAM = build_lua_headless_ram(5)
+
+LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.2: Local File-System Heartbeat Bridge (Zero Network Upload)
+local BRIDGE_VER = 20
 local gEnv = (type(getgenv) == "function" and getgenv()) or nil
 if gEnv and gEnv.__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
 if gEnv then
@@ -742,8 +758,9 @@ end
 
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
-local RunService = game:GetService("RunService")
 local GuiService = game:GetService("GuiService")
+local Workspace = nil
+pcall(function() Workspace = game:GetService("Workspace") end)
 local CoreGui = nil
 pcall(function() CoreGui = game:GetService("CoreGui") end)
 local ReplicatedStorage = nil
@@ -753,7 +770,6 @@ local taskSpawn = task.spawn
 local osClock = os.clock
 local osTime = os.time
 local mathFloor = math.floor
-local mathMax = math.max
 local mathHuge = math.huge
 local stringSub = string.sub
 local stringMatch = string.match
@@ -778,10 +794,11 @@ taskSpawn(function()
     ensureDirs()
     local hbPath = acctDir .. "/heartbeat.json"
 
-    local frames = 0
-    local lastWin = osClock()
     local teleportState = ""
     local teleportTs = 0
+    local lastWriteClock = -1e9
+    local prevWorldReady = nil
+    local prevTeleportState = nil
 
     local hugeCount = -1
     local titanicCount = -1
@@ -791,11 +808,6 @@ taskSpawn(function()
     local cachedSaveMod = nil
     local cachedPetsDir = nil
     local cachedCurrencyCmds = nil
-
-    local hbConn = RunService.Heartbeat:Connect(function()
-        frames = frames + 1
-    end)
-    if gEnv then gEnv.__XUANTAM_BRIDGE_HB_CONN = hbConn end
 
     pcall(function()
         local tpConn = lp.OnTeleport:Connect(function(tpState)
@@ -814,9 +826,6 @@ taskSpawn(function()
     end)
 
     local function scanPs99Assets(nowClock)
-        lastAssetScan = nowClock
-        assetScannedOnce = true
-
         local saveData = nil
         pcall(function()
             if not cachedSaveMod and ReplicatedStorage then
@@ -952,6 +961,12 @@ taskSpawn(function()
         if g >= 0 then
             gemsCount = g
         end
+        if hugeCount >= 0 and gemsCount >= 0 then
+            assetScannedOnce = true
+            lastAssetScan = nowClock
+        elseif assetScannedOnce then
+            lastAssetScan = nowClock
+        end
     end
 
     local function detectDisconnect()
@@ -1002,20 +1017,8 @@ taskSpawn(function()
         return "", "", false
     end
 
-    local function writeHb()
+    local function writeHb(forceWrite)
         local now = osClock()
-        local dt = mathMax(now - lastWin, 0.5)
-        local fps = mathFloor((frames / dt) + 0.5)
-        frames = 0
-        lastWin = now
-
-        local pingMs = 0
-        pcall(function()
-            if lp.GetNetworkPing then
-                pingMs = mathFloor(lp:GetNetworkPing() * 1000 + 0.5)
-            end
-        end)
-
         local gameLoaded = false
         pcall(function() gameLoaded = (game:IsLoaded() == true) end)
         local worldReady = gameLoaded
@@ -1031,23 +1034,40 @@ taskSpawn(function()
             end)
         end
 
-        if isPs99 and worldReady == true and (not assetScannedOnce or (now - lastAssetScan) >= 30) then
-            pcall(scanPs99Assets, now)
-        end
-
         if teleportState ~= "" and (osTime() - teleportTs) > 90 then
             teleportState = ""
         end
 
         local errStr, errMsg, hasPrompt = detectDisconnect()
+        local stateChanged = (prevWorldReady ~= worldReady) or (prevTeleportState ~= teleportState)
+        if not forceWrite and not hasPrompt and not stateChanged and (now - lastWriteClock) < 15.0 then
+            return
+        end
+
+        lastWriteClock = now
+        prevWorldReady = worldReady
+        prevTeleportState = teleportState
+
+        if isPs99 and worldReady == true and (not assetScannedOnce or (now - lastAssetScan) >= 60) then
+            pcall(scanPs99Assets, now)
+        end
+
+        local dgt = -1
+        pcall(function()
+            if Workspace and Workspace.DistributedGameTime ~= nil then
+                local v = tonumber(Workspace.DistributedGameTime)
+                if v and v == v and v >= 0 and v < mathHuge then
+                    dgt = mathFloor(v)
+                end
+            end
+        end)
+
         local payload = {
             user_id = uid,
             username = lp.Name,
             game_id = game.GameId,
             place_id = game.PlaceId,
             job_id = game.JobId,
-            fps = fps,
-            ping_ms = pingMs,
             headless = (gEnv and gEnv.__XUANTAM_HEADLESS_DONE == true) or false,
             game_loaded = gameLoaded,
             world_ready = worldReady,
@@ -1059,6 +1079,7 @@ taskSpawn(function()
             huge_count = hugeCount,
             titanic_count = titanicCount,
             gems = gemsCount,
+            dgt = dgt,
             ts = osTime(),
         }
         local ok, enc = pcall(HttpService.JSONEncode, HttpService, payload)
@@ -1070,11 +1091,11 @@ taskSpawn(function()
         end
     end
 
-    pcall(writeHb)
+    pcall(writeHb, true)
     while isCurrentBridge() do
-        taskWait(8.0)
+        taskWait(5.0)
         if not isCurrentBridge() then break end
-        pcall(writeHb)
+        pcall(writeHb, false)
     end
 end)
 """
@@ -1593,6 +1614,24 @@ class HwidResetWorker:
                 self._log_cb(f"{'[HWID OK]' if ok else '[HWID !]'} ({reason}) {msg}")
 
 
+_RE_NON_TAG_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+_RE_NON_ALNUM = re.compile(r"[^A-Za-z0-9]+")
+
+
+def get_machine_tag(cfg: dict[str, object] | None = None) -> str:
+    """Returns configured machine_name or compact '<model>-<last4_android_id>' from cached HW info."""
+    if cfg is not None:
+        custom = str(cfg.get("machine_name", "") or "").strip()
+        if custom:
+            return custom[:40]
+    dev_model, dev_aid = get_device_hw_info()
+    raw_model = (dev_model or "Device").strip()
+    compact_model = _RE_NON_TAG_CHARS.sub("-", raw_model).strip("-")[:18] or "Device"
+    clean_aid = _RE_NON_ALNUM.sub("", (dev_aid or ""))
+    aid_tail = clean_aid[-4:].lower() if len(clean_aid) >= 4 else (clean_aid.lower() or "0000")
+    return f"{compact_model}-{aid_tail}"
+
+
 class DiscordWebhookNotifier:
     """Async bounded Discord webhook queue honoring HTTP 429 Retry-After & dedup."""
 
@@ -1648,11 +1687,14 @@ class DiscordWebhookNotifier:
                 oldest = sorted(self._dedup_ts.items(), key=lambda kv: kv[1])[:32]
                 for k, _ in oldest:
                     self._dedup_ts.pop(k, None)
+            mtag = get_machine_tag(self._cfg)
+            tag_prefix = f"[{mtag}]"
+            full_title = title if title.startswith(tag_prefix) else f"{tag_prefix} {title}"
             embed: dict[str, object] = {
-                "title": title[:250],
+                "title": full_title[:250],
                 "description": description[:1800],
                 "color": color,
-                "footer": {"text": f"XUANTAM REJOIN v{APP_VERSION} • PS99"},
+                "footer": {"text": f"{tag_prefix} XUANTAM REJOIN v{APP_VERSION} • PS99"},
             }
             if fields:
                 embed["fields"] = fields[:10]
@@ -2087,6 +2129,48 @@ _CACHED_AUTOEXEC_TS = 0.0
 _AUTOEXEC_STAT_CACHE: dict[str, tuple[int, int]] = {}
 
 
+def _dedup_existing_dirs(paths: list[str]) -> list[str]:
+    """Deduplicates paths aliasing the same physical Android dir (/storage/emulated/0, /sdcard, /data/media/0)."""
+    seen_ino: set[tuple[int, int]] = set()
+    seen_real: set[str] = set()
+    out: list[str] = []
+    for p in paths:
+        if not p:
+            continue
+        try:
+            st = os.stat(p)
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_ino != 0:
+                ino_key = (st.st_dev, st.st_ino)
+                if ino_key in seen_ino:
+                    continue
+                seen_ino.add(ino_key)
+                out.append(p)
+                continue
+        except OSError:
+            pass
+        # Fallback for not-yet-created dirs or virtual FS with st_ino == 0
+        norm = p.rstrip("/") or p
+        parent = os.path.dirname(norm)
+        base = os.path.basename(norm)
+        real_key = ""
+        if parent:
+            try:
+                pst = os.stat(parent)
+                if stat.S_ISDIR(pst.st_mode) and pst.st_ino != 0:
+                    real_key = f"p:{pst.st_dev}:{pst.st_ino}:{base}"
+            except OSError:
+                pass
+        if not real_key:
+            real_key = os.path.realpath(p)
+        if real_key in seen_real:
+            continue
+        seen_real.add(real_key)
+        out.append(p)
+    return out
+
+
 def _discover_autoexecute_dirs(known_pkgs: list[str] | None = None, force: bool = False) -> list[str]:
     global _CACHED_AUTOEXEC_DIRS, _CACHED_AUTOEXEC_PKGS, _CACHED_AUTOEXEC_TS
     pkgs_key = tuple(sorted(known_pkgs or []))
@@ -2100,7 +2184,7 @@ def _discover_autoexecute_dirs(known_pkgs: list[str] | None = None, force: bool 
         if path and path not in found:
             found.append(path)
 
-    for sroot in STORAGE_ROOTS:
+    for sroot in _dedup_existing_dirs(list(STORAGE_ROOTS)):
         if not os.path.isdir(sroot):
             continue
         for ex in EXECUTOR_NAMES:
@@ -2130,6 +2214,7 @@ def _discover_autoexecute_dirs(known_pkgs: list[str] | None = None, force: bool 
         if os.path.isdir(os.path.dirname(os.path.dirname(default_delta))):
             _add(default_delta)
 
+    dedup_storage = _dedup_existing_dirs(list(STORAGE_ROOTS))
     for p in pkgs_key:
         ddir = get_pkg_data_dir(p)
         for pat in (
@@ -2144,7 +2229,7 @@ def _discover_autoexecute_dirs(known_pkgs: list[str] | None = None, force: bool 
         for ex_sub in ("Delta", "Noka"):
             if os.path.isdir(f"{ddir}/files/{ex_sub}"):
                 _add(f"{ddir}/files/{ex_sub}/Autoexecute")
-        for sroot in STORAGE_ROOTS:
+        for sroot in dedup_storage:
             ext_pkg = f"{sroot}/Android/data/{p}/files"
             if os.path.isdir(ext_pkg):
                 for hit in glob.glob(f"{ext_pkg}/*/Autoexecute") + glob.glob(f"{ext_pkg}/*/autoexec"):
@@ -2153,15 +2238,22 @@ def _discover_autoexecute_dirs(known_pkgs: list[str] | None = None, force: bool 
                     if os.path.isdir(f"{ext_pkg}/{ex_sub}"):
                         _add(f"{ext_pkg}/{ex_sub}/Autoexecute")
 
-    _CACHED_AUTOEXEC_DIRS = found
+    deduped = _dedup_existing_dirs(found)
+    _CACHED_AUTOEXEC_DIRS = deduped
     _CACHED_AUTOEXEC_PKGS = pkgs_key
     _CACHED_AUTOEXEC_TS = now_m
-    return found
+    return deduped
 
 
-def verify_and_repair_autoexecute(known_pkgs: list[str] | None = None, force_rewrite: bool = False) -> tuple[int, int, int]:
+def verify_and_repair_autoexecute(
+    known_pkgs: list[str] | None = None,
+    force_rewrite: bool = False,
+    idle_fps: int = 5,
+) -> tuple[int, int, int]:
     """Stat-gated Lua deployer: only opens/writes/chowns files when missing or modified."""
     target_dirs = _discover_autoexecute_dirs(known_pkgs, force=force_rewrite)
+    scripts_to_deploy = dict(LUA_SCRIPTS_MAP)
+    scripts_to_deploy["xuantam_headless_ram.lua"] = build_lua_headless_ram(idle_fps)
     dirs_checked = 0
     files_repaired = 0
     files_ok = 0
@@ -2197,7 +2289,7 @@ def verify_and_repair_autoexecute(known_pkgs: list[str] | None = None, force_rew
                 except OSError:
                     pass
 
-        for fname, content in LUA_SCRIPTS_MAP.items():
+        for fname, content in scripts_to_deploy.items():
             fpath = os.path.join(d, fname)
             need_write = force_rewrite
             if not need_write:
@@ -2248,21 +2340,32 @@ def verify_and_repair_autoexecute(known_pkgs: list[str] | None = None, force_rew
     return dirs_checked, files_repaired, files_ok
 
 
-def deploy_lua_scripts(known_pkgs: list[str] | None = None) -> int:
-    _, repaired, ok = verify_and_repair_autoexecute(known_pkgs=known_pkgs, force_rewrite=True)
+def deploy_lua_scripts(known_pkgs: list[str] | None = None, idle_fps: int = 5) -> int:
+    _, repaired, ok = verify_and_repair_autoexecute(known_pkgs=known_pkgs, force_rewrite=True, idle_fps=idle_fps)
     return repaired + ok
 
 
 class HeartbeatReader:
-    """Stat-cached reader for bridge heartbeat.json and optional farm_heartbeat.json."""
+    """Stat-cached reader with direct uid path fast-path (0 os.listdir in steady-state)."""
 
-    __slots__ = ("_cache_pkgs", "_cache_ts", "_file_cache", "_roots")
+    __slots__ = (
+        "_cache_pkgs",
+        "_cache_ts",
+        "_file_cache",
+        "_last_full_scan_mono",
+        "_roots",
+        "_uid_farm_path",
+        "_uid_hb_path",
+    )
 
     def __init__(self) -> None:
         self._roots: list[str] = []
         self._cache_pkgs: tuple[str, ...] = ()
         self._cache_ts = 0.0
+        self._last_full_scan_mono = -1e9
         self._file_cache: dict[str, tuple[int, int, dict[str, object]]] = {}
+        self._uid_hb_path: dict[str, str] = {}
+        self._uid_farm_path: dict[str, str] = {}
 
     def _discover_roots(self, known_pkgs: list[str] | None = None) -> list[str]:
         pkgs_key = tuple(sorted(known_pkgs or []))
@@ -2275,7 +2378,8 @@ class HeartbeatReader:
             if p and p not in roots:
                 roots.append(p)
 
-        for sroot in STORAGE_ROOTS:
+        dedup_storage = _dedup_existing_dirs(list(STORAGE_ROOTS))
+        for sroot in dedup_storage:
             for ex in EXECUTOR_NAMES:
                 _add(os.path.join(sroot, ex, "Workspace", "oc_bridge"))
             for extra in glob.glob(f"{sroot}/*/Workspace/oc_bridge") + glob.glob(f"{sroot}/*/workspace/oc_bridge"):
@@ -2284,13 +2388,14 @@ class HeartbeatReader:
             ddir = get_pkg_data_dir(p)
             for pkg_ws in glob.glob(f"{ddir}/files/*/Workspace/oc_bridge") + glob.glob(f"{ddir}/files/*/workspace/oc_bridge"):
                 _add(pkg_ws)
-            for sroot in STORAGE_ROOTS:
+            for sroot in dedup_storage:
                 for ext_ws in glob.glob(f"{sroot}/Android/data/{p}/files/*/Workspace/oc_bridge"):
                     _add(ext_ws)
-        self._roots = roots
+        deduped = _dedup_existing_dirs(roots)
+        self._roots = deduped
         self._cache_pkgs = pkgs_key
         self._cache_ts = now_m
-        return roots
+        return deduped
 
     def _read_json_if_changed(self, path: str) -> dict[str, object] | None:
         try:
@@ -2320,9 +2425,9 @@ class HeartbeatReader:
         known_pkgs: list[str] | None = None,
         extra_filename: str = "",
         roots_override: list[str] | None = None,
+        known_uids: list[str] | set[str] | None = None,
     ) -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]], dict[str, dict[str, object]], dict[str, dict[str, object]]]:
         """Returns (hb_by_uid, hb_by_user, farm_by_uid, farm_by_user)."""
-        roots = roots_override if roots_override is not None else self._discover_roots(known_pkgs)
         hb_uid: dict[str, dict[str, object]] = {}
         hb_user: dict[str, dict[str, object]] = {}
         farm_uid: dict[str, dict[str, object]] = {}
@@ -2344,6 +2449,40 @@ class HeartbeatReader:
                 if not prev_n or ts >= int(prev_n.get("ts", 0) or 0):
                     by_n[uname] = obj
 
+        now_m = time.monotonic()
+        uid_targets = [str(u).strip() for u in (known_uids or ()) if str(u).strip()]
+        # Direct stat fast-path: 0 os.listdir when every known uid has a valid cached path & within 120s
+        if (
+            roots_override is None
+            and uid_targets
+            and (now_m - self._last_full_scan_mono) < 120.0
+            and all(u in self._uid_hb_path for u in uid_targets)
+        ):
+            fast_ok = True
+            for u in uid_targets:
+                hb_path = self._uid_hb_path[u]
+                obj = self._read_json_if_changed(hb_path)
+                if obj is None:
+                    self._uid_hb_path.pop(u, None)
+                    self._uid_farm_path.pop(u, None)
+                    fast_ok = False
+                    break
+                _merge(obj, hb_uid, hb_user)
+                if extra_filename:
+                    farm_path = self._uid_farm_path.get(u) or os.path.join(os.path.dirname(hb_path), extra_filename)
+                    fobj = self._read_json_if_changed(farm_path)
+                    if fobj is not None:
+                        self._uid_farm_path[u] = farm_path
+                        _merge(fobj, farm_uid, farm_user)
+            if fast_ok:
+                return hb_uid, hb_user, farm_uid, farm_user
+            # Reset partial results before falling back to full scan
+            hb_uid.clear()
+            hb_user.clear()
+            farm_uid.clear()
+            farm_user.clear()
+
+        roots = _dedup_existing_dirs(roots_override) if roots_override is not None else self._discover_roots(known_pkgs)
         for root in roots:
             if not os.path.isdir(root):
                 continue
@@ -2353,13 +2492,27 @@ class HeartbeatReader:
                 continue
             for sub in entries:
                 sub_dir = os.path.join(root, sub)
-                obj = self._read_json_if_changed(os.path.join(sub_dir, "heartbeat.json"))
+                hb_path = os.path.join(sub_dir, "heartbeat.json")
+                obj = self._read_json_if_changed(hb_path)
                 if obj is not None:
                     _merge(obj, hb_uid, hb_user)
+                    uid_key = str(obj.get("user_id") or sub).strip()
+                    if uid_key:
+                        if len(self._uid_hb_path) >= 256:
+                            self._uid_hb_path.clear()
+                        self._uid_hb_path[uid_key] = hb_path
                 if extra_filename:
-                    fobj = self._read_json_if_changed(os.path.join(sub_dir, extra_filename))
+                    farm_path = os.path.join(sub_dir, extra_filename)
+                    fobj = self._read_json_if_changed(farm_path)
                     if fobj is not None:
                         _merge(fobj, farm_uid, farm_user)
+                        fuid_key = str(fobj.get("user_id") or sub).strip()
+                        if fuid_key:
+                            if len(self._uid_farm_path) >= 256:
+                                self._uid_farm_path.clear()
+                            self._uid_farm_path[fuid_key] = farm_path
+        if roots_override is None:
+            self._last_full_scan_mono = now_m
         return hb_uid, hb_user, farm_uid, farm_user
 
 
@@ -2575,6 +2728,107 @@ _ENGINE_SO_HINTS = (
 )
 
 
+def acquire_engine_lock(lock_path: str) -> tuple[object | None, int]:
+    """Acquires an exclusive non-blocking flock on lock_path.
+    Returns (file_handle, 0) on success, or (None, holder_pid) if locked by another process.
+    """
+    ensure_dirs(os.path.dirname(lock_path) or BASE_DIR)
+    try:
+        lock_file = open(lock_path, "a+", encoding="utf-8")  # noqa: SIM115 (kept open for flock lifetime)
+    except OSError as exc:
+        _LOGGER.warning("Cannot open engine lock %s: %s", lock_path, exc)
+        return None, -1
+    if fcntl is not None:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            holder_pid = 0
+            try:
+                lock_file.seek(0)
+                raw = lock_file.read(64).strip()
+                if raw.isdigit():
+                    holder_pid = int(raw)
+            except OSError:
+                pass
+            try:
+                lock_file.close()
+            except OSError:
+                pass
+            return None, holder_pid
+    try:
+        lock_file.seek(0)
+        lock_file.truncate()
+        lock_file.write(f"{os.getpid()}\n")
+        lock_file.flush()
+    except OSError:
+        pass
+    return lock_file, 0
+
+
+def release_engine_lock(lock_fd: object | None) -> None:
+    if lock_fd is None:
+        return
+    try:
+        if fcntl is not None and hasattr(lock_fd, "fileno"):
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if hasattr(lock_fd, "close"):
+            lock_fd.close()
+    except OSError:
+        pass
+
+
+def tune_android_os_for_farming(
+    shell: PersistentShell | None = None,
+    swaps_path: str = "/proc/swaps",
+    vm_root: str = "/proc/sys/vm",
+) -> list[str]:
+    """One-shot reversible root Android OS tuning (Doze off, animations 0, ZRAM-only VM params).
+    Never disables GMS or changes wm size/density.
+    """
+    applied: list[str] = []
+
+    def _run_one(cmd_str: str, argv: list[str]) -> bool:
+        if shell is not None:
+            rc, _ = shell.run(cmd_str, timeout=5.0)
+            return rc == 0
+        rc, _, _ = run_cmd(argv, timeout=5.0)
+        return rc == 0
+
+    if _run_one("dumpsys deviceidle disable", ["dumpsys", "deviceidle", "disable"]):
+        applied.append("doze=off")
+
+    anim_ok = True
+    for prop in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+        if not _run_one(f"settings put global {prop} 0", ["settings", "put", "global", prop, "0"]):
+            anim_ok = False
+    if anim_ok:
+        applied.append("anim=0")
+
+    has_zram = False
+    try:
+        with open(swaps_path, "r", encoding="utf-8", errors="ignore") as f:
+            has_zram = "zram" in f.read(8192).lower()
+    except OSError:
+        has_zram = False
+
+    if has_zram:
+        for fname, val, label in (
+            ("swappiness", "100", "swappiness=100"),
+            ("page-cluster", "0", "page-cluster=0"),
+        ):
+            target = os.path.join(vm_root, fname)
+            try:
+                with open(target, "w", encoding="utf-8") as vf:
+                    vf.write(f"{val}\n")
+                applied.append(label)
+            except OSError:
+                pass
+    return applied
+
+
 def ensure_system_path() -> None:
     cur_path = os.environ.get("PATH", "")
     extra_bins = ("/system/bin", "/system/xbin", "/vendor/bin", "/sbin", "/su/bin", "/magisk/.core/bin")
@@ -2585,27 +2839,50 @@ def ensure_system_path() -> None:
     os.environ["PATH"] = ":".join(parts)
 
 
-def get_pkg_data_dir(pkg: str) -> str:
+_PKG_DIR_CACHE: dict[str, tuple[str, str]] = {}
+_LAUNCHER_COMP_CACHE: dict[str, str] = {}
+_VNG_PKG_CACHE: dict[str, bool] = {}
+
+
+def _invalidate_pkg_caches(pkg: str) -> None:
+    if not pkg:
+        return
+    _PKG_DIR_CACHE.pop(pkg, None)
+    _VNG_PKG_CACHE.pop(pkg, None)
+    prefix = f"{pkg}:"
+    for k in [key for key in _LAUNCHER_COMP_CACHE if key == pkg or key.startswith(prefix)]:
+        _LAUNCHER_COMP_CACHE.pop(k, None)
+
+
+def _resolve_pkg_dir_and_uid(pkg: str) -> tuple[str, str]:
+    cached = _PKG_DIR_CACHE.get(pkg)
+    if cached is not None:
+        return cached
     p0 = f"/data/data/{pkg}"
     if os.path.isdir(p0):
-        return p0
+        res = (p0, "0")
+        if len(_PKG_DIR_CACHE) >= 256:
+            _PKG_DIR_CACHE.clear()
+        _PKG_DIR_CACHE[pkg] = res
+        return res
     for hit in sorted(glob.glob(f"/data/user/*/{pkg}")):
         if os.path.isdir(hit):
-            return hit
-    return p0
+            parts = hit.split("/")
+            uid = parts[3] if len(parts) >= 4 and parts[3].isdigit() else "0"
+            res = (hit, uid)
+            if len(_PKG_DIR_CACHE) >= 256:
+                _PKG_DIR_CACHE.clear()
+            _PKG_DIR_CACHE[pkg] = res
+            return res
+    return p0, "0"
+
+
+def get_pkg_data_dir(pkg: str) -> str:
+    return _resolve_pkg_dir_and_uid(pkg)[0]
 
 
 def get_pkg_user_id(pkg: str) -> str:
-    if os.path.isdir(f"/data/data/{pkg}"):
-        return "0"
-    for hit in sorted(glob.glob(f"/data/user/*/{pkg}")):
-        parts = hit.split("/")
-        if len(parts) >= 4 and parts[3].isdigit():
-            return parts[3]
-    return "0"
-
-
-_VNG_PKG_CACHE: dict[str, bool] = {}
+    return _resolve_pkg_dir_and_uid(pkg)[1]
 
 
 def is_vng_package(pkg: str) -> bool:
@@ -2885,6 +3162,7 @@ def sync_package_map(
     for p in list(pkg_map.keys()):
         if p not in live_set:
             del pkg_map[p]
+            _invalidate_pkg_caches(p)
             removed.append(p)
             changed = True
 
@@ -2898,6 +3176,7 @@ def sync_package_map(
         )
         for p in live_pkgs:
             if p not in pkg_map:
+                _invalidate_pkg_caches(p)
                 uname, uid = extract_account_info(p)
                 vng = is_vng_package(p)
                 pkg_map[p] = {
@@ -2959,7 +3238,7 @@ def _wait_for_pkg_pid(pkg: str, timeout_sec: float = 8.0) -> bool:
     while time.monotonic() < deadline:
         if pkg in get_running_pids([pkg]):
             return True
-        time.sleep(0.5)
+        time.sleep(0.8)
     return pkg in get_running_pids([pkg])
 
 
@@ -3131,6 +3410,10 @@ def get_device_hw_info() -> tuple[str, str]:
 
 
 def _resolve_launcher_component(pkg: str, user_id: str = "0", shell: PersistentShell | None = None) -> str:
+    cache_key = f"{pkg}:{user_id}"
+    cached = _LAUNCHER_COMP_CACHE.get(cache_key)
+    if cached:
+        return cached
     cmd_bin = "/system/bin/cmd" if os.path.exists("/system/bin/cmd") else "cmd"
     if shell is not None:
         rc, out = shell.run(f"{cmd_bin} package resolve-activity --brief --user {user_id} {pkg}", timeout=6)
@@ -3140,6 +3423,9 @@ def _resolve_launcher_component(pkg: str, user_id: str = "0", shell: PersistentS
         for line in reversed(out.splitlines()):
             line = line.strip()
             if "/" in line and not line.startswith("priority"):
+                if len(_LAUNCHER_COMP_CACHE) >= 256:
+                    _LAUNCHER_COMP_CACHE.clear()
+                _LAUNCHER_COMP_CACHE[cache_key] = line
                 return line
     return ""
 
@@ -3487,7 +3773,9 @@ class SystemAdapter:
             elif pkg not in get_running_pids([pkg]):
                 self.log_tailer.reset(pkg)
                 return True
-            time.sleep(0.3)
+            time.sleep(0.6)
+        if old_pid > 0 and _check_single_pid_matches(old_pid, pkg):
+            return False
         if pkg not in get_running_pids([pkg]):
             self.log_tailer.reset(pkg)
             return True
@@ -3511,6 +3799,61 @@ class SystemAdapter:
         )
         pid = get_running_pids([pkg]).get(pkg, 0) if ok else 0
         return ok, pid
+
+    def resend_deeplink(self, pkg: str, launch_uri: str) -> bool:
+        """Sends a single VIEW deeplink intent to an already-running package without force-stopping it."""
+        ensure_system_path()
+        uri = (launch_uri or "").strip()
+        if uri and uri.lower().startswith(("http://", "https://", "roblox-player:")):
+            conv = convert_share_link_to_protocol(uri)
+            if conv:
+                uri = conv
+        if not uri:
+            return False
+        am_bin = "/system/bin/am" if os.path.exists("/system/bin/am") else "am"
+        user_id = get_pkg_user_id(pkg)
+        cmd = (
+            f"{am_bin} start --user {_sh_quote(user_id)} -p {_sh_quote(pkg)} "
+            f"-a android.intent.action.VIEW -d {_sh_quote(uri)} -f 0x20000000"
+        )
+        rc, out = self.shell.run(cmd, timeout=10.0)
+        return rc == 0 and "error:" not in (out or "").lower()
+
+    def read_pid_metrics(self, pid: int) -> tuple[float, int]:
+        """O(1) single-open /proc/<pid>/stat read returning (rss_mb, utime+stime_ticks); falls back to VmRSS."""
+        if pid <= 0:
+            return 0.0, -1
+        rss_mb = 0.0
+        proc_ticks = -1
+        stat_ok = False
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
+                raw = f.read()
+            stat_ok = True
+            rparen = raw.rfind(")")
+            if rparen != -1:
+                fields = raw[rparen + 2 :].split()
+                if len(fields) > 12:
+                    proc_ticks = int(fields[11]) + int(fields[12])
+                if len(fields) > 21:
+                    rss_pages = int(fields[21])
+                    if rss_pages > 0:
+                        page_sz = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+                        rss_mb = round((rss_pages * page_sz) / 1048576.0, 1)
+        except (OSError, ValueError):
+            proc_ticks = -1
+        if stat_ok and rss_mb <= 0.0:
+            try:
+                with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if line.startswith("VmRSS:"):
+                            parts = line.split()
+                            if len(parts) >= 2 and parts[1].isdigit():
+                                rss_mb = round(int(parts[1]) / 1024.0, 1)
+                            break
+            except OSError:
+                pass
+        return rss_mb, proc_ticks
 
     def clear_transient_cache(self, pkg: str) -> None:
         clear_package_transient_cache(pkg)
@@ -3543,8 +3886,11 @@ class SystemAdapter:
         if focused_pkg:
             result["_focused_pkg"] = focused_pkg
             result["_focused_act"] = focused_act
-            if focused_pkg in pkg_set and _RE_ROBLOX_APP_HOME.search(focused_act):
-                result[focused_pkg] = "ROBLOX_HOME"
+            if focused_pkg in pkg_set:
+                if _RE_ROBLOX_APP_HOME.search(focused_act):
+                    result[focused_pkg] = "ROBLOX_HOME"
+                elif _RE_ROBLOX_GAME_ACTIVITY.search(focused_act):
+                    result[focused_pkg] = "ROBLOX_IN_GAME"
             elif _RE_HOME_ACTIVITY_HINT.search(focused_pkg) or _RE_HOME_ACTIVITY_HINT.search(focused_act):
                 result["_launcher_home"] = focused_pkg
         return result
@@ -3615,15 +3961,21 @@ class SystemAdapter:
                 pass
         return sync_package_map(cfg, pkg_map, allow_auto_add=allow_auto_add)
 
-    def audit_autoexec_cached(self, known_pkgs: list[str], force_rewrite: bool = False) -> tuple[int, int, int]:
-        return verify_and_repair_autoexecute(known_pkgs, force_rewrite=force_rewrite)
+    def audit_autoexec_cached(
+        self,
+        known_pkgs: list[str],
+        force_rewrite: bool = False,
+        idle_fps: int = 5,
+    ) -> tuple[int, int, int]:
+        return verify_and_repair_autoexecute(known_pkgs, force_rewrite=force_rewrite, idle_fps=idle_fps)
 
     def read_heartbeats(
         self,
         known_pkgs: list[str],
         extra_filename: str = "",
+        known_uids: list[str] | set[str] | None = None,
     ) -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]], dict[str, dict[str, object]], dict[str, dict[str, object]]]:
-        return self.hb_reader.read_all(known_pkgs, extra_filename=extra_filename)
+        return self.hb_reader.read_all(known_pkgs, extra_filename=extra_filename, known_uids=known_uids)
 
     def tail_native_log(
         self,
@@ -3756,6 +4108,15 @@ class TabRuntime:
     huge_count: int = -1
     titanic_count: int = -1
     gems: int = -1
+    bridge_headless_done: bool = False
+    deeplink_retried: bool = False
+    log_joined_game: bool = False
+    last_dgt: int = -1
+    last_dgt_change_mono: float = 0.0
+    last_proc_ticks: int = -1
+    last_proc_tick_change_mono: float = 0.0
+    last_metrics_read_mono: float = 0.0
+    rss_mb: float = 0.0
     crash_mono: collections.deque = dataclasses.field(default_factory=lambda: collections.deque(maxlen=16))
     launch_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
 
@@ -3814,7 +4175,7 @@ class RejoinEngine:
         pkg_map: dict[str, dict[str, object]],
         adapter: SystemAdapter,
         bypass: bool = False,
-        force_kill_min: int = 0,
+        force_kill_min: int | None = None,
         notifier: DiscordWebhookNotifier | None = None,
         hwid_worker: HwidResetWorker | None = None,
         config_path: str = CONFIG_PATH,
@@ -3826,7 +4187,12 @@ class RejoinEngine:
         self.pkg_map = pkg_map
         self.adapter = adapter
         self.bypass = bypass
-        self.force_kill_min = max(0, int(force_kill_min))
+        self._force_kill_min_override: int | None = None if force_kill_min is None else max(0, int(force_kill_min))
+        self.force_kill_min = (
+            max(0, int(self._cfg_num("force_kill_min", 0)))
+            if self._force_kill_min_override is None
+            else self._force_kill_min_override
+        )
         self.notifier = notifier
         self.hwid_worker = hwid_worker
         self.config_path = config_path
@@ -3849,6 +4215,7 @@ class RejoinEngine:
         self.last_sync_mono = now_m
         self.last_autoexec_mono = now_m
         self.last_cache_drop_mono = -1e9
+        self.last_ram_rotate_mono = -1e9
         self.last_hb_write_mono = -1e9
         self.last_report_mono = now_m
         self.last_cfg_check_mono = now_m
@@ -3858,6 +4225,7 @@ class RejoinEngine:
         self.last_sys_ram_pct = 0.0
         self.last_avail_ram_mb = 2048.0
         self.global_paused_manual = False
+        self._booting_pkg: str = ""
         self.dirty = True
         self._need_initial_scan = True
         self.next_sleep_sec = float(self.cfg.get("active_loop_interval_sec", 3))
@@ -3865,6 +4233,7 @@ class RejoinEngine:
         self._control_lock = threading.Lock()
 
         stagger = max(1, int(self._cfg_num("launch_stagger_seconds", 35)))
+        seq_boot = bool(self.cfg.get("sequential_boot_wait_ready", True))
         for idx, p in enumerate(sorted(self.pkg_map.keys())):
             info = self.pkg_map[p]
             tab = TabRuntime(
@@ -3873,7 +4242,7 @@ class RejoinEngine:
                 reason="Chờ lượt mở đầu" if idx > 0 else "Chuẩn bị mở",
                 last_force_kill_mono=now_m,
                 queued_at_mono=now_m + (idx * 0.001),
-                backoff_until_mono=now_m + (idx * stagger) if idx > 0 else now_m,
+                backoff_until_mono=now_m if (seq_boot or idx == 0) else (now_m + (idx * stagger)),
                 queue_priority=1,
             )
             if info.get("place_id"):
@@ -3904,6 +4273,8 @@ class RejoinEngine:
             updated, status = load_config_with_status(self.config_path, fallback=self.cfg)
             if status in ("ok", "upgraded"):
                 self.cfg.update(updated)
+                if self._force_kill_min_override is None:
+                    self.force_kill_min = max(0, int(self._cfg_num("force_kill_min", 0)))
                 self.emit("INFO", "Đã nạp lại config.json nóng")
             elif status == "error":
                 self.emit("WARN", "config.json tạm lỗi cú pháp -> giữ nguyên cấu hình đang chạy")
@@ -3972,7 +4343,18 @@ class RejoinEngine:
         tab.huge_count = -1
         tab.titanic_count = -1
         tab.gems = -1
+        tab.bridge_headless_done = False
+        tab.deeplink_retried = False
+        tab.log_joined_game = False
+        tab.last_dgt = -1
+        tab.last_dgt_change_mono = 0.0
+        tab.last_proc_ticks = -1
+        tab.last_proc_tick_change_mono = 0.0
+        tab.last_metrics_read_mono = 0.0
+        tab.rss_mb = 0.0
         tab.last_force_kill_mono = now_m
+        if self._booting_pkg == tab.pkg:
+            self._booting_pkg = ""
 
     def _queue_tab(self, tab: TabRuntime, now_m: float, priority: int, reason: str, delay_sec: float = 0.0) -> None:
         tab.queue_priority = priority
@@ -4237,10 +4619,15 @@ class RejoinEngine:
         self._hot_reload_config(now_m)
 
         # Periodic autoexec audit (stat-gated, near-zero cost)
+        idle_fps = max(3, min(15, int(self._cfg_num("headless_idle_fps", 5))))
         autoexec_sec = max(12.0, self._cfg_num("autoexec_audit_sec", 12.0))
         if self.cfg.get("auto_deploy_lua", True) and (now_m - self.last_autoexec_mono) >= autoexec_sec:
             self.last_autoexec_mono = now_m
-            d_cnt, rep_cnt, _ = self.adapter.audit_autoexec_cached(sorted(self.tabs.keys()), force_rewrite=False)
+            d_cnt, rep_cnt, _ = self.adapter.audit_autoexec_cached(
+                sorted(self.tabs.keys()),
+                force_rewrite=False,
+                idle_fps=idle_fps,
+            )
             if rep_cnt > 0:
                 self.emit("INFO", f"Autoexec: tự khôi phục {rep_cnt} file Lua ({d_cnt} thư mục)")
 
@@ -4255,7 +4642,7 @@ class RejoinEngine:
             for ap in add_pkgs:
                 self.tabs[ap] = TabRuntime(pkg=ap, state=TabState.QUEUED_REJOIN, queued_at_mono=now_m, reason="App mới")
                 if self.cfg.get("auto_deploy_lua", True):
-                    self.adapter.audit_autoexec_cached([ap], force_rewrite=True)
+                    self.adapter.audit_autoexec_cached([ap], force_rewrite=True, idle_fps=idle_fps)
                 self.emit("INFO", f"Phát hiện app mới: {ap}")
 
         pkg_list = sorted(self.tabs.keys())
@@ -4323,7 +4710,13 @@ class RejoinEngine:
         farm_enabled = bool(self.cfg.get("farm_heartbeat_enabled", False))
         farm_fname = str(self.cfg.get("farm_heartbeat_filename", "farm_heartbeat.json")) if farm_enabled else ""
         if live_pids:
-            hb_uid, hb_user, farm_uid, farm_user = self.adapter.read_heartbeats(pkg_list, extra_filename=farm_fname)
+            live_uid_list = [str(self.pkg_map.get(p, {}).get("user_id", "") or "").strip() for p in live_pids]
+            known_uids = live_uid_list if (live_uid_list and all(live_uid_list)) else None
+            hb_uid, hb_user, farm_uid, farm_user = self.adapter.read_heartbeats(
+                pkg_list,
+                extra_filename=farm_fname,
+                known_uids=known_uids,
+            )
 
         # Gather params once per tick
         grace_sec = max(30.0, self._cfg_num("post_launch_grace_period", self._cfg_num("boot_grace_sec", 130.0)))
@@ -4332,11 +4725,20 @@ class RejoinEngine:
         hb_timeout = max(30.0, self._cfg_num("heartbeat_timeout_sec", 105.0))
         farm_timeout = max(30.0, self._cfg_num("farm_heartbeat_timeout_sec", 150.0))
         stable_reset_sec = max(60.0, self._cfg_num("stable_uptime_reset_seconds", 420.0))
+        deeplink_retry_sec = max(10.0, self._cfg_num("deeplink_retry_after_sec", 45.0))
+        not_in_game_timeout = max(deeplink_retry_sec + 10.0, self._cfg_num("not_in_game_timeout_sec", 115.0))
+        freeze_dgt_timeout = max(30.0, self._cfg_num("freeze_dgt_timeout_sec", 120.0))
+        proc_freeze_timeout = max(30.0, self._cfg_num("proc_freeze_timeout_sec", 90.0))
+        ram_rotate_free = self._cfg_num("ram_rotate_free_mb", 850.0)
         ps99_universe = int(self._cfg_num("ps99_universe_id", PS99_UNIVERSE_ID))
         log_tail_on = bool(self.cfg.get("enable_native_log_tail", True))
         dumpsys_on = bool(self.cfg.get("enable_dumpsys_verify", True))
         blocked_set = {str(x) for x in (self.cfg.get("blocked_accounts") or [])}  # type: ignore[union-attr]
         need_dumpsys_pkgs: list[str] = []
+        not_in_game_candidates: list[str] = []
+        bridge_not_in_game_pkgs: set[str] = set()
+        ejected_home_pkgs: set[str] = set()
+        no_hb_alive_candidates: list[str] = []
 
         for p in pkg_list:
             tab = self.tabs[p]
@@ -4426,6 +4828,34 @@ class RejoinEngine:
 
             uptime = now_m - tab.launched_mono
 
+            # --- LAYER 3 FREEZE CHECK (OS /proc RSS + CPU ticks, O(tabs), 25s throttled steady-state) ---
+            if (
+                tab.last_metrics_read_mono <= 0.0
+                or (now_m - tab.last_metrics_read_mono) >= 25.0
+                or tab.strikes > 0
+                or avail_ram_mb < ram_rotate_free
+            ):
+                rss_mb, proc_ticks = self.adapter.read_pid_metrics(pid)
+                tab.last_metrics_read_mono = now_m
+                tab.rss_mb = rss_mb
+                if proc_ticks >= 0:
+                    if tab.last_proc_ticks < 0 or proc_ticks != tab.last_proc_ticks:
+                        tab.last_proc_ticks = proc_ticks
+                        tab.last_proc_tick_change_mono = now_m
+                    elif (
+                        uptime >= 30.0
+                        and tab.last_proc_tick_change_mono > 0
+                        and (now_m - tab.last_proc_tick_change_mono) > proc_freeze_timeout
+                    ):
+                        if self._register_strike(tab, now_m, f"Treo tiến trình >{int(proc_freeze_timeout)}s"):
+                            self._kill_and_schedule(
+                                tab,
+                                now_m,
+                                ErrorPolicy("FREEZE_PROC", "LOCAL", "QUEUE", "Treo/đóng băng app"),
+                                source="proc_freeze",
+                            )
+                        continue
+
             # --- TIER 2: Stat-cached Bridge Heartbeat (+ optional Companion Farm Heartbeat) ---
             hb = hb_uid.get(uid) if uid else None
             if hb is None and uname != "Unknown":
@@ -4449,6 +4879,7 @@ class RejoinEngine:
                         tab.last_hb_observed_mono = now_m
                         tab.session_hb_seen = True
                         tab.no_hb_warned = False
+                    tab.bridge_headless_done = bool(hb.get("headless"))
                     for _hb_key, _tab_attr in (
                         ("huge_count", "huge_count"),
                         ("titanic_count", "titanic_count"),
@@ -4466,6 +4897,18 @@ class RejoinEngine:
                         if _int_v >= 0 and getattr(tab, _tab_attr) != _int_v:
                             setattr(tab, _tab_attr, _int_v)
                             self.dirty = True
+                    # Parse DistributedGameTime (dgt) for Layer 2 silent-freeze detection
+                    hb_dgt = -1
+                    _raw_dgt = hb.get("dgt")
+                    if (
+                        _raw_dgt is not None
+                        and not isinstance(_raw_dgt, bool)
+                        and not (isinstance(_raw_dgt, float) and not math.isfinite(_raw_dgt))
+                    ):
+                        try:
+                            hb_dgt = int(_raw_dgt)
+                        except (TypeError, ValueError):
+                            hb_dgt = -1
                     # Check explicit error from bridge immediately
                     if hb.get("error_prompt") or hb.get("error_code"):
                         ecode = str(hb.get("error_code") or "")
@@ -4482,7 +4925,11 @@ class RejoinEngine:
                         continue
 
                     # Check Universe-Aware PS99 sub-place transitions (never cut initial boot grace!)
-                    hb_place = str(hb.get("place_id") or "")
+                    hb_place = str(hb.get("place_id") or "").strip()
+                    hb_loaded = bool(hb.get("world_ready") or hb.get("game_loaded"))
+                    hb_not_in_game = (hb_place in ("", "0")) and not hb_loaded
+                    if not hb_not_in_game:
+                        tab.log_joined_game = True
                     try:
                         hb_uni = int(hb.get("game_id") or 0)
                     except (TypeError, ValueError):
@@ -4490,7 +4937,7 @@ class RejoinEngine:
                     tp_state = str(hb.get("teleport_state") or "")
                     if hb_uni > 0:
                         tab.last_universe_id = hb_uni
-                    place_changed = bool(hb_place and tab.last_place_id and hb_place != tab.last_place_id)
+                    place_changed = bool(hb_place and hb_place != "0" and tab.last_place_id and hb_place != tab.last_place_id)
                     same_universe = (hb_uni == ps99_universe) or (tab.last_universe_id == ps99_universe)
                     is_subplace_transition = (tp_state in ("Started", "InProgress")) or (
                         tab.session_world_ready and place_changed and same_universe and not hb.get("world_ready")
@@ -4502,74 +4949,104 @@ class RejoinEngine:
                             tab.healthy_since_mono = 0.0
                             self._set_state(tab, TabState.TRANSITIONING, f"Đổi map PS99 ({hb_place or '...'})")
                             self.emit("INFO", f"{p}: đang chuyển sub-place PS99 ({tab.last_place_id} -> {hb_place})")
-                        if hb_place:
+                        if hb_place and hb_place != "0":
                             tab.last_place_id = hb_place
                         # Stay in TRANSITIONING unless teleport_timeout_sec is exceeded
                         if (now_m - tab.transition_started_mono) <= teleport_timeout:
                             continue
                         self._kill_and_schedule(tab, now_m, classify_roblox_error("773", "teleport timeout"), source="teleport_timeout")
                         continue
-                    if hb_place:
+                    if hb_place and hb_place != "0":
                         tab.last_place_id = hb_place
 
-                    hb_age = now_m - tab.last_hb_observed_mono if tab.last_hb_observed_mono > 0 else 1e9
-                    if hb_age <= hb_timeout:
-                        if hb.get("world_ready") or hb.get("game_loaded"):
-                            # Optional companion farm heartbeat check (prefer farm_ts over alive ts)
-                            if farm_enabled:
-                                fhb = farm_uid.get(uid) if uid else None
-                                if fhb is None and uname != "Unknown":
-                                    fhb = farm_user.get(uname.lower())
-                                if fhb is not None:
-                                    try:
-                                        raw_farm_ts = int(fhb.get("farm_ts", 0) or 0)
-                                    except (TypeError, ValueError):
-                                        raw_farm_ts = 0
-                                    try:
-                                        raw_alive_ts = int(fhb.get("ts", 0) or 0)
-                                    except (TypeError, ValueError):
-                                        raw_alive_ts = 0
-                                    eff_fts = raw_farm_ts if raw_farm_ts > 0 else raw_alive_ts
-                                    farm_floor = tab.min_session_farm_ts if tab.min_session_farm_ts > 0 else int(tab.launched_wall - 3)
-                                    if eff_fts >= farm_floor and eff_fts > tab.last_farm_hb_ts:
-                                        tab.last_farm_hb_ts = eff_fts
-                                        tab.last_farm_hb_observed_mono = now_m
-                                        tab.farm_hb_seen = True
-                                if tab.farm_hb_seen and (now_m - tab.last_farm_hb_observed_mono) > farm_timeout:
-                                    if self._register_strike(tab, now_m, f"Farm đứng >{int(farm_timeout)}s"):
-                                        self._kill_and_schedule(
-                                            tab, now_m,
-                                            ErrorPolicy("FARM_FREEZE", "LOCAL", "QUEUE", "Treo script farm"),
-                                            source="farm_hb",
-                                        )
-                                    continue
+                    if hb_not_in_game:
+                        # Bridge reports empty/0 place_id & not loaded -> fall through to Tier 3 & not-in-game check
+                        bridge_not_in_game_pkgs.add(p)
+                    else:
+                        hb_age = now_m - tab.last_hb_observed_mono if tab.last_hb_observed_mono > 0 else 1e9
+                        if hb_age <= hb_timeout:
+                            if hb_loaded:
+                                # Optional companion farm heartbeat check (prefer farm_ts over alive ts)
+                                if farm_enabled:
+                                    fhb = farm_uid.get(uid) if uid else None
+                                    if fhb is None and uname != "Unknown":
+                                        fhb = farm_user.get(uname.lower())
+                                    if fhb is not None:
+                                        try:
+                                            raw_farm_ts = int(fhb.get("farm_ts", 0) or 0)
+                                        except (TypeError, ValueError):
+                                            raw_farm_ts = 0
+                                        try:
+                                            raw_alive_ts = int(fhb.get("ts", 0) or 0)
+                                        except (TypeError, ValueError):
+                                            raw_alive_ts = 0
+                                        eff_fts = raw_farm_ts if raw_farm_ts > 0 else raw_alive_ts
+                                        farm_floor = tab.min_session_farm_ts if tab.min_session_farm_ts > 0 else int(tab.launched_wall - 3)
+                                        if eff_fts >= farm_floor and eff_fts > tab.last_farm_hb_ts:
+                                            tab.last_farm_hb_ts = eff_fts
+                                            tab.last_farm_hb_observed_mono = now_m
+                                            tab.farm_hb_seen = True
+                                    if tab.farm_hb_seen and (now_m - tab.last_farm_hb_observed_mono) > farm_timeout:
+                                        if self._register_strike(tab, now_m, f"Farm đứng >{int(farm_timeout)}s"):
+                                            self._kill_and_schedule(
+                                                tab, now_m,
+                                                ErrorPolicy("FARM_FREEZE", "LOCAL", "QUEUE", "Treo script farm"),
+                                                source="farm_hb",
+                                            )
+                                        continue
 
-                            # Fully healthy!
-                            tab.session_world_ready = True
-                            tab.strikes = 0
-                            tab.suspected_reason = ""
-                            tab.transition_started_mono = 0.0
-                            if tab.healthy_since_mono <= 0:
-                                tab.healthy_since_mono = now_m
-                            # Reset retry_count ONLY after stable_uptime_reset_seconds of continuous HEALTHY
-                            if tab.retry_count > 0 and (now_m - tab.healthy_since_mono) >= stable_reset_sec:
-                                tab.retry_count = 0
-                                tab.executor_timeout_retried = False
-                                self.emit("OK", f"{p}: ổn định đủ {int(stable_reset_sec)}s -> reset retry_count=0")
-                            self._set_state(tab, TabState.HEALTHY, "Đang farm ổn")
-                        else:
-                            # Game still loading inside grace/loading timeout
-                            if tab.state == TabState.TRANSITIONING and (now_m - tab.transition_started_mono) <= teleport_timeout:
-                                continue
-                            if uptime <= loading_timeout:
-                                self._set_state(tab, TabState.LOADING, f"Đang tải map ({int(uptime)}s)")
-                            elif self._register_strike(tab, now_m, "Kẹt Loading quá hạn"):
-                                self._kill_and_schedule(
-                                    tab, now_m,
-                                    ErrorPolicy("LOAD_TIMEOUT", "LOCAL", "QUEUE", "Kẹt màn hình Loading"),
-                                    source="loading_timeout",
-                                )
-                        continue
+                                # --- LAYER 2 FREEZE CHECK (DistributedGameTime stuck while HEALTHY) ---
+                                was_transitioning = (tab.state == TabState.TRANSITIONING)
+                                if was_transitioning:
+                                    tab.last_dgt_change_mono = now_m
+                                    if hb_dgt > 0:
+                                        tab.last_dgt = hb_dgt
+                                elif tab.session_world_ready and hb_dgt > 0:
+                                    if tab.last_dgt <= 0 or hb_dgt != tab.last_dgt:
+                                        tab.last_dgt = hb_dgt
+                                        tab.last_dgt_change_mono = now_m
+                                    elif (
+                                        tab.last_dgt_change_mono > 0
+                                        and (now_m - tab.last_dgt_change_mono) > freeze_dgt_timeout
+                                    ):
+                                        if self._register_strike(tab, now_m, f"Đóng băng game >{int(freeze_dgt_timeout)}s"):
+                                            self._kill_and_schedule(
+                                                tab,
+                                                now_m,
+                                                ErrorPolicy("FREEZE_DGT", "LOCAL", "QUEUE", "Đóng băng game ngầm"),
+                                                source="dgt_freeze",
+                                            )
+                                        continue
+                                elif hb_dgt > 0 and tab.last_dgt <= 0:
+                                    tab.last_dgt = hb_dgt
+                                    tab.last_dgt_change_mono = now_m
+
+                                # Fully healthy!
+                                tab.session_world_ready = True
+                                tab.strikes = 0
+                                tab.suspected_reason = ""
+                                tab.transition_started_mono = 0.0
+                                if tab.healthy_since_mono <= 0:
+                                    tab.healthy_since_mono = now_m
+                                # Reset retry_count ONLY after stable_uptime_reset_seconds of continuous HEALTHY
+                                if tab.retry_count > 0 and (now_m - tab.healthy_since_mono) >= stable_reset_sec:
+                                    tab.retry_count = 0
+                                    tab.executor_timeout_retried = False
+                                    self.emit("OK", f"{p}: ổn định đủ {int(stable_reset_sec)}s -> reset retry_count=0")
+                                self._set_state(tab, TabState.HEALTHY, "Đang farm ổn")
+                            else:
+                                # Game still loading inside grace/loading timeout
+                                if tab.state == TabState.TRANSITIONING and (now_m - tab.transition_started_mono) <= teleport_timeout:
+                                    continue
+                                if uptime <= loading_timeout:
+                                    self._set_state(tab, TabState.LOADING, f"Đang tải map ({int(uptime)}s)")
+                                elif self._register_strike(tab, now_m, "Kẹt Loading quá hạn"):
+                                    self._kill_and_schedule(
+                                        tab, now_m,
+                                        ErrorPolicy("LOAD_TIMEOUT", "LOCAL", "QUEUE", "Kẹt màn hình Loading"),
+                                        source="loading_timeout",
+                                    )
+                            continue
 
             # --- TIER 3: Incremental Native Log Tail (only reads new bytes if stat changed) ---
             if log_tail_on:
@@ -4586,6 +5063,10 @@ class RejoinEngine:
                     skip_existing_on_attach=is_first_attach,
                 )
                 if lsig is not None:
+                    if lsig.teleporting or (lsig.place_id and str(lsig.place_id).strip() not in ("", "0")):
+                        tab.log_joined_game = True
+                    if lsig.ejected_home:
+                        ejected_home_pkgs.add(p)
                     if lsig.auth_issue:
                         policy = classify_roblox_error("AUTH", lsig.error_message)
                         self._kill_and_schedule(tab, now_m, policy, source="log_tail")
@@ -4618,7 +5099,8 @@ class RejoinEngine:
                 )
                 continue
 
-            if tab.session_hb_seen:
+            if tab.session_hb_seen and p not in bridge_not_in_game_pkgs:
+                # --- LAYER 1 FREEZE CHECK (Bridge HB silence > hb_timeout) ---
                 hb_age = now_m - tab.last_hb_observed_mono
                 if hb_age > hb_timeout:
                     if self._register_strike(tab, now_m, f"Treo HB >{int(hb_timeout)}s"):
@@ -4631,42 +5113,96 @@ class RejoinEngine:
                         need_dumpsys_pkgs.append(p)
                 continue
 
-            # Never received session HB yet -> respect post_launch_grace_period / loading_timeout
+            # App running without valid in-game session HB -> detect "opened app but never joined game"
+            if uptime >= deeplink_retry_sec and not tab.deeplink_retried and not tab.log_joined_game:
+                uri = str(info.get("launch_uri", f"roblox://placeId={PS99_PLACE_ID}"))
+                self.adapter.resend_deeplink(p, uri)
+                tab.deeplink_retried = True
+                self.emit("INFO", f"{p}: chưa vào game -> gửi lại deeplink")
+
+            if uptime >= not_in_game_timeout:
+                not_in_game_candidates.append(p)
+                if dumpsys_on and p not in need_dumpsys_pkgs:
+                    need_dumpsys_pkgs.append(p)
+
             if uptime <= max(grace_sec, loading_timeout):
                 self._set_state(tab, TabState.LOADING, f"Đang khởi động ({int(uptime)}s)")
             else:
-                if dumpsys_on:
+                if dumpsys_on and p not in need_dumpsys_pkgs:
                     need_dumpsys_pkgs.append(p)
-                if not tab.executor_timeout_retried:
+                if not tab.log_joined_game or p in bridge_not_in_game_pkgs or p in ejected_home_pkgs:
+                    if p not in not_in_game_candidates:
+                        not_in_game_candidates.append(p)
+                elif not tab.executor_timeout_retried:
                     if self._register_strike(tab, now_m, "Chưa nhận HB"):
                         tab.executor_timeout_retried = True
                         if self.cfg.get("auto_deploy_lua", True):
-                            self.adapter.audit_autoexec_cached([p], force_rewrite=True)
+                            self.adapter.audit_autoexec_cached([p], force_rewrite=True, idle_fps=idle_fps)
                         self._kill_and_schedule(
                             tab, now_m,
                             ErrorPolicy("NO_HB", "LOCAL", "QUEUE", "Executor chưa nạp Lua"),
                             source="no_hb_timeout",
                         )
                 else:
-                    if not tab.no_hb_warned:
-                        tab.no_hb_warned = True
-                        self.emit("WARN", f"{p}: chạy không có bridge HB (giữ sống, không spam rejoin)")
-                    self._set_state(tab, TabState.HEALTHY, "Sống (Không HB)")
+                    # Only promote to HEALTHY ("Sống (Không HB)") after Tier 4 confirms not ROBLOX_HOME
+                    no_hb_alive_candidates.append(p)
 
-        # --- TIER 4: Expensive batched dumpsys verification (ONLY for suspected tabs) ---
+        # --- TIER 4: Expensive batched dumpsys verification (ONLY for suspected / not-in-game tabs) ---
+        fg: dict[str, str] = {}
         if dumpsys_on and need_dumpsys_pkgs:
             fg = self.adapter.check_foreground_packages_batch(need_dumpsys_pkgs)
-            if fg:
-                for p in need_dumpsys_pkgs:
-                    tab = self.tabs.get(p)
-                    if not tab or tab.state in (TabState.QUEUED_REJOIN, TabState.BACKOFF, TabState.QUARANTINED):
-                        continue
-                    if fg.get(p) == "ROBLOX_HOME":
-                        self._kill_and_schedule(
-                            tab, now_m,
-                            ErrorPolicy("HOME", "LOCAL", "QUEUE", "Văng về màn hình Roblox Home"),
-                            source="dumpsys",
-                        )
+
+        for p in not_in_game_candidates:
+            tab = self.tabs.get(p)
+            if not tab or tab.state in (TabState.QUEUED_REJOIN, TabState.BACKOFF, TabState.QUARANTINED, TabState.PAUSED_MANUAL):
+                continue
+            if fg.get(p) == "ROBLOX_HOME" or p in ejected_home_pkgs or p in bridge_not_in_game_pkgs:
+                self._kill_and_schedule(
+                    tab,
+                    now_m,
+                    ErrorPolicy("NOT_IN_GAME", "LOCAL", "QUEUE", "Mở tab nhưng chưa vào game"),
+                    source="not_in_game",
+                )
+            elif not tab.log_joined_game:
+                tab_uptime = now_m - tab.launched_mono
+                if fg.get(p) == "ROBLOX_IN_GAME" or tab_uptime < grace_sec:
+                    continue
+                if self._register_strike(tab, now_m, "Mở tab chưa vào game", debounce_override=5.0):
+                    self._kill_and_schedule(
+                        tab,
+                        now_m,
+                        ErrorPolicy("NOT_IN_GAME", "LOCAL", "QUEUE", "Mở tab nhưng chưa vào game"),
+                        source="not_in_game",
+                    )
+
+        for p in no_hb_alive_candidates:
+            tab = self.tabs.get(p)
+            if not tab or tab.state in (TabState.QUEUED_REJOIN, TabState.BACKOFF, TabState.QUARANTINED, TabState.PAUSED_MANUAL):
+                continue
+            if tab.log_joined_game and fg.get(p) != "ROBLOX_HOME":
+                if not tab.no_hb_warned:
+                    tab.no_hb_warned = True
+                    self.emit("WARN", f"{p}: chạy không có bridge HB (giữ sống, không spam rejoin)")
+                self._set_state(tab, TabState.HEALTHY, "Sống (Không HB)")
+            else:
+                self._kill_and_schedule(
+                    tab,
+                    now_m,
+                    ErrorPolicy("NOT_IN_GAME", "LOCAL", "QUEUE", "Mở tab nhưng chưa vào game"),
+                    source="not_in_game",
+                )
+
+        if fg:
+            for p in need_dumpsys_pkgs:
+                tab = self.tabs.get(p)
+                if not tab or tab.state in (TabState.QUEUED_REJOIN, TabState.BACKOFF, TabState.QUARANTINED, TabState.PAUSED_MANUAL):
+                    continue
+                if fg.get(p) == "ROBLOX_HOME":
+                    self._kill_and_schedule(
+                        tab, now_m,
+                        ErrorPolicy("HOME", "LOCAL", "QUEUE", "Văng về màn hình Roblox Home"),
+                        source="dumpsys",
+                    )
 
         # Check Global Circuit Breaker after scanning all tabs (strictly rate-limited probes)
         active_cnt = sum(
@@ -4692,7 +5228,11 @@ class RejoinEngine:
                     self.next_sleep_sec = max(2.0, self._cfg_num("idle_loop_interval_sec", 8.0))
                     return self.next_sleep_sec
 
-        # Process Staggered Rejoin Queue
+        # Release sequential boot gate if ready, then evaluate smart single-tab RAM rotation
+        self._refresh_booting_state(now_m)
+        self._maybe_rotate_heaviest_ram_tab(now_m, now_w, avail_ram_mb)
+
+        # Process Staggered / Sequential Rejoin Queue
         self._process_launch_queue(now_m, now_w, ram_pause_pct, min_free_mb)
 
         # Periodic daemon heartbeat & optional Discord summary
@@ -4709,18 +5249,109 @@ class RejoinEngine:
         self.next_sleep_sec = active_s if any_busy else idle_s
         return self.next_sleep_sec
 
+    def _refresh_booting_state(self, now_m: float) -> bool:
+        """Evaluates sequential boot barrier. Returns True while waiting for _booting_pkg."""
+        if not self._booting_pkg:
+            return False
+        seq_wait = bool(self.cfg.get("sequential_boot_wait_ready", True))
+        bt = self.tabs.get(self._booting_pkg)
+        if not seq_wait:
+            if bt is None or bt.state not in (TabState.LAUNCHING, TabState.LOADING):
+                self._booting_pkg = ""
+            return False
+        if bt is None or bt.state in (
+            TabState.QUEUED_REJOIN,
+            TabState.BACKOFF,
+            TabState.QUARANTINED,
+            TabState.PAUSED_MANUAL,
+            TabState.PAUSED_GLOBAL,
+        ):
+            self._booting_pkg = ""
+            return False
+        post_ready_settle = max(0.0, self._cfg_num("post_ready_settle_sec", 15.0))
+        seq_max_wait = max(30.0, self._cfg_num("sequential_boot_max_wait_sec", 160.0))
+        auto_lua = bool(self.cfg.get("auto_deploy_lua", True))
+        healthy_elapsed = (now_m - bt.healthy_since_mono) if bt.healthy_since_mono > 0 else 0.0
+        headless_ok = (not auto_lua) or bt.bridge_headless_done or (healthy_elapsed >= 25.0)
+        if (
+            bt.state == TabState.HEALTHY
+            and bt.session_world_ready
+            and healthy_elapsed >= post_ready_settle
+            and headless_ok
+        ):
+            self._booting_pkg = ""
+            return False
+        if bt.launched_mono > 0 and (now_m - bt.launched_mono) >= seq_max_wait:
+            self._booting_pkg = ""
+            return False
+        return True
+
+    def _maybe_rotate_heaviest_ram_tab(self, now_m: float, now_w: float, avail_ram_mb: float) -> None:
+        if self.breaker.paused_global or self.global_paused_manual:
+            return
+        if not bool(self.cfg.get("ram_rotate_enabled", True)):
+            return
+        if self._booting_pkg:
+            return
+        if any(
+            t.state in (TabState.LAUNCHING, TabState.LOADING, TabState.TRANSITIONING)
+            for t in self.tabs.values()
+        ):
+            return
+        ram_rotate_cd = max(10.0, self._cfg_num("ram_rotate_cooldown_sec", 180.0))
+        if (now_m - self.last_ram_rotate_mono) < ram_rotate_cd:
+            return
+        ram_rotate_free = self._cfg_num("ram_rotate_free_mb", 850.0)
+        ram_tab_max_rss = self._cfg_num("ram_tab_max_rss_mb", 1400.0)
+        eligible = [
+            t for t in self.tabs.values()
+            if t.state == TabState.HEALTHY
+            and t.pid > 0
+            and t.rss_mb > 0
+            and t.launched_mono > 0
+            and (now_m - t.launched_mono) >= 300.0
+        ]
+        if not eligible:
+            return
+        heaviest = max(eligible, key=lambda t: (t.rss_mb, now_m - t.launched_mono))
+        if avail_ram_mb < ram_rotate_free or heaviest.rss_mb >= ram_tab_max_rss:
+            rss_val = heaviest.rss_mb
+            self.adapter.force_stop_and_verify(heaviest.pkg, old_pid=heaviest.pid, timeout=5.0)
+            self.adapter.clear_transient_cache(heaviest.pkg)
+            self._mark_session_cleared(heaviest, now_m, now_w)
+            cd = max(5.0, self._cfg_num("crash_cooldown_sec", 18.0))
+            self._queue_tab(heaviest, now_m, priority=2, reason=f"Xả RAM ({rss_val:.0f}MB)", delay_sec=cd)
+            self.last_ram_rotate_mono = now_m
+            self.emit("INFO", f"{heaviest.pkg}: xoay vòng xả RAM ({rss_val:.0f}MB, RAM trống {avail_ram_mb:.0f}MB)")
+            self._notify(
+                f"ramrot:{heaviest.pkg}",
+                "Xoay vòng xả RAM",
+                f"Khởi động lại tab nặng nhất `{heaviest.pkg}` (`{rss_val:.0f} MB`), RAM máy còn trống `{avail_ram_mb:.0f} MB`.",
+                color=0x38BDF8,
+                cooldown=ram_rotate_cd,
+            )
+
     def _process_launch_queue(self, now_m: float, now_w: float, ram_pause_pct: float, min_free_mb: float) -> None:
         if self.breaker.paused_global or self.global_paused_manual:
             return
         max_concurrent = max(1, int(self._cfg_num("max_concurrent_launches", 1)))
         base_stagger = max(1.0, self._cfg_num("launch_stagger_seconds", 35.0))
         ram_mult = max(1.0, self._cfg_num("ram_stagger_multiplier", 1.8))
+        seq_wait_ready = bool(self.cfg.get("sequential_boot_wait_ready", True))
 
         # Promote expired BACKOFF tabs back to QUEUED_REJOIN
         for tab in self.tabs.values():
             if tab.state == TabState.BACKOFF and tab.backoff_until_mono > 0 and now_m >= tab.backoff_until_mono:
                 tab.backoff_until_mono = 0.0
                 self._set_state(tab, TabState.QUEUED_REJOIN, "Hết cooldown -> chờ mở")
+
+        # Sequential boot barrier: wait for current booting tab to reach world_ready + settle
+        if self._refresh_booting_state(now_m):
+            wait_reason = f"Đợi {short_pkg(self._booting_pkg, 10)} vào game"
+            for tab in self.tabs.values():
+                if tab.state == TabState.QUEUED_REJOIN:
+                    self._set_state(tab, TabState.QUEUED_REJOIN, wait_reason)
+            return
 
         if now_m < self.next_launch_allowed_mono:
             return
@@ -4765,7 +5396,8 @@ class RejoinEngine:
                     self._set_state(tab, TabState.QUARANTINED, "App đã gỡ")
                     continue
                 if self.cfg.get("auto_deploy_lua", True):
-                    self.adapter.audit_autoexec_cached([tab.pkg], force_rewrite=False)
+                    idle_fps = max(3, min(15, int(self._cfg_num("headless_idle_fps", 5))))
+                    self.adapter.audit_autoexec_cached([tab.pkg], force_rewrite=False, idle_fps=idle_fps)
 
                 self._set_state(tab, TabState.LAUNCHING, "Đang mở Roblox...")
                 uri = str(self.pkg_map.get(tab.pkg, {}).get("launch_uri", f"roblox://placeId={PS99_PLACE_ID}"))
@@ -4805,13 +5437,25 @@ class RejoinEngine:
                     tab.last_farm_hb_observed_mono = 0.0
                     tab.strikes = 0
                     tab.suspected_reason = ""
+                    tab.bridge_headless_done = False
+                    tab.deeplink_retried = False
+                    tab.log_joined_game = False
+                    tab.last_dgt = -1
+                    tab.last_dgt_change_mono = 0.0
+                    tab.last_proc_ticks = -1
+                    tab.last_proc_tick_change_mono = 0.0
+                    tab.last_metrics_read_mono = 0.0
+                    tab.rss_mb = 0.0
                     tab.rejoin_count += 1
                     self.total_rejoins += 1
+                    self._booting_pkg = tab.pkg
                     self._set_state(tab, TabState.LOADING, "Mở OK - chờ tải map")
                     self.emit("OK", f"{tab.pkg}: mở thành công (lần {tab.rejoin_count}, PID {new_pid or '?'})")
                     if self.hwid_worker is not None:
                         self.hwid_worker.request_reset(f"Rejoin launch: {tab.pkg}")
                     currently_launching += 1
+                    if seq_wait_ready:
+                        break
                 else:
                     tab.retry_count += 1
                     delay = compute_backoff(
@@ -4873,9 +5517,10 @@ class RejoinEngine:
             gems_disp = fmt_compact_num(total_gems) if has_gems else "-"
             pets_disp = f"{total_huge}/{total_titanic}" if has_pets else "-"
             desc += f"\nTài sản: Gems {gems_disp} • Huge/TTN {pets_disp}"
+        mtag = get_machine_tag(self.cfg)
         self.notifier.enqueue(
             "periodic:summary",
-            "Báo cáo định kỳ PS99 Fleet",
+            f"[{mtag}] Báo cáo định kỳ PS99 Fleet",
             desc,
             color=0x22C55E if quar == 0 else 0xF59E0B,
             cooldown_sec=interval * 0.8,
@@ -5312,118 +5957,155 @@ def run_auto_rejoin(
     headless: bool = False,
     force_kill_min: int | None = None,
 ) -> None:
-    protect_termux_from_oom()
-    nice_val = int(cfg.get("nice_priority", 0) or 0)
-    if nice_val != 0:
-        try:
-            os.nice(max(-5, min(10, nice_val)))
-        except OSError:
-            pass
-
-    adapter = SystemAdapter()
-    pkg_map, rem_init, add_init = adapter.sync_packages_cached(cfg, pkg_map, allow_auto_add=True)
-    if not pkg_map:
-        adapter.close()
-        print(f"{C_RED}[✗] Không tìm thấy gói Roblox nào trên máy!{C_RESET}")
+    lock_path = os.path.join(BASE_DIR, "engine.lock")
+    lock_fd, holder_pid = acquire_engine_lock(lock_path)
+    if lock_fd is None and holder_pid >= 0:
+        pid_hint = f" (PID {holder_pid})" if holder_pid > 0 else ""
+        msg = f"Đã có một tiến trình XUANTAM REJOIN khác đang chạy{pid_hint} ({lock_path}). Từ chối chạy trùng!"
+        _LOGGER.warning(msg)
+        print(f"{C_RED}[✗] {msg}{C_RESET}")
         if not headless and getattr(sys.stdin, "isatty", lambda: False)():
             input("Nhấn Enter để quay lại...")
         return
 
-    if force_kill_min is None:
-        if headless or not getattr(sys.stdin, "isatty", lambda: False)():
-            force_kill_min = 0
-        else:
-            try:
-                raw_min = input(f"{C_WHITE}Nhập chu kỳ restart phòng ngừa (phút, 0 = tắt): {C_RESET}").strip()
-                force_kill_min = int(raw_min) if raw_min.isdigit() else 0
-            except (EOFError, KeyboardInterrupt, ValueError):
-                force_kill_min = 0
-
-    if cfg.get("auto_deploy_lua", True):
-        adapter.audit_autoexec_cached(sorted(pkg_map.keys()), force_rewrite=True)
-
-    notifier = DiscordWebhookNotifier(cfg, log_cb=lambda m: _LOGGER.info(m))
-    hwid_worker = HwidResetWorker(cfg, log_cb=lambda m: _LOGGER.info(m))
-    engine = RejoinEngine(
-        cfg=cfg,
-        pkg_map=pkg_map,
-        adapter=adapter,
-        bypass=bypass,
-        force_kill_min=force_kill_min,
-        notifier=notifier,
-        hwid_worker=hwid_worker,
-    )
-    notifier._log_cb = lambda m: engine.emit("WARN", m)
-    hwid_worker._log_cb = lambda m: engine.emit("INFO", m)
-
-    if rem_init:
-        engine.emit("INFO", f"Đã gỡ app không còn cài: {', '.join(rem_init)}")
-    if add_init:
-        engine.emit("INFO", f"Đã thêm app mới: {', '.join(add_init)}")
-    if cfg.get("auto_reset_hwid") and clean_discord_token(str(cfg.get("discord_token", ""))):
-        hwid_worker.request_reset("Initial Rejoin Start")
-
-    ui_on = (not headless) and bool(cfg.get("ui_enabled", True)) and getattr(sys.stdout, "isatty", lambda: False)()
-    tui = DashboardTUI(engine, refresh_sec=float(cfg.get("ui_refresh_seconds", 3.0))) if ui_on else None
-
-    stop_event = threading.Event()
-
-    def _sig_handler(_sig, _frame) -> None:
-        stop_event.set()
-
-    old_sigint = signal.signal(signal.SIGINT, _sig_handler)
-    old_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
-
-    old_term_attrs = None
-    if tui is not None:
-        tui.enter_alt_screen()
-        if termios is not None and tty is not None and getattr(sys.stdin, "isatty", lambda: False)():
-            try:
-                old_term_attrs = termios.tcgetattr(sys.stdin.fileno())
-                tty.setcbreak(sys.stdin.fileno())
-            except (OSError, termios.error):
-                old_term_attrs = None
-    else:
-        _LOGGER.info("Running in headless/quiet mode (UI render disabled = 0%% overhead).")
-
     try:
-        while not stop_event.is_set():
-            sleep_sec = engine.step()
-            if tui is not None:
-                tui.render()
-                deadline = adapter.monotonic() + sleep_sec
-                while not stop_event.is_set():
-                    rem = deadline - adapter.monotonic()
-                    if rem <= 0:
-                        break
-                    ch = _poll_nonblocking_key(min(0.4, rem))
-                    if ch:
-                        if not tui.handle_key(ch):
-                            stop_event.set()
-                            break
-                        tui.render(force=True)
-                        if ch.lower() in ("r", "u", "p", "m"):
-                            break
-                    elif stop_event.is_set():
-                        break
-            else:
-                stop_event.wait(timeout=sleep_sec)
-    finally:
-        if old_term_attrs is not None and termios is not None:
+        protect_termux_from_oom()
+        nice_val = int(cfg.get("nice_priority", 0) or 0)
+        if nice_val != 0:
             try:
-                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_term_attrs)
-            except (OSError, termios.error):
+                os.nice(max(-5, min(10, nice_val)))
+            except OSError:
                 pass
+
+        adapter = SystemAdapter()
+        pkg_map, rem_init, add_init = adapter.sync_packages_cached(cfg, pkg_map, allow_auto_add=True)
+        if not pkg_map:
+            adapter.close()
+            print(f"{C_RED}[✗] Không tìm thấy gói Roblox nào trên máy!{C_RESET}")
+            if not headless and getattr(sys.stdin, "isatty", lambda: False)():
+                input("Nhấn Enter để quay lại...")
+            return
+
+        try:
+            cfg_fkm = max(0, int(cfg.get("force_kill_min", 0) or 0))
+        except (TypeError, ValueError):
+            cfg_fkm = 0
+        if force_kill_min is None:
+            if headless or not getattr(sys.stdin, "isatty", lambda: False)():
+                force_kill_min = cfg_fkm
+            else:
+                try:
+                    raw_min = input(
+                        f"{C_WHITE}Nhập chu kỳ restart phòng ngừa (phút, 0 = tắt) [Enter={cfg_fkm}]: {C_RESET}"
+                    ).strip()
+                    if raw_min == "":
+                        force_kill_min = cfg_fkm
+                    elif raw_min.isdigit():
+                        force_kill_min = int(raw_min)
+                        cfg["force_kill_min"] = force_kill_min
+                        atomic_write_json(CONFIG_PATH, cfg)
+                    else:
+                        force_kill_min = cfg_fkm
+                except (EOFError, KeyboardInterrupt, ValueError):
+                    force_kill_min = cfg_fkm
+
+        try:
+            idle_fps = max(3, min(15, int(cfg.get("headless_idle_fps", 5) or 5)))
+        except (TypeError, ValueError):
+            idle_fps = 5
+
+        if cfg.get("auto_deploy_lua", True):
+            adapter.audit_autoexec_cached(sorted(pkg_map.keys()), force_rewrite=True, idle_fps=idle_fps)
+
+        notifier = DiscordWebhookNotifier(cfg, log_cb=lambda m: _LOGGER.info(m))
+        hwid_worker = HwidResetWorker(cfg, log_cb=lambda m: _LOGGER.info(m))
+        engine = RejoinEngine(
+            cfg=cfg,
+            pkg_map=pkg_map,
+            adapter=adapter,
+            bypass=bypass,
+            force_kill_min=force_kill_min,
+            notifier=notifier,
+            hwid_worker=hwid_worker,
+        )
+        notifier._log_cb = lambda m: engine.emit("WARN", m)
+        hwid_worker._log_cb = lambda m: engine.emit("INFO", m)
+
+        if is_root() and cfg.get("auto_tune_android_os", True):
+            tuned = tune_android_os_for_farming(shell=getattr(adapter, "shell", None))
+            if tuned:
+                engine.emit("INFO", f"OS Auto-Tune: {', '.join(tuned)}")
+
+        if rem_init:
+            engine.emit("INFO", f"Đã gỡ app không còn cài: {', '.join(rem_init)}")
+        if add_init:
+            engine.emit("INFO", f"Đã thêm app mới: {', '.join(add_init)}")
+        if cfg.get("auto_reset_hwid") and clean_discord_token(str(cfg.get("discord_token", ""))):
+            hwid_worker.request_reset("Initial Rejoin Start")
+
+        ui_on = (not headless) and bool(cfg.get("ui_enabled", True)) and getattr(sys.stdout, "isatty", lambda: False)()
+        tui = DashboardTUI(engine, refresh_sec=float(cfg.get("ui_refresh_seconds", 3.0))) if ui_on else None
+
+        stop_event = threading.Event()
+
+        def _sig_handler(_sig, _frame) -> None:
+            stop_event.set()
+
+        old_sigint = signal.signal(signal.SIGINT, _sig_handler)
+        old_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
+
+        old_term_attrs = None
         if tui is not None:
-            tui.leave_alt_screen()
-        hwid_worker.stop()
-        notifier.stop()
-        adapter.close()
-        signal.signal(signal.SIGINT, old_sigint)
-        signal.signal(signal.SIGTERM, old_sigterm)
-        atomic_write_json(PACKAGES_PATH, pkg_map)
-        restore_tty_mode()
-        print(f"\n{C_YELLOW}[!] Đã dừng XUANTAM REJOIN v{APP_VERSION} an toàn.{C_RESET}")
+            tui.enter_alt_screen()
+            if termios is not None and tty is not None and getattr(sys.stdin, "isatty", lambda: False)():
+                try:
+                    old_term_attrs = termios.tcgetattr(sys.stdin.fileno())
+                    tty.setcbreak(sys.stdin.fileno())
+                except (OSError, termios.error):
+                    old_term_attrs = None
+        else:
+            _LOGGER.info("Running in headless/quiet mode (UI render disabled = 0%% overhead).")
+
+        try:
+            while not stop_event.is_set():
+                sleep_sec = engine.step()
+                if tui is not None:
+                    tui.render()
+                    deadline = adapter.monotonic() + sleep_sec
+                    while not stop_event.is_set():
+                        rem = deadline - adapter.monotonic()
+                        if rem <= 0:
+                            break
+                        ch = _poll_nonblocking_key(min(0.4, rem))
+                        if ch:
+                            if not tui.handle_key(ch):
+                                stop_event.set()
+                                break
+                            tui.render(force=True)
+                            if ch.lower() in ("r", "u", "p", "m"):
+                                break
+                        elif stop_event.is_set():
+                            break
+                else:
+                    stop_event.wait(timeout=sleep_sec)
+        finally:
+            if old_term_attrs is not None and termios is not None:
+                try:
+                    termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_term_attrs)
+                except (OSError, termios.error):
+                    pass
+            if tui is not None:
+                tui.leave_alt_screen()
+            hwid_worker.stop()
+            notifier.stop()
+            adapter.close()
+            signal.signal(signal.SIGINT, old_sigint)
+            signal.signal(signal.SIGTERM, old_sigterm)
+            atomic_write_json(PACKAGES_PATH, pkg_map)
+            restore_tty_mode()
+            print(f"\n{C_YELLOW}[!] Đã dừng XUANTAM REJOIN v{APP_VERSION} an toàn.{C_RESET}")
+    finally:
+        release_engine_lock(lock_fd)
 
 
 # ==============================================================================
@@ -5642,7 +6324,11 @@ def option_open_all_tabs(cfg: dict[str, object], pkg_map: dict[str, dict[str, ob
         input("Press Enter to return...")
         return
     if cfg.get("auto_deploy_lua", True):
-        d_cnt, rep, ok = verify_and_repair_autoexecute(pkgs, force_rewrite=True)
+        try:
+            idle_fps = max(3, min(15, int(cfg.get("headless_idle_fps", 5) or 5)))
+        except (TypeError, ValueError):
+            idle_fps = 5
+        d_cnt, rep, ok = verify_and_repair_autoexecute(pkgs, force_rewrite=True, idle_fps=idle_fps)
         print(f"{C_CYAN}[Autoexec] Imported {rep + ok} Lua file(s) into {d_cnt} folder(s).{C_RESET}")
     delay = max(5, int(cfg.get("launch_stagger_seconds", cfg.get("stagger_delay_sec", 35))))
     default_pid = str(cfg.get("default_place_id", PS99_PLACE_ID))
@@ -5848,6 +6534,8 @@ def _validate_cfg_value(key: str, typ: type, raw: str) -> tuple[bool, object, st
     try:
         if typ is int:
             val = int(raw)
+            if key == "headless_idle_fps" and not (3 <= val <= 15):
+                return False, None, "headless_idle_fps phải trong khoảng 3–15"
             if val < 0:
                 return False, None, "Giá trị phải >= 0"
             return True, val, ""
@@ -5865,18 +6553,27 @@ def option_configuration(cfg: dict[str, object]) -> dict[str, object]:
     groups = [
         ("Cơ bản", [
             ("default_place_id", "Place ID mặc định (PS99)", str),
+            ("machine_name", "Tên máy (hiển thị trên Discord)", str),
             ("ui_enabled", "Bật giao diện TUI", bool),
             ("ui_refresh_seconds", "Nhịp làm mới TUI (giây)", int),
             ("mask_usernames", "Che tên tài khoản (***name)", bool),
             ("auto_deploy_lua", "Tự cài Lua Headless + Bridge", bool),
+            ("headless_idle_fps", "Trần FPS Idle chế độ Headless (3-15)", int),
+            ("auto_tune_android_os", "Tự tối ưu Android OS an toàn (Root)", bool),
             ("auto_sync_packages", "Tự đồng bộ app cài/gỡ", bool),
             ("log_level", "Mức log file (INFO/WARN/ERROR)", str),
         ]),
         ("Hàng đợi & RAM", [
             ("max_concurrent_launches", "Số tab mở đồng thời tối đa", int),
+            ("sequential_boot_wait_ready", "Mở nối tiếp đợi tab vào game", bool),
+            ("post_ready_settle_sec", "Chờ ổn định sau world_ready (giây)", int),
             ("launch_stagger_seconds", "Giãn cách mở giữa 2 tab (giây)", int),
             ("stagger_delay_sec", "Stagger legacy v4.4 (giây)", int),
             ("min_free_ram_mb", "RAM trống tối thiểu trước mở (MB)", int),
+            ("ram_rotate_enabled", "Tự xoay vòng tab ăn RAM lớn nhất", bool),
+            ("ram_rotate_free_mb", "RAM trống kích hoạt xoay vòng (MB)", int),
+            ("ram_tab_max_rss_mb", "Trần RSS 1 tab trước khi xả (MB)", int),
+            ("force_kill_min", "Restart phòng ngừa định kỳ (phút)", int),
             ("ram_pause_threshold", "Ngưỡng RAM tạm dừng mở (%)", float),
             ("ram_kill_threshold", "Ngưỡng RAM xả page cache (%)", float),
             ("idle_loop_interval_sec", "Nhịp ngủ khi tất cả khỏe (giây)", int),
@@ -5886,9 +6583,11 @@ def option_configuration(cfg: dict[str, object]) -> dict[str, object]:
         ("Chống lỗi PS99", [
             ("post_launch_grace_period", "Grace sau khi launch (giây)", int),
             ("loading_timeout_sec", "Timeout màn Loading (giây)", int),
+            ("not_in_game_timeout_sec", "Timeout mở app chưa vào game (giây)", int),
             ("teleport_timeout_sec", "Timeout đổi sub-place PS99 (giây)", int),
             ("confirm_strikes", "Số lần xác nhận lỗi ngầm (strikes)", int),
             ("heartbeat_timeout_sec", "Timeout bridge HB (giây)", int),
+            ("freeze_dgt_timeout_sec", "Timeout đóng băng game DGT (giây)", int),
             ("base_backoff_sec", "Backoff cơ bản (giây)", int),
             ("max_backoff_sec", "Backoff trần tối đa (giây)", int),
             ("stable_uptime_reset_seconds", "Thời gian khỏe reset retry (giây)", int),
@@ -5939,7 +6638,7 @@ def option_configuration(cfg: dict[str, object]) -> dict[str, object]:
                 atomic_write_json(CONFIG_PATH, cfg)
             else:
                 raw_val = input(f"Nhập giá trị mới cho {label}: ").strip()
-                if raw_val or key == "discord_webhook_url":
+                if raw_val or key in ("discord_webhook_url", "machine_name"):
                     ok, parsed, err_msg = _validate_cfg_value(key, typ, raw_val)
                     if ok:
                         cfg[key] = parsed
@@ -5947,6 +6646,8 @@ def option_configuration(cfg: dict[str, object]) -> dict[str, object]:
                             cfg["stagger_delay_sec"] = parsed
                         elif key == "stagger_delay_sec":
                             cfg["launch_stagger_seconds"] = parsed
+                        elif key == "headless_idle_fps":
+                            _AUTOEXEC_STAT_CACHE.clear()
                         atomic_write_json(CONFIG_PATH, cfg)
                     else:
                         print(f"{C_RED}[✗] {err_msg}{C_RESET}")
@@ -6035,7 +6736,11 @@ def _background_boot_tasks(cfg: dict[str, object], initial_pkgs: list[str]) -> N
         if is_root():
             protect_termux_from_oom()
         if cfg.get("auto_deploy_lua", True):
-            verify_and_repair_autoexecute(initial_pkgs, force_rewrite=False)
+            try:
+                idle_fps = max(3, min(15, int(cfg.get("headless_idle_fps", 5) or 5)))
+            except (TypeError, ValueError):
+                idle_fps = 5
+            verify_and_repair_autoexecute(initial_pkgs, force_rewrite=False, idle_fps=idle_fps)
     except OSError as exc:
         _LOGGER.debug("boot task error: %s", exc)
 
