@@ -38,6 +38,7 @@ import glob
 import json
 import logging
 import logging.handlers
+import math
 import os
 import random
 import re
@@ -719,7 +720,7 @@ end)
 """
 
 LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.0: Local File-System Heartbeat Bridge (Zero Network Upload)
-local BRIDGE_VER = 17
+local BRIDGE_VER = 18
 local gEnv = (type(getgenv) == "function" and getgenv()) or nil
 if gEnv and gEnv.__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
 if gEnv then
@@ -751,6 +752,11 @@ local taskWait = task.wait
 local taskSpawn = task.spawn
 local osClock = os.clock
 local osTime = os.time
+local mathFloor = math.floor
+local mathMax = math.max
+local mathHuge = math.huge
+local stringSub = string.sub
+local stringMatch = string.match
 
 taskSpawn(function()
     local lp = Players.LocalPlayer
@@ -777,6 +783,15 @@ taskSpawn(function()
     local teleportState = ""
     local teleportTs = 0
 
+    local hugeCount = -1
+    local titanicCount = -1
+    local gemsCount = -1
+    local lastAssetScan = -1e9
+    local assetScannedOnce = false
+    local cachedSaveMod = nil
+    local cachedPetsDir = nil
+    local cachedCurrencyCmds = nil
+
     local hbConn = RunService.Heartbeat:Connect(function()
         frames = frames + 1
     end)
@@ -798,6 +813,147 @@ taskSpawn(function()
         if gEnv then gEnv.__XUANTAM_BRIDGE_TP_CONN = tpConn end
     end)
 
+    local function scanPs99Assets(nowClock)
+        lastAssetScan = nowClock
+        assetScannedOnce = true
+
+        local saveData = nil
+        pcall(function()
+            if not cachedSaveMod and ReplicatedStorage then
+                local lib = ReplicatedStorage:FindFirstChild("Library")
+                local cli = lib and lib:FindFirstChild("Client")
+                local saveInst = cli and cli:FindFirstChild("Save")
+                if saveInst then
+                    local okReq, mod = pcall(require, saveInst)
+                    if okReq and type(mod) == "table" then
+                        cachedSaveMod = mod
+                    end
+                end
+            end
+            if cachedSaveMod and type(cachedSaveMod.Get) == "function" then
+                local okGet, sd = pcall(cachedSaveMod.Get)
+                if okGet and type(sd) == "table" then
+                    saveData = sd
+                end
+            end
+        end)
+
+        if not cachedPetsDir then
+            pcall(function()
+                if not ReplicatedStorage then return end
+                local lib = ReplicatedStorage:FindFirstChild("Library")
+                local dir = lib and lib:FindFirstChild("Directory")
+                local petsInst = dir and dir:FindFirstChild("Pets")
+                if petsInst then
+                    local okReq, mod = pcall(require, petsInst)
+                    if okReq and type(mod) == "table" then
+                        cachedPetsDir = mod
+                    end
+                end
+            end)
+        end
+
+        -- 1. Scan Huge & Titanic pets from Save.Get().Inventory.Pet
+        pcall(function()
+            local inv = saveData and saveData.Inventory
+            local petInv = type(inv) == "table" and inv.Pet or nil
+            if type(petInv) ~= "table" then return end
+            local h = 0
+            local t = 0
+            for _, petData in pairs(petInv) do
+                if type(petData) == "table" then
+                    local id = petData.id
+                    if type(id) == "string" and id ~= "" then
+                        local rawAm = tonumber(petData._am)
+                        local amt = 1
+                        if rawAm ~= nil then
+                            if rawAm == rawAm and rawAm > 0 and rawAm < mathHuge then
+                                amt = mathFloor(rawAm)
+                            else
+                                amt = 0
+                            end
+                        end
+                        if amt > 0 then
+                            local dirEntry = cachedPetsDir and cachedPetsDir[id]
+                            local isTitanic = (type(dirEntry) == "table" and dirEntry.titanic == true)
+                                or stringSub(id, 1, 8) == "Titanic "
+                            if isTitanic then
+                                t = t + amt
+                            elseif (type(dirEntry) == "table" and dirEntry.huge == true)
+                                or stringSub(id, 1, 5) == "Huge " then
+                                h = h + amt
+                            end
+                        end
+                    end
+                end
+            end
+            hugeCount = h
+            titanicCount = t
+        end)
+
+        -- 2. Scan Gems (Diamonds): Inventory.Currency -> CurrencyCmds.Get -> leaderstats
+        local g = -1
+        pcall(function()
+            local inv = saveData and saveData.Inventory
+            local currInv = type(inv) == "table" and inv.Currency or nil
+            if type(currInv) ~= "table" then return end
+            local total = 0
+            local found = false
+            for _, item in pairs(currInv) do
+                if type(item) == "table" and item.id == "Diamonds" then
+                    found = true
+                    local n = tonumber(item._am) or 0
+                    if n == n and n > 0 and n < mathHuge then
+                        total = total + mathFloor(n)
+                    end
+                end
+            end
+            if found then
+                g = total
+            end
+        end)
+
+        if g < 0 then
+            pcall(function()
+                if not cachedCurrencyCmds and ReplicatedStorage then
+                    local lib = ReplicatedStorage:FindFirstChild("Library")
+                    local cli = lib and lib:FindFirstChild("Client")
+                    local cmdInst = cli and cli:FindFirstChild("CurrencyCmds")
+                    if cmdInst then
+                        local okReq, mod = pcall(require, cmdInst)
+                        if okReq and type(mod) == "table" then
+                            cachedCurrencyCmds = mod
+                        end
+                    end
+                end
+                if cachedCurrencyCmds and type(cachedCurrencyCmds.Get) == "function" then
+                    local okGet, val = pcall(cachedCurrencyCmds.Get, "Diamonds")
+                    local n = okGet and tonumber(val) or nil
+                    if n and n == n and n >= 0 and n < mathHuge then
+                        g = mathFloor(n)
+                    end
+                end
+            end)
+        end
+
+        if g < 0 then
+            pcall(function()
+                local ls = lp:FindFirstChild("leaderstats")
+                local dm = ls and ls:FindFirstChild("Diamonds")
+                if dm then
+                    local n = tonumber(dm.Value)
+                    if n and n == n and n >= 0 and n < mathHuge then
+                        g = mathFloor(n)
+                    end
+                end
+            end)
+        end
+
+        if g >= 0 then
+            gemsCount = g
+        end
+    end
+
     local function detectDisconnect()
         local errCode = 0
         local errMsg = ""
@@ -809,7 +965,7 @@ taskSpawn(function()
             if type(GuiService.GetErrorMessage) == "function" then
                 local m = GuiService:GetErrorMessage()
                 if type(m) == "string" and m ~= "" then
-                    errMsg = string.sub(m, 1, 160)
+                    errMsg = stringSub(m, 1, 160)
                 end
             end
         end)
@@ -829,12 +985,12 @@ taskSpawn(function()
                     if d:IsA("TextLabel") and type(d.Text) == "string" and d.Text ~= "" then
                         local txt = d.Text
                         if promptMsg == "" and #txt > 4 then
-                            promptMsg = string.sub(txt, 1, 160)
+                            promptMsg = stringSub(txt, 1, 160)
                         end
-                        local hit = string.match(txt, "Error Code:%s*(%d+)")
-                            or string.match(txt, "M[ãa]%s*[Ll][ỗo]i:%s*(%d+)")
-                            or string.match(txt, "M[ãÃaA]+%s*[Ll][ỗỖoO]+[iI]%s*:%s*(%d+)")
-                            or string.match(txt, "%((%d%d%d)%)")
+                        local hit = stringMatch(txt, "Error Code:%s*(%d+)")
+                            or stringMatch(txt, "M[ãa]%s*[Ll][ỗo]i:%s*(%d+)")
+                            or stringMatch(txt, "M[ãÃaA]+%s*[Ll][ỗỖoO]+[iI]%s*:%s*(%d+)")
+                            or stringMatch(txt, "%((%d%d%d)%)")
                         if hit then promptCode = hit break end
                     end
                 end
@@ -848,22 +1004,23 @@ taskSpawn(function()
 
     local function writeHb()
         local now = osClock()
-        local dt = math.max(now - lastWin, 0.5)
-        local fps = math.floor((frames / dt) + 0.5)
+        local dt = mathMax(now - lastWin, 0.5)
+        local fps = mathFloor((frames / dt) + 0.5)
         frames = 0
         lastWin = now
 
         local pingMs = 0
         pcall(function()
             if lp.GetNetworkPing then
-                pingMs = math.floor(lp:GetNetworkPing() * 1000 + 0.5)
+                pingMs = mathFloor(lp:GetNetworkPing() * 1000 + 0.5)
             end
         end)
 
         local gameLoaded = false
         pcall(function() gameLoaded = (game:IsLoaded() == true) end)
         local worldReady = gameLoaded
-        if gameLoaded and tonumber(game.GameId) == 3317771874 then
+        local isPs99 = (tonumber(game.GameId) == 3317771874)
+        if gameLoaded and isPs99 then
             pcall(function()
                 local lib = ReplicatedStorage and ReplicatedStorage:FindFirstChild("Library")
                 if lib and lib:GetAttribute("IsLoaded") == true and lp:GetAttribute("__LOADED") == true then
@@ -872,6 +1029,10 @@ taskSpawn(function()
                     worldReady = false
                 end
             end)
+        end
+
+        if isPs99 and worldReady == true and (not assetScannedOnce or (now - lastAssetScan) >= 30) then
+            pcall(scanPs99Assets, now)
         end
 
         if teleportState ~= "" and (osTime() - teleportTs) > 90 then
@@ -895,6 +1056,9 @@ taskSpawn(function()
             error_prompt = hasPrompt,
             error_code = errStr,
             error_message = errMsg,
+            huge_count = hugeCount,
+            titanic_count = titanicCount,
+            gems = gemsCount,
             ts = osTime(),
         }
         local ok, enc = pcall(HttpService.JSONEncode, HttpService, payload)
@@ -3589,6 +3753,9 @@ class TabRuntime:
     queue_priority: int = 1
     no_hb_warned: bool = False
     executor_timeout_retried: bool = False
+    huge_count: int = -1
+    titanic_count: int = -1
+    gems: int = -1
     crash_mono: collections.deque = dataclasses.field(default_factory=lambda: collections.deque(maxlen=16))
     launch_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
 
@@ -3802,6 +3969,9 @@ class RejoinEngine:
         tab.strikes = 0
         tab.suspected_reason = ""
         tab.no_hb_warned = False
+        tab.huge_count = -1
+        tab.titanic_count = -1
+        tab.gems = -1
         tab.last_force_kill_mono = now_m
 
     def _queue_tab(self, tab: TabRuntime, now_m: float, priority: int, reason: str, delay_sec: float = 0.0) -> None:
@@ -4279,6 +4449,23 @@ class RejoinEngine:
                         tab.last_hb_observed_mono = now_m
                         tab.session_hb_seen = True
                         tab.no_hb_warned = False
+                    for _hb_key, _tab_attr in (
+                        ("huge_count", "huge_count"),
+                        ("titanic_count", "titanic_count"),
+                        ("gems", "gems"),
+                    ):
+                        _raw_v = hb.get(_hb_key)
+                        if _raw_v is None or isinstance(_raw_v, bool):
+                            continue
+                        if isinstance(_raw_v, float) and (not math.isfinite(_raw_v) or not _raw_v.is_integer()):
+                            continue
+                        try:
+                            _int_v = int(_raw_v)
+                        except (TypeError, ValueError):
+                            continue
+                        if _int_v >= 0 and getattr(tab, _tab_attr) != _int_v:
+                            setattr(tab, _tab_attr, _int_v)
+                            self.dirty = True
                     # Check explicit error from bridge immediately
                     if hb.get("error_prompt") or hb.get("error_code"):
                         ecode = str(hb.get("error_code") or "")
@@ -4672,14 +4859,24 @@ class RejoinEngine:
         online = sum(1 for t in self.tabs.values() if t.state == TabState.HEALTHY)
         quar = sum(1 for t in self.tabs.values() if t.state == TabState.QUARANTINED)
         top_err = ", ".join(f"{k}:{v}" for k, v in self.error_counts.most_common(4)) or "Không có"
+        has_gems = any(t.gems >= 0 for t in self.tabs.values())
+        has_pets = any(t.huge_count >= 0 or t.titanic_count >= 0 for t in self.tabs.values())
+        desc = (
+            f"Online: `{online}/{len(self.tabs)}` • Cách ly: `{quar}`\n"
+            f"Tổng rejoin: `{self.total_rejoins}` • RAM trống: `{self.last_avail_ram_mb:.0f} MB`\n"
+            f"Top lỗi: `{top_err}`"
+        )
+        if has_gems or has_pets:
+            total_gems = sum(t.gems for t in self.tabs.values() if t.gems >= 0)
+            total_huge = sum(t.huge_count for t in self.tabs.values() if t.huge_count >= 0)
+            total_titanic = sum(t.titanic_count for t in self.tabs.values() if t.titanic_count >= 0)
+            gems_disp = fmt_compact_num(total_gems) if has_gems else "-"
+            pets_disp = f"{total_huge}/{total_titanic}" if has_pets else "-"
+            desc += f"\nTài sản: Gems {gems_disp} • Huge/TTN {pets_disp}"
         self.notifier.enqueue(
             "periodic:summary",
             "Báo cáo định kỳ PS99 Fleet",
-            (
-                f"Online: `{online}/{len(self.tabs)}` • Cách ly: `{quar}`\n"
-                f"Tổng rejoin: `{self.total_rejoins}` • RAM trống: `{self.last_avail_ram_mb:.0f} MB`\n"
-                f"Top lỗi: `{top_err}`"
-            ),
+            desc,
             color=0x22C55E if quar == 0 else 0xF59E0B,
             cooldown_sec=interval * 0.8,
         )
@@ -4751,6 +4948,23 @@ def fmt_duration(seconds: float) -> str:
     if s >= 60:
         return f"{s // 60}m{s % 60:02d}s"
     return f"{s}s"
+
+
+def fmt_compact_num(val: int) -> str:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return "-"
+    if n < 0:
+        return "-"
+    if n >= 1_000_000_000:
+        s = f"{n / 1e9:.2f}".rstrip("0").rstrip(".")
+        return f"{s}B"
+    if n >= 1_000_000:
+        return f"{n / 1e6:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1e3:.1f}K"
+    return str(n)
 
 
 def short_pkg(pkg: str, max_len: int) -> str:
@@ -4876,27 +5090,67 @@ class DashboardTUI:
                 cd_t = f" {int(tab.backoff_until_mono - now)}s" if tab.backoff_until_mono > now else ""
                 l1 = f"{sel}{color}{badge}{C_RESET} {C_CYAN}{pkg_s}{C_RESET} {C_SLATE}{truncate_visible(uname, 10)}{C_RESET}"
                 err_s = tab.last_error_code or "-"
-                reason_w = max(8, inner - 19)
-                l2 = f"  {C_SLATE}Up:{up_t} R:{tab.rejoin_count} E:{err_s}{cd_t}{C_RESET} {truncate_visible(tab.reason, reason_w)}"
+                meta_l2 = f"  {C_SLATE}Up:{up_t} R:{tab.rejoin_count} E:{err_s}{cd_t}{C_RESET}"
+                asset_parts: list[str] = []
+                if tab.gems >= 0:
+                    asset_parts.append(f"{C_CYAN}G:{fmt_compact_num(tab.gems)}{C_RESET}")
+                if tab.huge_count >= 0 and tab.titanic_count >= 0:
+                    pet_col_n = C_AMBER if tab.titanic_count > 0 else (C_MINT if tab.huge_count > 0 else C_SLATE)
+                    asset_parts.append(f"{pet_col_n}H/T:{tab.huge_count}/{tab.titanic_count}{C_RESET}")
+                asset_seg = (" " + " ".join(asset_parts)) if asset_parts else ""
+                rem_l2 = inner - visible_len(meta_l2) - visible_len(asset_seg) - 1
+                if rem_l2 >= 4:
+                    l2 = f"{meta_l2}{asset_seg} {truncate_visible(tab.reason, rem_l2)}"
+                else:
+                    l2 = f"{meta_l2}{asset_seg}"
                 lines.append(box_line(l1))
                 lines.append(box_line(l2))
         else:
-            # Clean multi-column desktop table
-            c_st = 9
-            c_pkg = max(14, min(22, inner // 4))
-            c_usr = 12
-            c_up = 7
-            c_rj = 4
-            c_err = 9
-            c_rsn = max(10, inner - (2 + c_st + c_pkg + c_usr + c_up + c_rj + c_err + 6))
+            # Clean multi-column desktop table (Gems & Huge/TTN right next to Trạng thái)
+            c_gem = 7
+            c_pet = 8
+            if w < 84:
+                c_st = 7
+                c_pkg = 9
+                c_usr = 7
+                c_up = 5
+                c_rj = 2
+                c_err = 6
+            elif w < 94:
+                c_st = 7
+                c_pkg = min(13, max(10, inner // 7))
+                c_usr = 9
+                c_up = 6
+                c_rj = 3
+                c_err = 6
+            elif w < 104:
+                c_st = 8
+                c_pkg = max(13, min(19, inner // 5))
+                c_usr = 10
+                c_up = 7
+                c_rj = 3
+                c_err = 7
+            else:
+                c_st = 9
+                c_pkg = max(14, min(20, inner // 5))
+                c_usr = 12
+                c_up = 7
+                c_rj = 4
+                c_err = 9
+            fixed_cols = 2 + c_st + c_pkg + c_usr + c_up + c_rj + c_err + c_gem + c_pet + 8
+            c_rsn = max(10, inner - fixed_cols)
+            usr_hdr = "Tài khoản" if c_usr >= 9 else "T.khoản"
+            up_hdr = "Uptime" if c_up >= 6 else "Up"
             hdr = (
                 f"  {C_PURPLE}{pad_visible('TT', c_st)} "
                 f"{pad_visible('Gói', c_pkg)} "
-                f"{pad_visible('Tài khoản', c_usr)} "
-                f"{pad_visible('Uptime', c_up)} "
+                f"{pad_visible(usr_hdr, c_usr)} "
+                f"{pad_visible(up_hdr, c_up)} "
                 f"{pad_visible('RJ', c_rj)} "
                 f"{pad_visible('Mã lỗi', c_err)} "
-                f"{pad_visible('Trạng thái', c_rsn)}{C_RESET}"
+                f"{pad_visible('Trạng thái', c_rsn)} "
+                f"{pad_visible('Gems', c_gem)} "
+                f"{pad_visible('Huge/TTN', c_pet)}{C_RESET}"
             )
             lines.append(box_line(hdr))
             lines.append(box_mid())
@@ -4906,18 +5160,37 @@ class DashboardTUI:
                 info = self.engine.pkg_map.get(tab.pkg, {})
                 uname = truncate_visible(mask_name(str(info.get("username", "Unknown")), mask_on), c_usr)
                 pkg_s = short_pkg(tab.pkg, c_pkg)
-                up_t = fmt_duration(now - tab.launched_mono) if tab.launched_mono > 0 else "-"
+                up_t = truncate_visible(
+                    fmt_duration(now - tab.launched_mono) if tab.launched_mono > 0 else "-",
+                    c_up,
+                )
+                rj_s = truncate_visible(str(tab.rejoin_count), c_rj)
                 cd_t = f" ({int(tab.backoff_until_mono - now)}s)" if tab.backoff_until_mono > now else ""
                 rsn_s = truncate_visible(tab.reason + cd_t, c_rsn)
                 err_s = truncate_visible(tab.last_error_code or "-", c_err)
+                gem_s = truncate_visible(fmt_compact_num(tab.gems), c_gem)
+                gem_col = C_CYAN if tab.gems >= 0 else C_SLATE
+                if tab.huge_count >= 0 and tab.titanic_count >= 0:
+                    pet_s = truncate_visible(f"{tab.huge_count}/{tab.titanic_count}", c_pet)
+                    if tab.titanic_count > 0:
+                        pet_col = C_AMBER
+                    elif tab.huge_count > 0:
+                        pet_col = C_MINT
+                    else:
+                        pet_col = C_SLATE
+                else:
+                    pet_s = "-"
+                    pet_col = C_SLATE
                 row = (
                     f"{sel}{color}{pad_visible(badge, c_st)}{C_RESET} "
                     f"{C_CYAN}{pad_visible(pkg_s, c_pkg)}{C_RESET} "
                     f"{C_GREEN}{pad_visible(uname, c_usr)}{C_RESET} "
                     f"{C_WHITE}{pad_visible(up_t, c_up)}{C_RESET} "
-                    f"{C_WHITE}{pad_visible(str(tab.rejoin_count), c_rj)}{C_RESET} "
+                    f"{C_WHITE}{pad_visible(rj_s, c_rj)}{C_RESET} "
                     f"{C_AMBER if tab.last_error_code else C_SLATE}{pad_visible(err_s, c_err)}{C_RESET} "
-                    f"{C_WHITE}{pad_visible(rsn_s, c_rsn)}{C_RESET}"
+                    f"{C_WHITE}{pad_visible(rsn_s, c_rsn)}{C_RESET} "
+                    f"{gem_col}{pad_visible(gem_s, c_gem)}{C_RESET} "
+                    f"{pet_col}{pad_visible(pet_s, c_pet)}{C_RESET}"
                 )
                 lines.append(box_line(row))
 
