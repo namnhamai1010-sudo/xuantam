@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 ================================================================================
-  XUANTAM REJOIN v5.2 - Ultra-Low Footprint PS99 Auto-Rejoin Engine & TUI
+  XUANTAM REJOIN v5.3 - Ultra-Low Footprint PS99 Auto-Rejoin Engine & TUI
   Platform   : Android / Cloud Phone (Termux + Root) | Linux CLI compatible
   Default    : Pet Simulator 99 (Place ID: 8737899170, Universe ID: 3317771874)
   Telemetry  : 100% Local File Bridge + Optional Discord Alerts
-  Upgrades v5.2:
+  Upgrades v5.0:
     1. Independent 10-state PS99 State Machine per tab + confirm_strikes debounce.
     2. Full Roblox/PS99 error classification (277/279/260/272/769/772/773/278/
        267/268/273/264/524/529/403/Auth/Logout/Ban/Captcha) + Universe-aware
@@ -82,7 +82,7 @@ except ImportError:
 # CONSTANTS, VERSION & PRE-COMPILED REGEXES
 # ==============================================================================
 APP_TITLE = "XUANTAM"
-APP_VERSION = "5.2"
+APP_VERSION = "5.3"
 PS99_PLACE_ID = "8737899170"
 PS99_UNIVERSE_ID = 3317771874
 
@@ -261,13 +261,17 @@ ADDITIVE_DEFAULT_CONFIG: dict[str, object] = {
     "freeze_dgt_timeout_sec": 120,
     "proc_freeze_timeout_sec": 90,
     "ram_rotate_enabled": True,
-    "ram_rotate_free_mb": 850,
-    "ram_tab_max_rss_mb": 1400,
-    "ram_rotate_cooldown_sec": 180,
+    "ram_rotate_free_mb": 550,
+    "ram_tab_max_rss_mb": 0,
+    "ram_rotate_cooldown_sec": 600,
+    "ram_rotate_min_uptime_sec": 900,
+    "ram_rotate_sustain_sec": 30,
     "force_kill_min": 0,
     # v5.2 Configurable Headless Idle FPS & Safe Android OS Auto-Tune
     "headless_idle_fps": 5,
     "auto_tune_android_os": True,
+    # v5.3 Config schema migration marker
+    "config_schema_ver": 53,
 }
 
 DEFAULT_CONFIG: dict[str, object] = {**LEGACY_DEFAULT_CONFIG, **ADDITIVE_DEFAULT_CONFIG}
@@ -1283,8 +1287,27 @@ def load_config_with_status(
     if "loading_timeout_sec" not in raw and "check_ui_time" in raw:
         merged["loading_timeout_sec"] = raw["check_ui_time"]
 
+    # Auto-migrate v5.1/v5.2 overly sensitive RAM rotation defaults to v5.3 safe values
+    try:
+        raw_schema_ver = int(raw.get("config_schema_ver", 0) or 0)
+    except (TypeError, ValueError):
+        raw_schema_ver = 0
+    migrated = False
+    if raw_schema_ver < 53:
+        if raw.get("ram_tab_max_rss_mb") == 1400:
+            merged["ram_tab_max_rss_mb"] = 0
+            migrated = True
+        if raw.get("ram_rotate_free_mb") == 850:
+            merged["ram_rotate_free_mb"] = 550
+            migrated = True
+        if raw.get("ram_rotate_cooldown_sec") == 180:
+            merged["ram_rotate_cooldown_sec"] = 600
+            migrated = True
+        merged["config_schema_ver"] = 53
+        migrated = True
+
     missing_keys = any(k not in raw for k in DEFAULT_CONFIG)
-    return merged, ("upgraded" if missing_keys else "ok")
+    return merged, ("upgraded" if (missing_keys or migrated) else "ok")
 
 
 def load_config_compat(path: str, fallback: dict[str, object] | None = None) -> dict[str, object]:
@@ -4216,6 +4239,7 @@ class RejoinEngine:
         self.last_autoexec_mono = now_m
         self.last_cache_drop_mono = -1e9
         self.last_ram_rotate_mono = -1e9
+        self._low_ram_since_mono: float = 0.0
         self.last_hb_write_mono = -1e9
         self.last_report_mono = now_m
         self.last_cfg_check_mono = now_m
@@ -4729,7 +4753,7 @@ class RejoinEngine:
         not_in_game_timeout = max(deeplink_retry_sec + 10.0, self._cfg_num("not_in_game_timeout_sec", 115.0))
         freeze_dgt_timeout = max(30.0, self._cfg_num("freeze_dgt_timeout_sec", 120.0))
         proc_freeze_timeout = max(30.0, self._cfg_num("proc_freeze_timeout_sec", 90.0))
-        ram_rotate_free = self._cfg_num("ram_rotate_free_mb", 850.0)
+        ram_rotate_free = self._cfg_num("ram_rotate_free_mb", 550.0)
         ps99_universe = int(self._cfg_num("ps99_universe_id", PS99_UNIVERSE_ID))
         log_tail_on = bool(self.cfg.get("enable_native_log_tail", True))
         dumpsys_on = bool(self.cfg.get("enable_dumpsys_verify", True))
@@ -5288,33 +5312,45 @@ class RejoinEngine:
 
     def _maybe_rotate_heaviest_ram_tab(self, now_m: float, now_w: float, avail_ram_mb: float) -> None:
         if self.breaker.paused_global or self.global_paused_manual:
+            self._low_ram_since_mono = 0.0
             return
         if not bool(self.cfg.get("ram_rotate_enabled", True)):
+            self._low_ram_since_mono = 0.0
             return
-        if self._booting_pkg:
-            return
-        if any(
+        if self._booting_pkg or any(
             t.state in (TabState.LAUNCHING, TabState.LOADING, TabState.TRANSITIONING)
             for t in self.tabs.values()
         ):
+            self._low_ram_since_mono = 0.0
             return
-        ram_rotate_cd = max(10.0, self._cfg_num("ram_rotate_cooldown_sec", 180.0))
+        ram_rotate_free = self._cfg_num("ram_rotate_free_mb", 550.0)
+        ram_rotate_sustain = max(0.0, self._cfg_num("ram_rotate_sustain_sec", 30.0))
+        if avail_ram_mb < ram_rotate_free:
+            if self._low_ram_since_mono <= 0.0:
+                self._low_ram_since_mono = now_m
+            free_ram_trigger = (now_m - self._low_ram_since_mono) >= ram_rotate_sustain
+        else:
+            self._low_ram_since_mono = 0.0
+            free_ram_trigger = False
+
+        ram_rotate_cd = max(10.0, self._cfg_num("ram_rotate_cooldown_sec", 600.0))
         if (now_m - self.last_ram_rotate_mono) < ram_rotate_cd:
             return
-        ram_rotate_free = self._cfg_num("ram_rotate_free_mb", 850.0)
-        ram_tab_max_rss = self._cfg_num("ram_tab_max_rss_mb", 1400.0)
+        ram_tab_max_rss = max(0.0, self._cfg_num("ram_tab_max_rss_mb", 0.0))
+        ram_min_uptime = max(0.0, self._cfg_num("ram_rotate_min_uptime_sec", 900.0))
         eligible = [
             t for t in self.tabs.values()
             if t.state == TabState.HEALTHY
             and t.pid > 0
             and t.rss_mb > 0
             and t.launched_mono > 0
-            and (now_m - t.launched_mono) >= 300.0
+            and (now_m - t.launched_mono) >= ram_min_uptime
         ]
         if not eligible:
             return
         heaviest = max(eligible, key=lambda t: (t.rss_mb, now_m - t.launched_mono))
-        if avail_ram_mb < ram_rotate_free or heaviest.rss_mb >= ram_tab_max_rss:
+        rss_trigger = (ram_tab_max_rss > 0.0) and (heaviest.rss_mb >= ram_tab_max_rss)
+        if free_ram_trigger or rss_trigger:
             rss_val = heaviest.rss_mb
             self.adapter.force_stop_and_verify(heaviest.pkg, old_pid=heaviest.pid, timeout=5.0)
             self.adapter.clear_transient_cache(heaviest.pkg)
@@ -5322,6 +5358,7 @@ class RejoinEngine:
             cd = max(5.0, self._cfg_num("crash_cooldown_sec", 18.0))
             self._queue_tab(heaviest, now_m, priority=2, reason=f"Xả RAM ({rss_val:.0f}MB)", delay_sec=cd)
             self.last_ram_rotate_mono = now_m
+            self._low_ram_since_mono = 0.0
             self.emit("INFO", f"{heaviest.pkg}: xoay vòng xả RAM ({rss_val:.0f}MB, RAM trống {avail_ram_mb:.0f}MB)")
             self._notify(
                 f"ramrot:{heaviest.pkg}",
@@ -6572,7 +6609,10 @@ def option_configuration(cfg: dict[str, object]) -> dict[str, object]:
             ("min_free_ram_mb", "RAM trống tối thiểu trước mở (MB)", int),
             ("ram_rotate_enabled", "Tự xoay vòng tab ăn RAM lớn nhất", bool),
             ("ram_rotate_free_mb", "RAM trống kích hoạt xoay vòng (MB)", int),
-            ("ram_tab_max_rss_mb", "Trần RSS 1 tab trước khi xả (MB)", int),
+            ("ram_tab_max_rss_mb", "Trần RSS 1 tab (MB, 0=tắt)", int),
+            ("ram_rotate_cooldown_sec", "Cooldown giữa 2 lần xoay vòng (giây)", int),
+            ("ram_rotate_min_uptime_sec", "Uptime tối thiểu trước xả RAM (giây)", int),
+            ("ram_rotate_sustain_sec", "Giữ RAM thấp liên tục trước xả (giây)", int),
             ("force_kill_min", "Restart phòng ngừa định kỳ (phút)", int),
             ("ram_pause_threshold", "Ngưỡng RAM tạm dừng mở (%)", float),
             ("ram_kill_threshold", "Ngưỡng RAM xả page cache (%)", float),
