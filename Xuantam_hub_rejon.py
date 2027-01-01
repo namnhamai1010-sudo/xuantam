@@ -303,10 +303,10 @@ ASCII_BANNER = f"""{C_BOLD}{C_SKY}
  ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚═╝     ╚═╝{C_RESET}"""
 
 # ==============================================================================
-# EMBEDDED LUA AUTOEXECUTE SUITE (OPTIMIZED & ZERO-LEAK v5.2)
+# EMBEDDED LUA AUTOEXECUTE SUITE (OPTIMIZED & ZERO-LEAK v5.3)
 # ==============================================================================
 _LUA_HEADLESS_RAM_TEMPLATE = r"""--!optimize 2
--- Managed by XUANTAM REJOIN v5.2: Ultra-Light Multi-Tab Headless (Zero-Leak + __IDLE_FPS_CAP__ FPS Idle)
+-- Managed by XUANTAM REJOIN v5.3: Peak Multi-Tab Headless (Zero-Leak + __IDLE_FPS_CAP__ FPS Idle)
 local HEADLESS_CFG_SIG = "__HEADLESS_CFG_SIG__"
 local gEnv = (type(getgenv) == "function" and getgenv()) or nil
 if gEnv and gEnv.__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and gEnv.__XUANTAM_HEADLESS_ACTIVE then return end
@@ -322,6 +322,20 @@ local function disconnectHeadlessConns(g)
     }) do
         local c = g[k]
         if c then pcall(function() c:Disconnect() end) end
+        g[k] = nil
+    end
+    for _, k in ipairs({
+        "__XUANTAM_HEADLESS_EXTRA_CONNS",
+        "__XUANTAM_HEADLESS_PLAYER_CONNS",
+        "__XUANTAM_HEADLESS_ANIM_CONNS",
+        "__XUANTAM_HEADLESS_FX_STUBS",
+    }) do
+        local t = g[k]
+        if type(t) == "table" then
+            for _, c in pairs(t) do
+                pcall(function() c:Disconnect() end)
+            end
+        end
         g[k] = nil
     end
 end
@@ -343,12 +357,62 @@ if gEnv then
         g.__XUANTAM_HEADLESS_SIG = nil
         g.__XUANTAM_HEADLESS_RUN = (tonumber(g.__XUANTAM_HEADLESS_RUN) or 0) + 1
         disconnectHeadlessConns(g)
+        if type(g.__XUANTAM_DISABLED_SCRIPTS) == "table" then
+            for _, s in ipairs(g.__XUANTAM_DISABLED_SCRIPTS) do
+                pcall(function() if s and s.Parent then s.Disabled = false end end)
+            end
+            g.__XUANTAM_DISABLED_SCRIPTS = {}
+        end
+        if type(g.__XUANTAM_DISABLED_GUIS) == "table" then
+            for sg in pairs(g.__XUANTAM_DISABLED_GUIS) do
+                pcall(function() if sg and sg.Parent then sg.Enabled = true end end)
+            end
+            g.__XUANTAM_DISABLED_GUIS = {}
+        end
+        if type(g.__XUANTAM_DISABLED_CGUIS) == "table" then
+            for cg in pairs(g.__XUANTAM_DISABLED_CGUIS) do
+                pcall(function() if cg and cg.Parent then cg.Enabled = true end end)
+            end
+            g.__XUANTAM_DISABLED_CGUIS = {}
+        end
+        if type(g.__XUANTAM_HIDDEN_RGUI_FRAMES) == "table" then
+            for rf in pairs(g.__XUANTAM_HIDDEN_RGUI_FRAMES) do
+                pcall(function() if rf and rf.Parent then rf.Visible = true end end)
+            end
+            g.__XUANTAM_HIDDEN_RGUI_FRAMES = {}
+        end
+        if g.__XUANTAM_ORIG_CAM_TYPE ~= nil then
+            pcall(function()
+                local cam = game:GetService("Workspace").CurrentCamera
+                if cam then cam.CameraType = g.__XUANTAM_ORIG_CAM_TYPE end
+            end)
+            g.__XUANTAM_ORIG_CAM_TYPE = nil
+        end
         pcall(function() game:GetService("RunService"):Set3dRenderingEnabled(true) end)
         pcall(function()
             local pl = game:GetService("Players").LocalPlayer
             local pg = pl and pl:FindFirstChildOfClass("PlayerGui")
             local bd = pg and pg:FindFirstChild("XuantamNo3dBackdrop")
             if bd then bd:Destroy() end
+        end)
+        pcall(function()
+            local gs = game:GetService("GuiService")
+            gs.TouchControlsEnabled = true
+            gs.AutoSelectGuiEnabled = true
+            pcall(function() gs.GuiNavigationEnabled = true end)
+        end)
+        pcall(function() game:GetService("Chat").BubbleChatEnabled = true end)
+        pcall(function()
+            local ss = game:GetService("SoundService")
+            pcall(function() ss.DefaultListenerLocation = Enum.ListenerLocation.Default end)
+            pcall(function() ss.DopplerScale = 1 end)
+            pcall(function() ss.RolloffScale = 1 end)
+        end)
+        pcall(function()
+            local stg = game:GetService("StarterGui")
+            pcall(function() stg:SetCoreGuiEnabled(Enum.CoreGuiType.All, true) end)
+            pcall(function() stg:SetCore("BadgesNotificationsActive", true) end)
+            pcall(function() stg:SetCore("PointsNotificationsActive", true) end)
         end)
         local raw = g.__XUANTAM_ORIG_SETFPSCAP
         g.__XUANTAM_FPS_WRAPPER = nil
@@ -374,10 +438,17 @@ local Workspace = game:GetService("Workspace")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local SoundService = game:GetService("SoundService")
 local StarterGui = game:GetService("StarterGui")
+local GuiService = game:GetService("GuiService")
+local Stats = game:GetService("Stats")
 local VirtualUser = game:GetService("VirtualUser")
+local CoreGuiSvc = nil
+pcall(function() CoreGuiSvc = game:GetService("CoreGui") end)
 local taskWait = task.wait
 local taskSpawn = task.spawn
+local taskDelay = task.delay
+local taskDefer = task.defer
 local osClock = os.clock
+local stringLower = string.lower
 
 local DISABLE_3D_RENDER = true
 local TARGET_FPS_CAP = __TARGET_FPS_CAP__
@@ -406,8 +477,9 @@ local function currentFpsCap()
     return IDLE_FPS_CAP
 end
 
--- Safe FastFlags only: avoids swapchain/surface resize crashes when switching between 10 tabs
+-- Safe Android FastFlags only (FFlag/DFFlag/FInt/DFInt strictly; avoids swapchain/surface resize crashes)
 local FAST_FLAGS = {
+    {"DFFlagDebugPauseVoxelizer", "DebugPauseVoxelizer", "true"},
     {"DFIntTextureCompositorActiveJobs", "TextureCompositorActiveJobs", "1"},
     {"DFIntPerformanceControlTextureQualityBestUtility", "PerformanceControlTextureQualityBestUtility", "-1"},
     {"DFIntCSGLevelOfDetailSwitchingDistance", "CSGLevelOfDetailSwitchingDistance", "0"},
@@ -415,12 +487,22 @@ local FAST_FLAGS = {
     {"DFIntDebugFRMQualityLevelOverride", "DebugFRMQualityLevelOverride", "1"},
     {"FIntFRMMinGrassDistance", "FRMMinGrassDistance", "0"},
     {"FIntFRMMaxGrassDistance", "FRMMaxGrassDistance", "0"},
-    {"DFIntTaskSchedulerTargetFps", "TaskSchedulerTargetFps", "10"},
+    {"FIntTaskSchedulerAutoThreadLimit", "TaskSchedulerAutoThreadLimit", "2"},
+    {"DFIntTaskSchedulerTargetFps", "TaskSchedulerTargetFps", tostring(math.max(8, tonumber(TARGET_FPS_CAP) or 10))},
+    {"FIntTaskSchedulerThreadMin", "TaskSchedulerThreadMin", "1"},
+    {"DFIntDebugDynamicRenderKiloPixels", "DebugDynamicRenderKiloPixels", "16"},
+    {"DFIntMaxFrameBufferSize", "MaxFrameBufferSize", "1"},
     {"FIntRenderLocalLightUpdatesMax", "RenderLocalLightUpdatesMax", "0"},
     {"FIntRenderLocalLightUpdatesMin", "RenderLocalLightUpdatesMin", "0"},
     {"DFIntHttpCacheCleanMinFilesRequired", "HttpCacheCleanMinFilesRequired", "1"},
     {"DFIntHttpCacheCleanMaxFilesToKeep", "HttpCacheCleanMaxFilesToKeep", "1"},
     {"DFIntHttpCacheCleanScheduleAfterMs", "HttpCacheCleanScheduleAfterMs", "20000"},
+    {"DFIntHttpCacheCleanCheckAfterKB", "HttpCacheCleanCheckAfterKB", "16384"},
+    {"DFIntHttpCacheEntryUseMmapSizeThresholdBytes", "HttpCacheEntryUseMmapSizeThresholdBytes", "262144"},
+    {"FIntTaskSchedulerMaxTempArenaSizeBytes", "TaskSchedulerMaxTempArenaSizeBytes", "131072"},
+    {"FIntCoreGlyphAtlasSize", "CoreGlyphAtlasSize", "512"},
+    {"DFIntFontSubsystemEvictionMaxFrameDeltaMs", "FontSubsystemEvictionMaxFrameDeltaMs", "1000"},
+    {"DFIntFontSubsystemEvictionThresholdMs", "FontSubsystemEvictionThresholdMs", "10000"},
     {"FIntRenderMaxShadowAtlasUsageBeforeDownscale", "RenderMaxShadowAtlasUsageBeforeDownscale", "0"},
     {"FIntDebugForceMSAASamples", "DebugForceMSAASamples", "0"},
     {"FIntTerrainOTAMaxTextureSize", "TerrainOTAMaxTextureSize", "4"},
@@ -442,7 +524,14 @@ local FAST_FLAGS = {
     {"DFIntRenderClampRoughnessMax", "RenderClampRoughnessMax", "0"},
     {"DFIntPerformanceControlSoundCacheFixedHeadroomMB", "PerformanceControlSoundCacheFixedHeadroomMB", "1"},
     {"FIntVulkanAllocatorMaxPooledAllocationKB", "VulkanAllocatorMaxPooledAllocationKB", "32"},
+    {"FIntGraphicsVulkanARMVaryingBufferMb", "GraphicsVulkanARMVaryingBufferMb", "32"},
+    {"FFlagVulkanCompressedTextureAliasing", "VulkanCompressedTextureAliasing", "true"},
+    {"FFlagGpuGeometryManagerSizeBucketing", "GpuGeometryManagerSizeBucketing", "true"},
+    {"FFlagRenderAllocateShadowMapResourcesOnDemand2", "RenderAllocateShadowMapResourcesOnDemand2", "true"},
+    {"FIntRenderShadowMapDepthCacheMemLimit", "RenderShadowMapDepthCacheMemLimit", "524288"},
     {"FIntLuauGcGoal", "LuauGcGoal", "105"},
+    {"FIntLuauGcGoalCore", "LuauGcGoalCore", "105"},
+    {"FIntLuauGcGoalNormal", "LuauGcGoalNormal", "105"},
     {"FIntLuauGcGoalStartup", "LuauGcGoalStartup", "130"},
     {"FIntLuauGcStartupWorkingSetMb", "LuauGcStartupWorkingSetMb", "24"},
     {"DFIntLuauGcStepMul", "LuauGcStepMul", "300"},
@@ -450,18 +539,32 @@ local FAST_FLAGS = {
     {"FIntDefaultMeshCacheSizeMB", "DefaultMeshCacheSizeMB", "2"},
     {"DFIntNetworkStreamingGCMaxMicroSecondLimit", "NetworkStreamingGCMaxMicroSecondLimit", "8000"},
     {"DFIntNetworkStreamingGCUrgentMaxMicroSecondLimit", "NetworkStreamingGCUrgentMaxMicroSecondLimit", "12000"},
+    {"DFIntNetworkStreamingGCMaxMicroSecondLimitPartsModels", "NetworkStreamingGCMaxMicroSecondLimitPartsModels", "12000"},
+    {"DFIntNetworkStreamingGCUrgentMaxMicroSecondLimitPartsModels", "NetworkStreamingGCUrgentMaxMicroSecondLimitPartsModels", "20000"},
     {"DFIntStreamJobNOUVolumeCap", "StreamJobNOUVolumeCap", "1000"},
     {"DFIntMaxClientSimulationRadius", "MaxClientSimulationRadius", "120"},
     {"FFlagAdServiceEnabled", "AdServiceEnabled", "false"},
     {"FFlagAnimationClipMemCacheEnabled", "AnimationClipMemCacheEnabled", "false"},
+    {"DFIntAnimationLodThrottleMaxFramesToSkip", "AnimationLodThrottleMaxFramesToSkip", "60"},
+    {"DFIntAnimationParallelTimeBudgetUs", "AnimationParallelTimeBudgetUs", "250"},
+    {"DFIntAnimationLodCleanupIntervalSeconds", "AnimationLodCleanupIntervalSeconds", "5"},
     {"FFlagRenderNoLowFrmBloom", "RenderNoLowFrmBloom", "true"},
     {"FFlagRenderReleaseDeviceCacheOnGarbageCollect", "RenderReleaseDeviceCacheOnGarbageCollect", "true"},
     {"DFIntUITextureHighMaxTotalTextureMemoryMB", "UITextureHighMaxTotalTextureMemoryMB", "8"},
     {"DFIntUITextureLowMaxTotalTextureMemoryMB", "UITextureLowMaxTotalTextureMemoryMB", "4"},
+    {"DFIntUITextureHighMaxFrameJobCount", "UITextureHighMaxFrameJobCount", "2"},
+    {"DFIntUITextureLowMaxFrameJobCount", "UITextureLowMaxFrameJobCount", "1"},
+    {"DFIntUITextureMediumMaxSingleTextureMemoryMB", "UITextureMediumMaxSingleTextureMemoryMB", "2"},
+    {"DFIntDynamicTextureManagerPrepareBudgetMicroSeconds", "DynamicTextureManagerPrepareBudgetMicroSeconds", "250"},
+    {"DFIntSseClientMaxFrameBufferKB", "SseClientMaxFrameBufferKB", "64"},
     {"DFIntRenderTextureTargetPercentUsageOfRam", "RenderTextureTargetPercentUsageOfRam", "8"},
     {"DFIntRenderTextureMipBias", "RenderTextureMipBias", "4"},
     {"FFlagRenderParticlesCapNonVisibleEmission", "RenderParticlesCapNonVisibleEmission", "true"},
+    {"FFlagRenderParticlesNonVisibleSimBudget", "RenderParticlesNonVisibleSimBudget", "true"},
+    {"DFIntRenderParticlesNonVisibleSimBudgetMicros", "RenderParticlesNonVisibleSimBudgetMicros", "50"},
     {"DFIntMaxAudibleSoundChannels", "MaxAudibleSoundChannels", "2"},
+    {"DFIntMaxLoadableAudioChannelCount", "MaxLoadableAudioChannelCount", "2"},
+    {"FIntDefaultAudioDecodeBufferSizeMs", "DefaultAudioDecodeBufferSizeMs", "100"},
     {"FIntSoundCacheMinBudgetMB", "SoundCacheMinBudgetMB", "1"},
     {"FIntAnimationClipCacheBytes", "AnimationClipCacheBytes", "2097152"},
     {"DFIntTerrainGpuMeshMemoryTargetMib", "TerrainGpuMeshMemoryTargetMib", "2"},
@@ -560,11 +663,17 @@ local function applyEngineCaps(allowDisable3D)
             pcall(sethiddenproperty, Workspace, "MeshPartHeadsAndAccessories", Enum.MeshPartHeadsAndAccessories.Disabled)
             pcall(sethiddenproperty, Workspace, "ClientAnimatorThrottling", Enum.ClientAnimatorThrottlingMode.Enabled)
             pcall(sethiddenproperty, Workspace, "Retargeting", Enum.AnimatorRetargetingMode.Disabled)
+            pcall(sethiddenproperty, Workspace, "FluidForces", Enum.FluidForces.Default)
+            pcall(sethiddenproperty, Workspace, "RenderingCacheOptimizations", Enum.RenderingCacheOptimizationMode.Enabled)
+            pcall(sethiddenproperty, Workspace, "PlayerCharacterDestroyBehavior", Enum.PlayerCharacterDestroyBehavior.Enabled)
         end
         Lighting.GlobalShadows = false
         Lighting.FogEnd = 9e9
         Lighting.Brightness = 0
+        pcall(function() Lighting.ShadowSoftness = 0 end)
         pcall(function() Lighting.EnvironmentDiffuseScale = 0; Lighting.EnvironmentSpecularScale = 0 end)
+        pcall(function() Workspace.GlobalWind = Vector3.zero end)
+        pcall(function() Workspace.AirDensity = 0 end)
         if Workspace.StreamingEnabled then
             pcall(function() Workspace.StreamingMinRadius = 64; Workspace.StreamingTargetRadius = 128 end)
         end
@@ -573,6 +682,45 @@ local function applyEngineCaps(allowDisable3D)
         StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
         pcall(function() StarterGui:SetCore("BadgesNotificationsActive", false) end)
         pcall(function() StarterGui:SetCore("PointsNotificationsActive", false) end)
+        pcall(function() StarterGui:SetCore("ChatActive", false) end)
+    end)
+    pcall(function()
+        local tcs = game:GetService("TextChatService")
+        if tcs then
+            local cwc = tcs:FindFirstChildOfClass("ChatWindowConfiguration")
+            if cwc then cwc.Enabled = false end
+            local cic = tcs:FindFirstChildOfClass("ChatInputBarConfiguration")
+            if cic then cic.Enabled = false end
+            local bcc = tcs:FindFirstChildOfClass("BubbleChatConfiguration")
+            if bcc then bcc.Enabled = false end
+        end
+    end)
+    pcall(function()
+        if GuiService then
+            GuiService.AutoSelectGuiEnabled = false
+            pcall(function() GuiService.GuiNavigationEnabled = false end)
+            GuiService.TouchControlsEnabled = not DISABLE_3D_RENDER
+        end
+    end)
+    pcall(function()
+        local chatSvc = game:GetService("Chat")
+        if chatSvc then chatSvc.BubbleChatEnabled = false end
+    end)
+    pcall(function()
+        if SoundService then
+            pcall(function() SoundService.AmbientReverb = Enum.ReverbType.NoReverb end)
+            pcall(function() SoundService.RespectFilteringEnabled = true end)
+            pcall(function() SoundService.DopplerScale = 0 end)
+            pcall(function() SoundService.RolloffScale = 0 end)
+            if sethiddenproperty then
+                pcall(sethiddenproperty, SoundService, "VolumetricAudio", Enum.VolumetricAudio.Disabled)
+                pcall(sethiddenproperty, SoundService, "AcousticSimulationEnabled", false)
+                pcall(sethiddenproperty, SoundService, "DefaultListenerLocation", Enum.ListenerLocation.None)
+            end
+            pcall(function() SoundService.VolumetricAudio = Enum.VolumetricAudio.Disabled end)
+            pcall(function() SoundService.AcousticSimulationEnabled = false end)
+            pcall(function() SoundService.DefaultListenerLocation = Enum.ListenerLocation.None end)
+        end
     end)
 end
 
@@ -590,7 +738,10 @@ local PS99_RUNTIME_MUTE_GUIS = {
     ["FarmInventory"] = true, ["Box"] = true, ["FreePet"] = true, ["PlayerProfile"] = true,
     ["LoginStreak"] = true, ["InviteFriends"] = true, ["TradeHistory"] = true, ["Settings"] = true,
     ["LuckyBlockDeal"] = true, ["FantasypackDeal"] = true, ["StarterpackDeal"] = true,
-    ["Changelog"] = true, ["RaidSummary"] = true, ["Keybinds"] = true, ["Goal"] = true,
+    ["Changelog"] = true, ["RaidSummary"] = true, ["GrinchRaidSummary"] = true,
+    ["Keybinds"] = true, ["FarmingGoalsSide"] = true, ["Goal"] = true, ["FarmMessage"] = true,
+    ["WelcomeBack"] = true, ["WelcomeBackIntro"] = true, ["HatchSettings"] = true,
+    ["RebirthDetails"] = true, ["MainMobile"] = true, ["WelcomeBackReveal"] = true,
 }
 
 taskSpawn(function()
@@ -612,6 +763,1000 @@ taskSpawn(function()
     if not isCurrentRun() then return end
     applyEngineCaps(true)
 
+    local extraConns = {}
+    local playerConns = {}
+    local animConns = {}
+    local fxStubs = {}
+    if gEnv then
+        gEnv.__XUANTAM_HEADLESS_EXTRA_CONNS = extraConns
+        gEnv.__XUANTAM_HEADLESS_PLAYER_CONNS = playerConns
+        gEnv.__XUANTAM_HEADLESS_ANIM_CONNS = animConns
+        gEnv.__XUANTAM_HEADLESS_FX_STUBS = fxStubs
+    end
+
+    local SWEEP_FRAME_BUDGET = 0.002
+
+    local function pruneDeadInstanceKeys(tbl)
+        for inst in pairs(tbl) do
+            if not inst or not inst.Parent then
+                tbl[inst] = nil
+            end
+        end
+    end
+
+    local function safeRequire(mod, timeoutSec)
+        local box = nil
+        taskSpawn(function() box = { pcall(require, mod) } end)
+        local t0 = osClock()
+        while box == nil and (osClock() - t0) < (timeoutSec or 3) do
+            taskWait(0.1)
+        end
+        if box == nil then return false, "require timeout" end
+        return box[1], box[2]
+    end
+
+    local function isPs99Game()
+        local lib = ReplicatedStorage:FindFirstChild("Library")
+        return lib ~= nil and (lib:FindFirstChild("Variables") ~= nil or (lib:FindFirstChild("Client") and lib.Client:FindFirstChild("Variables") ~= nil))
+    end
+
+    local function matchesAny(str, list)
+        local low = stringLower(tostring(str or ""))
+        for _, pat in ipairs(list) do
+            if low:find(pat, 1, true) then return true end
+        end
+        return false
+    end
+
+    local LP_PATH_PREFIXES = { "Players." .. lp.Name .. ".", "Workspace." .. lp.Name .. "." }
+    local SVC_PATH_PREFIXES = { "ReplicatedStorage.", "ReplicatedFirst.", "StarterPlayer." }
+    local function relPath(str)
+        local sp = tostring(str or "")
+        for _, pre in ipairs(LP_PATH_PREFIXES) do
+            if sp:sub(1, #pre) == pre then return sp:sub(#pre + 1) end
+        end
+        for _, pre in ipairs(SVC_PATH_PREFIXES) do
+            if sp:sub(1, #pre) == pre then return sp:sub(#pre + 1) end
+        end
+        return sp
+    end
+
+    local VISUAL_PATTERNS = {
+        "eggopeningfrontend", "egg opening", "guifx", "worldfx", "machine animations",
+        "vfx", "turkeyfx", "particle", "sound", "music", "ambient", "footstep",
+        "minimap", "balloon", "rainbow trail", "guifx.rainbow", "arrow3d", "arrowpointer",
+        "camerashake", "screenshake", "screen shake", "firework", "confetti", "wings hud",
+        "ultimates hud", "leveling xp bar", "bottom buttons", "hide important ui",
+        "achievements", "weather", "popup", "toast", "banner", "lighting manager",
+        "card flashing", "player statues", "mini leaderboards", "spawn leaderboards",
+        "league leaderboards", "trials monday", "join event sidebar", "adminshows",
+        "misc.water", "tilevisibility", "pumpkintycooncmds.shore", "clientboat",
+        "cameramodule", "dynamicthumbstick", "touchjump", "blunder", "statue",
+        "emotes", "emotewheel", "emote wheel", "splash", "ripple", "bobbing",
+        "notificationinstance", "coinsounds", "breakprofiler",
+    }
+
+    local CORE_WHITELIST = {
+        "breakablefrontend", "leaderboardcmds", "tabcontroller", "instancingcmds",
+        "clientplot", "plotcmds", "playerpet", "custompet", "petcmds", "petnetworking",
+        "eggcmds", "customeggscmds", "eventupgradecmds", "machinecmds", "machines.",
+        "boostcmds", "fruitcmds", "potioncmds", "enchantcmds", "lootboxcmds", "sprinklercmds",
+        "presentcmds", "settingscmds", "currencycmds", "daycarecmds", "inventorycmds",
+        "rapcmds", "globalexistcmds", "autofarmcmds", "orbcmds", "variables",
+        "signal", "fflags", "auto tapper", "auto farm", "auto hatch", "autobreak",
+        "network", "save", "smartcache", "clientlootable", "breakables", "orbs",
+        "lootbags", "zone", "rebirth", "mastery", "quest", "merchant", "vending",
+        "ultimate", "upgrade", "pad", "teleport", "pickup", "collect", "clan",
+        "rank", "mining", "digsite", "fishing", "trade notification", "tycoon",
+        "event", "boss", "hunt", "sighting", "mail", "cannon", "arena",
+        "island", "turkey", "pedestal", "pass", "craft", "fusion",
+        "contest", "gift", "wild", "cocoa", "tradingcmds",
+        "mysterystorecmds", "buffcmds", "flexibleflagcmds", "foreverpacks", "hoverboard",
+    }
+
+    local HARD_PROTECT = {
+        "handshake", "anticheat", "anti-cheat", "antiafk", "anti afk", "antiidle", "idled",
+        "kick", "ping", "replicat", "loader", "remote", "network", "teleport", "heartbeatcheck",
+        "library.functions.adddebris", "adddebris",
+        "mysterystorecmds.swap", "mysterystorecmds.pad", "mysterystorecmds.boxdropfx",
+    }
+
+    local RENDER_STEP_KEEP = {
+        "controlmodule", "playerpet", "custompet", "breakablefrontend",
+        "hoverboard", "autofarm", "auto farm", "auto tapper", "auto hatch", "autobreak",
+        "orbcmds", "lootbag", "tradingcmds", "trade", "combat", "weapon", "tool", "aim",
+        "movement", "character", "controller", "mysterystorecmds", "adddebris",
+    }
+
+    local RENDER_ONLY_PATTERNS = {
+        "frontend", "gui", "ui.", ".ui", "hud", "hotbar", "scaling",
+        "cameramodule", "camerashake", "tween", "vfx", "guifx", "worldfx", "tilefx",
+        "animate", "animation", "wings", "flying", "xpball", "portal", "customcard",
+        "forever pack", "foreverpacks", "ultimates.", "devicetier", "performance",
+        "consolecmds", "balloon", "gifting", "lootui", "ranks",
+        "dynamicthumbstick", "touchthumbstick",
+    }
+    local RENDER_3D_ON_PATTERNS = { "cameramodule", "camerashake", "vfx", "guifx", "worldfx" }
+
+    local function isProtectedCore(str)
+        local low = stringLower(relPath(str))
+        for _, hp in ipairs(HARD_PROTECT) do
+            if low:find(hp, 1, true) then return true end
+        end
+        if low:find("eggopening", 1, true) or low:find("egg opening", 1, true) then return false end
+        if low:find("worldfx", 1, true) or low:find("guifx", 1, true) or low:find("ultimates hud", 1, true) then return false end
+        if low:find("notificationcmds.notificationinstance", 1, true)
+            or low:find("coinsounds", 1, true) or low:find("breakprofiler", 1, true) then
+            return false
+        end
+        if low:find("turkeyfx", 1, true) or low:find("pumpkintycooncmds.shore", 1, true)
+            or low:find("join event sidebar", 1, true) then
+            return false
+        end
+        if low:find("dynamicthumbstick", 1, true) or low:find("touchjump", 1, true)
+            or low:find("cameramodule", 1, true) or low:find("player statues", 1, true) then
+            return false
+        end
+        if low:find("controlmodule", 1, true) then return true end
+        return matchesAny(low, CORE_WHITELIST)
+    end
+
+    local function isProtectedRenderLoop(str)
+        local low = stringLower(relPath(str))
+        if low:find("scripts.guis.teleport map", 1, true)
+            or low:find("scripts.guis.trade notification", 1, true) then
+            return false
+        end
+        for _, hp in ipairs(HARD_PROTECT) do
+            if low:find(hp, 1, true) then return true end
+        end
+        if low:find("eggopening", 1, true) or low:find("egg opening", 1, true) then return false end
+        if low:find("dynamicthumbstick", 1, true) or low:find("touchthumbstick", 1, true) then return false end
+        if low:find("worldfx", 1, true) or low:find("guifx", 1, true) or low:find("ultimates hud", 1, true) then return false end
+        if low:find("notificationcmds.notificationinstance", 1, true)
+            or low:find("coinsounds", 1, true) or low:find("breakprofiler", 1, true) then
+            return false
+        end
+        return matchesAny(low, RENDER_STEP_KEEP)
+    end
+
+    -- 2. Mute verified pure-VFX PS99 RemoteEvent listeners (with single SHARED_FX_NOOP stub)
+    local PS99_EXACT_FX_REMOTES = {
+        ["TNT_Animate"] = true,
+        ["Pets_ReplicateChanges"] = true,
+        ["Breakables_UpdatePets"] = true,
+        ["Breakables_Bonus"] = true,
+        ["Breakables_DestroyEffect"] = true,
+        ["Enchant_Equip_Animation"] = true,
+        ["Random Events: Coin Jar Data"] = true,
+        ["Fruits: Activated"] = true,
+        ["Potions: Activated"] = true,
+        ["Potions: Particles"] = true,
+        ["XPPotions: Particles"] = true,
+        ["New Machine VFX"] = true,
+        ["Magic Orbs: Fire"] = true,
+        ["Lootbags_Effect"] = true,
+        ["Gold Machine: Activate"] = true,
+        ["Rainbow Machine: Activate"] = true,
+        ["Eggs_PlayOpenAnimation"] = true,
+    }
+    local function SHARED_FX_NOOP() end
+    local fxRemoteCache, fxNetWatched, fxNetDirty = nil, nil, true
+
+    local function muteVisualRemoteListeners()
+        if not getconnections then return end
+        pcall(function()
+            if not isPs99Game() then return end
+            local netFolder = ReplicatedStorage:FindFirstChild("Network")
+            if netFolder and fxNetWatched ~= netFolder then
+                fxNetWatched = netFolder
+                fxNetDirty = true
+                if gEnv and gEnv.__XUANTAM_HEADLESS_FX_NET_CONN then
+                    pcall(function() gEnv.__XUANTAM_HEADLESS_FX_NET_CONN:Disconnect() end)
+                    gEnv.__XUANTAM_HEADLESS_FX_NET_CONN = nil
+                end
+                local watchConn = netFolder.ChildAdded:Connect(function(ch)
+                    if not isCurrentRun() then return end
+                    if ch and (ch:IsA("Folder") or ((ch:IsA("RemoteEvent") or ch:IsA("UnreliableRemoteEvent")) and PS99_EXACT_FX_REMOTES[ch.Name])) then
+                        fxNetDirty = true
+                    end
+                end)
+                if gEnv then gEnv.__XUANTAM_HEADLESS_FX_NET_CONN = watchConn end
+            elseif not netFolder and fxNetWatched ~= false then
+                fxNetWatched = false
+                fxNetDirty = true
+            end
+            if fxRemoteCache == nil or fxNetDirty then
+                local target = netFolder or ReplicatedStorage
+                local okD, desc = pcall(function() return target:GetDescendants() end)
+                if not okD or not desc then return end
+                local found = {}
+                for i, inst in ipairs(desc) do
+                    if not netFolder and (i % 1500) == 0 then taskWait() end
+                    if (inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent")) and PS99_EXACT_FX_REMOTES[inst.Name] == true then
+                        found[#found + 1] = inst
+                    end
+                end
+                fxRemoteCache = found
+                fxNetDirty = false
+            end
+            for oldInst, oldStub in pairs(fxStubs) do
+                if not oldInst or not oldInst.Parent then
+                    pcall(function() oldStub:Disconnect() end)
+                    fxStubs[oldInst] = nil
+                end
+            end
+            for _, inst in ipairs(fxRemoteCache) do
+                if inst and inst.Parent then
+                    local okC, conns = pcall(getconnections, inst.OnClientEvent)
+                    if okC and conns then
+                        local ownStub = fxStubs[inst]
+                        local disabledAny = false
+                        local hasActiveOther = false
+                        for _, c in ipairs(conns) do
+                            if c ~= ownStub then
+                                pcall(function()
+                                    if not c or not c.Enabled then return end
+                                    local fn = c.Function
+                                    if not fn or (iscclosure and iscclosure(fn)) or fn == SHARED_FX_NOOP then
+                                        hasActiveOther = true
+                                        return
+                                    end
+                                    local okS, src = pcall(function() return debug and debug.info and debug.info(fn, "s") end)
+                                    if okS and type(src) == "string" and (src:find("^ReplicatedStorage%.") or src:find("^Players%.") or src:find("^StarterPlayer%.")) then
+                                        c:Disable()
+                                        disabledAny = true
+                                        return
+                                    end
+                                    hasActiveOther = true
+                                end)
+                            end
+                        end
+                        if disabledAny and not ownStub and not hasActiveOther then
+                            local okStub, stub = pcall(function() return inst.OnClientEvent:Connect(SHARED_FX_NOOP) end)
+                            if okStub and stub then
+                                fxStubs[inst] = stub
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+
+    -- 3. Unbind hidden BindToRenderStep + prune visual render loops + sync StreamingFocus
+    local VISUAL_RENDER_STEP_NAMES = {
+        "ItemUI_TileAnimations",
+        "ItemUI_VariantTileFX",
+        "SpawnDoorLockShake",
+        "ClickToMoveResizeTrail",
+        "UpgradeFruitsSelectorMachine",
+    }
+    local CAMERA_RENDER_STEP_NAMES = {
+        "cameraRenderUpdate",
+        "RbxCameraRenderStep",
+        "CameraController",
+        "ControlScriptRenderstep",
+        "Freecam",
+        "RbxCharacterSounds",
+    }
+
+    local function unbindVisualRenderSteps()
+        for _, bName in ipairs(VISUAL_RENDER_STEP_NAMES) do
+            pcall(function() RunService:UnbindFromRenderStep(bName) end)
+        end
+        if DISABLE_3D_RENDER then
+            for _, cName in ipairs(CAMERA_RENDER_STEP_NAMES) do
+                pcall(function() RunService:UnbindFromRenderStep(cName) end)
+            end
+            pcall(function()
+                local cam = Workspace.CurrentCamera
+                if cam and cam.CameraType ~= Enum.CameraType.Scriptable then
+                    if gEnv and gEnv.__XUANTAM_ORIG_CAM_TYPE == nil then
+                        gEnv.__XUANTAM_ORIG_CAM_TYPE = cam.CameraType
+                    end
+                    cam.CameraType = Enum.CameraType.Scriptable
+                end
+            end)
+        end
+    end
+
+    local lastStreamFocusPos = nil
+    local function syncStreamingFocus()
+        if not DISABLE_3D_RENDER or not Workspace.StreamingEnabled then return end
+        pcall(function()
+            if lp.ReplicationFocus ~= nil then return end
+            local ch = lp.Character
+            local hrp = ch and (ch:FindFirstChild("HumanoidRootPart") or ch.PrimaryPart)
+            if not hrp or not hrp:IsA("BasePart") then return end
+            local cam = Workspace.CurrentCamera
+            if not cam then return end
+            local pos = hrp.Position
+            if lastStreamFocusPos and (pos - lastStreamFocusPos).Magnitude <= 24 and (pos - cam.Focus.Position).Magnitude <= 24 then
+                return
+            end
+            lastStreamFocusPos = pos
+            local cf = CFrame.new(pos)
+            cam.Focus = cf
+            if cam.CameraType == Enum.CameraType.Scriptable then
+                cam.CFrame = cf
+            end
+        end)
+    end
+
+    local function pruneVisualRenderLoops()
+        if not getconnections then return end
+        local isPs99 = isPs99Game()
+        local function scanSignal(sig, mode)
+            if not sig then return end
+            local okC, conns = pcall(getconnections, sig)
+            if not okC or not conns then return end
+            for _, c in ipairs(conns) do
+                pcall(function()
+                    if not c then return end
+                    local fn = c.Function
+                    if not fn or (iscclosure and iscclosure(fn)) then return end
+                    local okS, src = pcall(function() return debug and debug.info and debug.info(fn, "s") end)
+                    if not okS or type(src) ~= "string" or src == "" or src == "[C]" then return end
+                    local isGameClient = (
+                        src:find("^ReplicatedStorage%.")
+                        or src:find("^ReplicatedFirst%.")
+                        or src:find("^Players%.")
+                        or src:find("^StarterPlayer%.")
+                        or src:find("^Workspace%.")
+                    )
+                    if not isGameClient then return end
+                    local rel = relPath(src)
+                    local isRenderSig = (mode == "render")
+                    local keepLoop
+                    if isRenderSig and DISABLE_3D_RENDER then
+                        keepLoop = isProtectedRenderLoop(rel)
+                    else
+                        keepLoop = isProtectedCore(rel)
+                    end
+                    if keepLoop then return end
+                    if not c.Enabled then return end
+                    if isRenderSig then
+                        if not isPs99 then
+                            if not DISABLE_3D_RENDER or not matchesAny(rel, RENDER_3D_ON_PATTERNS) then return end
+                        else
+                            local rPats = DISABLE_3D_RENDER and RENDER_ONLY_PATTERNS or RENDER_3D_ON_PATTERNS
+                            if not (matchesAny(rel, VISUAL_PATTERNS) or matchesAny(rel, rPats)) then return end
+                        end
+                    else
+                        if not isPs99 or not matchesAny(rel, VISUAL_PATTERNS) then return end
+                    end
+                    c:Disable()
+                end)
+            end
+        end
+        scanSignal(RunService.RenderStepped, "render")
+        pcall(function() if RunService.PreRender then scanSignal(RunService.PreRender, "render") end end)
+        pcall(function() if RunService.PreAnimation then scanSignal(RunService.PreAnimation, "render") end end)
+        scanSignal(RunService.Heartbeat, true)
+        scanSignal(RunService.Stepped, true)
+    end
+
+    -- 4. Disable CoreGui / Chat / Audio / Sky / MaterialService excess (keeps RobloxPromptGui/RobloxGui/TopBarApp)
+    local PROTECTED_GUI_KEYWORDS = {
+        "xuantam", "eblans", "luarmor", "delta", "fluent", "rayfield",
+        "orion", "hub", "kaitun", "dashboard", "windui", "linoria", "maclib",
+    }
+    local function isProtectedGui(sg)
+        if not sg then return true end
+        local n = sg.Name
+        if n == "XuantamTabLabel" or n == "XuantamNo3dBackdrop" or n == "Main" or n == "Kaitun_Dashboard_UI" then
+            return true
+        end
+        local low = stringLower(n)
+        for _, kw in ipairs(PROTECTED_GUI_KEYWORDS) do
+            if low:find(kw, 1, true) ~= nil then return true end
+        end
+        if isPs99Game() and PS99_RUNTIME_MUTE_GUIS[n] then
+            return false
+        end
+        return true
+    end
+
+    local NON_CRITICAL_COREGUIS = {
+        "ExperienceChat",
+        "CaptureManager",
+        "CaptureOverlay",
+        "ScreenshotsCarousel",
+        "MomentsCreationFlow",
+        "ImmersiveBrandedAds",
+        "RewardedVideoAdPlayer",
+        "ShortcutBar",
+        "PurchasePromptApp",
+        "InExperienceInterventionApp",
+        "SystemScrim",
+        "SelfView",
+        "FaceAnimatorGui",
+        "PlayerList",
+        "EmotesMenu",
+        "_FullscreenTestGui",
+        "_DeviceTestGui",
+    }
+    local ROBLOXGUI_HIDE_FRAMES = { "ControlFrame", "AvatarContextMenu", "ScreenshotHudFrame", "VehicleHudFrame" }
+
+    local function muteNonCriticalCoreGuis()
+        if not DISABLE_3D_RENDER or not CoreGuiSvc then return end
+        local disabledCG = (gEnv and gEnv.__XUANTAM_DISABLED_CGUIS) or {}
+        if gEnv then gEnv.__XUANTAM_DISABLED_CGUIS = disabledCG end
+        local hiddenRF = (gEnv and gEnv.__XUANTAM_HIDDEN_RGUI_FRAMES) or {}
+        if gEnv then gEnv.__XUANTAM_HIDDEN_RGUI_FRAMES = hiddenRF end
+        pcall(function()
+            for _, cgName in ipairs(NON_CRITICAL_COREGUIS) do
+                local cg = CoreGuiSvc:FindFirstChild(cgName)
+                if cg and cg:IsA("ScreenGui") and cg.Enabled then
+                    pcall(function()
+                        cg.Enabled = false
+                        disabledCG[cg] = true
+                    end)
+                end
+            end
+            local rg = CoreGuiSvc:FindFirstChild("RobloxGui")
+            if rg then
+                for _, fName in ipairs(ROBLOXGUI_HIDE_FRAMES) do
+                    local fr = rg:FindFirstChild(fName)
+                    if fr and fr:IsA("GuiObject") and fr.Visible then
+                        pcall(function()
+                            fr.Visible = false
+                            hiddenRF[fr] = true
+                        end)
+                    end
+                end
+            end
+        end)
+    end
+
+    local function syncNo3dBackdrop()
+        pcall(function()
+            local pg = lp and (lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 2))
+            if not pg then return end
+            local existing = pg:FindFirstChild("XuantamNo3dBackdrop")
+            if not DISABLE_3D_RENDER then
+                if existing then pcall(function() existing:Destroy() end) end
+                return
+            end
+            if existing and existing:IsA("ScreenGui") then
+                if existing.DisplayOrder ~= -2147483648 then existing.DisplayOrder = -2147483648 end
+                if not existing.IgnoreGuiInset then existing.IgnoreGuiInset = true end
+                if existing.ResetOnSpawn then existing.ResetOnSpawn = false end
+                if not existing.Enabled then existing.Enabled = true end
+                if existing:FindFirstChild("Backdrop") then return end
+                pcall(function() existing:Destroy() end)
+            elseif existing then
+                pcall(function() existing:Destroy() end)
+            end
+            local sg = Instance.new("ScreenGui")
+            sg.Name = "XuantamNo3dBackdrop"
+            sg.DisplayOrder = -2147483648
+            sg.IgnoreGuiInset = true
+            sg.ResetOnSpawn = false
+            sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+            sg.Enabled = true
+            local fr = Instance.new("Frame")
+            fr.Name = "Backdrop"
+            fr.Size = UDim2.fromScale(1, 1)
+            fr.Position = UDim2.fromOffset(0, 0)
+            fr.BorderSizePixel = 0
+            fr.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
+            fr.BackgroundTransparency = 0
+            fr.Active = false
+            fr.Selectable = false
+            fr.Parent = sg
+            sg.Parent = pg
+        end)
+    end
+
+    local function mutePlayerGuiViewports()
+        local disabledGuis = (gEnv and gEnv.__XUANTAM_DISABLED_GUIS) or {}
+        if gEnv then gEnv.__XUANTAM_DISABLED_GUIS = disabledGuis end
+        pcall(function()
+            local pg = lp:FindFirstChildOfClass("PlayerGui")
+            if not pg then return end
+            for _, sg in ipairs(pg:GetChildren()) do
+                if sg:IsA("ScreenGui") then
+                    if DISABLE_3D_RENDER and sg.Enabled and not isProtectedGui(sg) then
+                        pcall(function()
+                            sg.Enabled = false
+                            disabledGuis[sg] = true
+                        end)
+                    end
+                elseif sg:IsA("BillboardGui") or sg:IsA("SurfaceGui") then
+                    pcall(function() sg.Enabled = false end)
+                end
+            end
+        end)
+    end
+
+    local function stripLightingChild(c)
+        if not c then return end
+        if c:IsA("PostEffect") then
+            pcall(function() c.Enabled = false end)
+        elseif c:IsA("Atmosphere") then
+            pcall(function() c.Density = 0; c.Offset = 0; c.Glare = 0; c.Haze = 0 end)
+        elseif c:IsA("Clouds") then
+            pcall(function() c.Enabled = false; c.Cover = 0 end)
+        elseif c:IsA("Sky") then
+            pcall(function()
+                c.SkyboxBk = ""
+                c.SkyboxDn = ""
+                c.SkyboxFt = ""
+                c.SkyboxLf = ""
+                c.SkyboxRt = ""
+                c.SkyboxUp = ""
+                c.SunTextureId = ""
+                c.MoonTextureId = ""
+                c.StarCount = 0
+                c.CelestialBodiesShown = false
+            end)
+        end
+    end
+
+    local function stripMaterialVariant(mv)
+        if not mv or not mv:IsA("MaterialVariant") then return end
+        for _, prop in ipairs({"ColorMap", "MetalnessMap", "NormalMap", "RoughnessMap"}) do
+            if not pcall(function() mv[prop] = "" end) and sethiddenproperty then
+                pcall(sethiddenproperty, mv, prop, "")
+            end
+        end
+    end
+
+    local function stripLightingAndTerrain()
+        pcall(function()
+            local lib = ReplicatedStorage:FindFirstChild("Library")
+            local varsInst = lib and (lib:FindFirstChild("Variables") or (lib:FindFirstChild("Client") and lib.Client:FindFirstChild("Variables")))
+            if varsInst and varsInst:IsA("ModuleScript") then
+                local okV, vars = safeRequire(varsInst, 3)
+                if okV and type(vars) == "table" then vars.PotatoMode = true end
+            end
+        end)
+        pcall(function()
+            for _, c in ipairs(Lighting:GetChildren()) do
+                stripLightingChild(c)
+            end
+        end)
+        pcall(function()
+            local ms = game:GetService("MaterialService")
+            if ms then
+                if not pcall(function() ms.Use2022Materials = false end) and sethiddenproperty then
+                    pcall(sethiddenproperty, ms, "Use2022Materials", false)
+                end
+                local tMs = osClock()
+                for mi, mv in ipairs(ms:GetDescendants()) do
+                    if not isCurrentRun() then break end
+                    if mv:IsA("MaterialVariant") then
+                        stripMaterialVariant(mv)
+                    end
+                    if (mi % 128) == 0 and (osClock() - tMs) >= SWEEP_FRAME_BUDGET then
+                        taskWait()
+                        tMs = osClock()
+                    end
+                end
+            end
+        end)
+        pcall(function()
+            local ter = Workspace:FindFirstChildOfClass("Terrain")
+            if ter then
+                ter.WaterWaveSize = 0
+                ter.WaterWaveSpeed = 0
+                ter.WaterReflectance = 0
+                ter.WaterTransparency = 1
+                if sethiddenproperty then
+                    pcall(sethiddenproperty, ter, "Decoration", false)
+                end
+                pcall(function() ter.Decoration = false end)
+                for _, tc in ipairs(ter:GetChildren()) do
+                    if tc:IsA("Clouds") then stripLightingChild(tc) end
+                end
+            end
+        end)
+        pcall(function()
+            for _, s in ipairs(SoundService:GetDescendants()) do
+                if s:IsA("Sound") then
+                    pcall(function()
+                        s.Volume = 0
+                        if s.Looped then
+                            s.Looped = false
+                            s:Stop()
+                            s.SoundId = ""
+                        end
+                    end)
+                elseif s:IsA("SoundGroup") then
+                    pcall(function() s.Volume = 0 end)
+                elseif s.ClassName == "AudioPlayer" then
+                    pcall(function()
+                        s.Volume = 0
+                        if s.Looping then
+                            s.Looping = false
+                            s:Stop()
+                            s.Asset = ""
+                        end
+                    end)
+                elseif s.ClassName == "AudioFader" then
+                    pcall(function() s.Volume = 0 end)
+                elseif s.ClassName == "AudioDeviceInput" then
+                    pcall(function() s.Muted = true end)
+                elseif s:IsA("SoundEffect") then
+                    pcall(function() s.Enabled = false end)
+                elseif s.ClassName:sub(1, 5) == "Audio" then
+                    pcall(function() s.Bypass = true end)
+                end
+            end
+        end)
+    end
+
+    -- Minimal in-place visual stripper (never destroys game/event children)
+    local function disableEnabled(inst) inst.Enabled = false end
+    local function stripVisualNode(inst)
+        if not inst then return end
+        local cls = inst.ClassName
+        if cls == "BillboardGui" or cls == "SurfaceGui" or cls == "Sparkles" then
+            pcall(disableEnabled, inst)
+        elseif cls == "ParticleEmitter" then
+            pcall(function() inst.Enabled = false; inst.Rate = 0; inst:Clear() end)
+        elseif cls == "Trail" or cls == "Beam" or cls == "Fire" or cls == "Smoke" then
+            pcall(disableEnabled, inst)
+        elseif cls == "PointLight" or cls == "SpotLight" or cls == "SurfaceLight" then
+            pcall(function() inst.Enabled = false; inst.Brightness = 0 end)
+        elseif cls == "Highlight" then
+            if not (inst.Parent and inst.Parent.Name == "RenderedEggs") then
+                pcall(disableEnabled, inst)
+            end
+        elseif cls == "Decal" or cls == "Texture" then
+            pcall(function() inst.Transparency = 1; inst.Texture = "" end)
+        elseif cls == "Sound" then
+            pcall(function()
+                inst.Volume = 0
+                if inst.Looped then inst.Looped = false; inst:Stop(); inst.SoundId = "" end
+            end)
+        end
+    end
+
+    -- 5. Freeze other players & NPCs (preserves LocalPlayer items & PlatformStanding)
+    local DISABLED_HUM_STATES = {
+        Enum.HumanoidStateType.Ragdoll,
+        Enum.HumanoidStateType.FallingDown,
+        Enum.HumanoidStateType.GettingUp,
+        Enum.HumanoidStateType.PlatformStanding,
+    }
+
+    local function isLocalAnimator(anim)
+        local ch = lp and lp.Character
+        if ch and anim:IsDescendantOf(ch) then return true end
+        local okM, m = pcall(function() return anim:FindFirstAncestorOfClass("Model") end)
+        return okM and m ~= nil and lp ~= nil and m.Name == lp.Name
+    end
+
+    local function silenceAnimator(anim)
+        if not anim or not anim:IsA("Animator") then return end
+        if isLocalAnimator(anim) then return end
+        pcall(function() anim.PreferLodEnabled = true end)
+        pcall(function()
+            for _, trk in ipairs(anim:GetPlayingAnimationTracks()) do
+                pcall(function() trk:Stop(0) end)
+            end
+        end)
+        if not animConns[anim] then
+            local okC, connA = pcall(function()
+                return anim.AnimationPlayed:Connect(function(trk)
+                    if not isCurrentRun() then return end
+                    pcall(function() trk:Stop(0) end)
+                end)
+            end)
+            if okC and connA then
+                animConns[anim] = connA
+            end
+        end
+    end
+
+    local function freezeCharacterAnimations(char, isOtherPlayer)
+        if not char then return end
+        pcall(function()
+            local animScript = char:FindFirstChild("Animate")
+            if animScript and animScript:IsA("LocalScript") then
+                animScript.Disabled = true
+            end
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if hum then
+                if isOtherPlayer then
+                    pcall(function() hum.EvaluateStateMachine = false end)
+                    pcall(function() hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None end)
+                    pcall(function() hum.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff end)
+                else
+                    pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Climbing, true) end)
+                    pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Swimming, true) end)
+                end
+                for _, st in ipairs(DISABLED_HUM_STATES) do
+                    if isOtherPlayer or st ~= Enum.HumanoidStateType.PlatformStanding then
+                        pcall(function() hum:SetStateEnabled(st, false) end)
+                    end
+                end
+                local animator = hum:FindFirstChildOfClass("Animator")
+                if animator then
+                    if isOtherPlayer then
+                        silenceAnimator(animator)
+                    else
+                        pcall(function()
+                            for _, trk in ipairs(animator:GetPlayingAnimationTracks()) do
+                                pcall(function() trk:Stop(0) end)
+                            end
+                        end)
+                    end
+                end
+            end
+            for _, inst in ipairs(char:GetDescendants()) do
+                if isOtherPlayer and (
+                    inst:IsA("Accessory") or inst:IsA("Hat") or inst:IsA("Shirt") or inst:IsA("Pants")
+                    or inst:IsA("ShirtGraphic") or inst:IsA("CharacterMesh") or inst:IsA("SurfaceAppearance")
+                    or inst:IsA("WrapLayer") or inst:IsA("WrapTarget") or inst:IsA("FaceControls") or inst:IsA("IKControl")
+                ) then
+                    pcall(function() inst:Destroy() end)
+                elseif isOtherPlayer and (
+                    inst:IsA("AnimationConstraint") or inst:IsA("BallSocketConstraint")
+                    or inst:IsA("NoCollisionConstraint") or inst:IsA("AlignPosition")
+                    or inst:IsA("AlignOrientation") or inst:IsA("RopeConstraint") or inst:IsA("SpringConstraint")
+                ) then
+                    pcall(disableEnabled, inst)
+                else
+                    stripVisualNode(inst)
+                    if isOtherPlayer and inst:IsA("BasePart") then
+                        pcall(function()
+                            inst.Transparency = 1
+                            inst.CastShadow = false
+                            inst.CanTouch = false
+                            inst.CanQuery = false
+                            inst.CanCollide = false
+                            inst.Massless = true
+                        end)
+                    end
+                end
+            end
+        end)
+    end
+
+    local function muteOtherPlayers()
+        pcall(function()
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr ~= lp and plr.Character then
+                    freezeCharacterAnimations(plr.Character, true)
+                end
+            end
+        end)
+    end
+
+    local frozenNpcModels = {}
+    local function freezeOneNpcCustomer(npc)
+        if not npc or not npc.Parent or frozenNpcModels[npc] then return end
+        frozenNpcModels[npc] = true
+        freezeCharacterAnimations(npc, true)
+    end
+
+    local function pruneNpcCustomers()
+        pcall(function()
+            pruneDeadInstanceKeys(frozenNpcModels)
+            local cust = Workspace:FindFirstChild("__MysteryStoreCustomers")
+            if not cust then return end
+            for idx, npc in ipairs(cust:GetChildren()) do
+                if not isCurrentRun() then break end
+                freezeOneNpcCustomer(npc)
+                if (idx % 10) == 0 then taskWait() end
+            end
+        end)
+    end
+
+    -- 6. Budgeted non-collidable scenery cull (purgePureScenery) & __DEBRIS cleanup (cleanTopDebrisFolder)
+    local function _destroyInst(inst)
+        inst:Destroy()
+    end
+
+    local function hasCollideOrInteractive(node)
+        if not node then return true end
+        if node:IsA("BasePart") and node.CanCollide then return true end
+        if node:IsA("ClickDetector") or node:IsA("ProximityPrompt") or node:IsA("TouchTransmitter")
+            or node:IsA("RemoteEvent") or node:IsA("RemoteFunction") or node:IsA("BaseScript")
+            or node:IsA("Humanoid") or node:IsA("Seat") or node:IsA("VehicleSeat") then
+            return true
+        end
+        local okD, desc = pcall(function() return node:GetDescendants() end)
+        if not okD or not desc then return true end
+        for _, d in ipairs(desc) do
+            if (d:IsA("BasePart") and d.CanCollide)
+                or d:IsA("ClickDetector") or d:IsA("ProximityPrompt") or d:IsA("TouchTransmitter")
+                or d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("BaseScript")
+                or d:IsA("Humanoid") or d:IsA("Seat") or d:IsA("VehicleSeat") then
+                return true
+            end
+        end
+        return false
+    end
+
+    local DEBRIS_PRESERVE = {
+        PERSISTENT = true,
+        TravelingMerchant = true,
+        Currency = true,
+        GREYBOX_WIP = true,
+        Ragdolls = true,
+        ASSETS = true,
+        TurkeyTag = true,
+        MysteryStoreSwap = true,
+        Medium = true,
+        Small = true,
+        Large = true,
+        Arrow = true,
+        ArrowPointer = true,
+        ArrowPointer3D = true,
+    }
+
+    local PURE_FX_DEBRIS_CLASSES = {
+        ParticleEmitter = true, Explosion = true, Beam = true, Trail = true,
+        Sound = true, BillboardGui = true, Decal = true, Texture = true,
+        PointLight = true, SpotLight = true, SurfaceLight = true, Fire = true,
+        Smoke = true, Sparkles = true,
+    }
+
+    local function hidePooledDebris(inst)
+        stripVisualNode(inst)
+        if inst:IsA("BasePart") then
+            pcall(function()
+                inst.Transparency = 1
+                inst.CastShadow = false
+                inst.CanCollide = false
+                inst.CanTouch = false
+                inst.CanQuery = false
+            end)
+        end
+        local okD, desc = pcall(function() return inst:GetDescendants() end)
+        if okD and desc then
+            for _, d in ipairs(desc) do
+                stripVisualNode(d)
+                if d:IsA("BasePart") then
+                    pcall(function()
+                        d.Transparency = 1
+                        d.CastShadow = false
+                        d.CanCollide = false
+                        d.CanTouch = false
+                        d.CanQuery = false
+                    end)
+                end
+            end
+        end
+    end
+
+    local function cleanTopDebrisFolder(folder)
+        if not folder then return end
+        local genericDebris = (folder.Name == "Debris" and not isPs99Game())
+        local t0 = osClock()
+        for idx, c in ipairs(folder:GetChildren()) do
+            if not isCurrentRun() then break end
+            local cn = c.Name
+            local isArrowPool = (cn == "Medium" or cn == "Small" or cn == "Large" or cn:find("Arrow", 1, true) ~= nil)
+            if isArrowPool then
+                pcall(hidePooledDebris, c)
+            elseif genericDebris then
+                if PURE_FX_DEBRIS_CLASSES[c.ClassName] and not hasCollideOrInteractive(c) then
+                    pcall(_destroyInst, c)
+                end
+            else
+                local keepDebris = c:IsA("Folder")
+                    or DEBRIS_PRESERVE[cn]
+                    or cn:sub(-3) == "Tag"
+                    or cn:sub(1, 1) == "_"
+                    or cn:find("SafeFloor", 1, true) ~= nil
+                if not keepDebris and not hasCollideOrInteractive(c) then
+                    pcall(_destroyInst, c)
+                end
+            end
+            if (idx % 48) == 0 and (osClock() - t0) >= SWEEP_FRAME_BUDGET then
+                taskWait()
+                t0 = osClock()
+            end
+        end
+    end
+
+    local sceneryCleaned = {}
+    local function purgePureScenery()
+        if not DISABLE_3D_RENDER then return end
+        local things = Workspace:FindFirstChild("__THINGS")
+        if not things then return end
+        pruneDeadInstanceKeys(sceneryCleaned)
+        local t0 = osClock()
+        local steps = 0
+        local function maybeYield()
+            steps = steps + 1
+            if (steps % 48) == 0 and (osClock() - t0) >= SWEEP_FRAME_BUDGET then
+                taskWait()
+                t0 = osClock()
+            end
+        end
+        local function stripNonDestructive(node)
+            stripVisualNode(node)
+            if node:IsA("BasePart") then
+                pcall(function() node.Transparency = 1; node.CastShadow = false end)
+            end
+            local okD, desc = pcall(function() return node:GetDescendants() end)
+            if okD and desc then
+                for _, d in ipairs(desc) do
+                    if not isCurrentRun() then break end
+                    stripVisualNode(d)
+                    if d:IsA("BasePart") then
+                        pcall(function() d.Transparency = 1; d.CastShadow = false end)
+                    end
+                    maybeYield()
+                end
+            end
+        end
+        local function cullPartsLodContainer(lod)
+            for _, lc in ipairs(lod:GetChildren()) do
+                if not isCurrentRun() then break end
+                if not hasCollideOrInteractive(lc) then
+                    pcall(_destroyInst, lc)
+                elseif lc:IsA("Model") or lc:IsA("Folder") then
+                    for _, sub in ipairs(lc:GetChildren()) do
+                        if not isCurrentRun() then break end
+                        if not hasCollideOrInteractive(sub) then
+                            pcall(_destroyInst, sub)
+                        else
+                            stripNonDestructive(sub)
+                        end
+                        maybeYield()
+                    end
+                else
+                    stripNonDestructive(lc)
+                end
+                maybeYield()
+            end
+        end
+        local hasMap = false
+        for _, ch in ipairs(Workspace:GetChildren()) do
+            if not isCurrentRun() then break end
+            local cname = ch.Name
+            if cname == "Map" or cname:match("^Map%d+$") then
+                for _, zone in ipairs(ch:GetChildren()) do
+                    if not isCurrentRun() then break end
+                    local lod = zone:FindFirstChild("PARTS_LOD")
+                    if lod then
+                        hasMap = true
+                        if not sceneryCleaned[lod] then
+                            sceneryCleaned[lod] = true
+                            cullPartsLodContainer(lod)
+                        end
+                    end
+                end
+            end
+        end
+        if hasMap then
+            local ph = things:FindFirstChild("PetsHidden")
+            if ph and not sceneryCleaned[ph] then
+                sceneryCleaned[ph] = true
+                stripNonDestructive(ph)
+            end
+            for _, ch in ipairs(Workspace:GetChildren()) do
+                if not isCurrentRun() then break end
+                if ch.Name:sub(1, 16) == "ALWAYS_RENDERING" and not sceneryCleaned[ch] then
+                    sceneryCleaned[ch] = true
+                    for _, ac in ipairs(ch:GetChildren()) do
+                        if not isCurrentRun() then break end
+                        local an = ac.Name
+                        local keepAr = (an == "Ground" or an == "SAFETY" or an == "CENTER"
+                            or an:find("Spawn", 1, true) ~= nil or an:find("Floor", 1, true) ~= nil or an:find("Border", 1, true) ~= nil)
+                        if not keepAr then
+                            if not hasCollideOrInteractive(ac) then
+                                pcall(_destroyInst, ac)
+                            else
+                                stripNonDestructive(ac)
+                            end
+                        end
+                        maybeYield()
+                    end
+                end
+            end
+        end
+    end
+
+    -- Anti-AFK (zero-idle-CPU)
     pcall(function()
         local idledConn = lp.Idled:Connect(function()
             if not isCurrentRun() then return end
@@ -623,65 +1768,153 @@ taskSpawn(function()
         if gEnv then gEnv.__XUANTAM_HEADLESS_IDLED_CONN = idledConn end
     end)
 
+    -- Event-driven hooks (strictly ChildAdded and property signals)
     pcall(function()
-        local lib = ReplicatedStorage:FindFirstChild("Library")
-        local varsInst = lib and (lib:FindFirstChild("Variables") or (lib:FindFirstChild("Client") and lib.Client:FindFirstChild("Variables")))
-        if varsInst and varsInst:IsA("ModuleScript") then
-            local okV, vars = pcall(require, varsInst)
-            if okV and type(vars) == "table" then vars.PotatoMode = true end
+        table.insert(extraConns, lp.OnTeleport:Connect(function(tpState)
+            if not isCurrentRun() then return end
+            if tpState == Enum.TeleportState.Started or tpState == Enum.TeleportState.InProgress then
+                local boostTo = osClock() + 45
+                if fpsBoostUntil < boostTo then fpsBoostUntil = boostTo end
+                enforceFpsGovernor()
+                if DISABLE_3D_RENDER then
+                    pcall(function() RunService:Set3dRenderingEnabled(false) end)
+                end
+            end
+        end))
+    end)
+
+    pcall(function()
+        table.insert(extraConns, lp:GetPropertyChangedSignal("GameplayPaused"):Connect(function()
+            if not isCurrentRun() then return end
+            if lp.GameplayPaused then
+                local boostTo = osClock() + 30
+                if fpsBoostUntil < boostTo then fpsBoostUntil = boostTo end
+                enforceFpsGovernor()
+                reapplyDynamicFastFlags()
+            end
+        end))
+    end)
+
+    pcall(function()
+        if DISABLE_3D_RENDER then
+            table.insert(extraConns, Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+                if not isCurrentRun() then return end
+                lastStreamFocusPos = nil
+                taskDefer(function()
+                    if not isCurrentRun() then return end
+                    local cam = Workspace.CurrentCamera
+                    if cam and cam.CameraType ~= Enum.CameraType.Scriptable then
+                        pcall(function() cam.CameraType = Enum.CameraType.Scriptable end)
+                    end
+                    syncStreamingFocus()
+                end)
+            end))
         end
     end)
 
     pcall(function()
-        local pg = lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 5)
-        if pg and not pg:FindFirstChild("XuantamNo3dBackdrop") then
-            local sg = Instance.new("ScreenGui")
-            sg.Name = "XuantamNo3dBackdrop"
-            sg.DisplayOrder = -2147483648
-            sg.IgnoreGuiInset = true
-            sg.ResetOnSpawn = false
-            local fr = Instance.new("Frame")
-            fr.Size = UDim2.fromScale(1, 1)
-            fr.BorderSizePixel = 0
-            fr.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
-            fr.Parent = sg
-            sg.Parent = pg
-        end
-        if pg then
-            for _, sg in ipairs(pg:GetChildren()) do
-                if sg:IsA("ScreenGui") and PS99_RUNTIME_MUTE_GUIS[sg.Name] then
-                    pcall(function() sg.Enabled = false end)
+        table.insert(extraConns, Lighting.ChildAdded:Connect(function(ch)
+            if not isCurrentRun() then return end
+            taskDefer(function()
+                if isCurrentRun() and ch and ch.Parent then stripLightingChild(ch) end
+            end)
+        end))
+        local ter = Workspace:FindFirstChildOfClass("Terrain")
+        if ter then
+            table.insert(extraConns, ter.ChildAdded:Connect(function(ch)
+                if not isCurrentRun() then return end
+                if ch and ch:IsA("Clouds") then
+                    taskDefer(function()
+                        if isCurrentRun() and ch.Parent then stripLightingChild(ch) end
+                    end)
                 end
+            end))
+        end
+    end)
+
+    local function hookPlayer(plr)
+        if not plr or playerConns[plr] then return end
+        local cCh = plr.CharacterAdded:Connect(function(ch)
+            taskDefer(function()
+                taskWait(0.25)
+                if isCurrentRun() and ch and ch.Parent then
+                    freezeCharacterAnimations(ch, plr ~= lp)
+                    if plr == lp then
+                        lastStreamFocusPos = nil
+                        syncStreamingFocus()
+                    end
+                end
+                if plr ~= lp then
+                    taskWait(3.5)
+                    if isCurrentRun() and ch and ch.Parent then
+                        freezeCharacterAnimations(ch, true)
+                    end
+                end
+            end)
+        end)
+        playerConns[plr] = cCh
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        hookPlayer(plr)
+    end
+    table.insert(extraConns, Players.PlayerAdded:Connect(hookPlayer))
+    table.insert(extraConns, Players.PlayerRemoving:Connect(function(plr)
+        local pc = playerConns[plr]
+        if pc then
+            pcall(function() pc:Disconnect() end)
+            playerConns[plr] = nil
+        end
+        for anim, ac in pairs(animConns) do
+            if not anim or not anim.Parent or not anim:IsDescendantOf(game) then
+                pcall(function() ac:Disconnect() end)
+                animConns[anim] = nil
             end
+        end
+    end))
+
+    pcall(function()
+        local pg = lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 5)
+        if pg and DISABLE_3D_RENDER then
             local pgConn = pg.ChildAdded:Connect(function(sg)
-                if isCurrentRun() and sg:IsA("ScreenGui") and PS99_RUNTIME_MUTE_GUIS[sg.Name] then
-                    pcall(function() sg.Enabled = false end)
+                if isCurrentRun() and sg:IsA("ScreenGui") and not isProtectedGui(sg) then
+                    pcall(function()
+                        if sg.Enabled then
+                            sg.Enabled = false
+                            if gEnv and type(gEnv.__XUANTAM_DISABLED_GUIS) == "table" then
+                                gEnv.__XUANTAM_DISABLED_GUIS[sg] = true
+                            end
+                        end
+                    end)
                 end
             end)
             if gEnv then gEnv.__XUANTAM_HEADLESS_PG_CONN = pgConn end
         end
     end)
 
-    local function disableGui(inst)
-        inst.Enabled = false
+    -- Initial optimization pass
+    stripLightingAndTerrain()
+    syncNo3dBackdrop()
+    mutePlayerGuiViewports()
+    muteNonCriticalCoreGuis()
+    unbindVisualRenderSteps()
+    syncStreamingFocus()
+    pruneVisualRenderLoops()
+    muteVisualRemoteListeners()
+    muteOtherPlayers()
+    if lp.Character then
+        freezeCharacterAnimations(lp.Character, false)
     end
-
-    pcall(function()
-        for _, c in ipairs(Lighting:GetChildren()) do
-            if c:IsA("PostEffect") then pcall(disableGui, c) end
+    taskSpawn(function()
+        if not isCurrentRun() then return end
+        pcall(pruneNpcCustomers)
+        pcall(purgePureScenery)
+        for _, dName in ipairs({"__DEBRIS", "Debris"}) do
+            local df = Workspace:FindFirstChild(dName)
+            if df then pcall(cleanTopDebrisFolder, df) end
         end
-        local ter = Workspace:FindFirstChildOfClass("Terrain")
-        if ter then
-            ter.WaterWaveSize = 0
-            ter.WaterWaveSpeed = 0
-            ter.WaterReflectance = 0
-            ter.WaterTransparency = 1
-            pcall(function() ter.Decoration = false end)
-        end
-        SoundService.AmbientReverb = Enum.ReverbType.NoReverb
     end)
 
-    -- One-shot initial pass: disable BillboardGui/SurfaceGui only (3D render & global volume are already off)
+    -- One-shot initial budgeted pass on Workspace:GetDescendants() (BillboardGui/SurfaceGui)
     taskSpawn(function()
         local okD, desc = pcall(function() return Workspace:GetDescendants() end)
         if okD and desc then
@@ -690,9 +1923,9 @@ taskSpawn(function()
                 if not isCurrentRun() then break end
                 local cls = inst.ClassName
                 if cls == "BillboardGui" or cls == "SurfaceGui" then
-                    pcall(disableGui, inst)
+                    pcall(disableEnabled, inst)
                 end
-                if (i % 128) == 0 and (osClock() - t0) >= 0.002 then
+                if (i % 128) == 0 and (osClock() - t0) >= SWEEP_FRAME_BUDGET then
                     taskWait()
                     t0 = osClock()
                 end
@@ -704,14 +1937,174 @@ taskSpawn(function()
         gEnv.__XUANTAM_HEADLESS_DONE = true
     end
 
+    -- 7. Prune dead refs, GPU Geom GC pulse, anti-277 ping burst boost, 25s delayed pass & phase-jittered keepalive
+    local function pruneAllDeadRefs()
+        pruneDeadInstanceKeys(sceneryCleaned)
+        pruneDeadInstanceKeys(frozenNpcModels)
+        for anim, ac in pairs(animConns) do
+            if not anim or not anim.Parent or not anim:IsDescendantOf(game) then
+                pcall(function() ac:Disconnect() end)
+                animConns[anim] = nil
+            end
+        end
+        if type(fxRemoteCache) == "table" and #fxRemoteCache > 0 then
+            local keptFx = {}
+            for _, inst in ipairs(fxRemoteCache) do
+                if inst and inst.Parent then
+                    keptFx[#keptFx + 1] = inst
+                end
+            end
+            fxRemoteCache = keptFx
+        end
+        for oldInst, oldStub in pairs(fxStubs) do
+            if not oldInst or not oldInst.Parent then
+                pcall(function() oldStub:Disconnect() end)
+                fxStubs[oldInst] = nil
+            end
+        end
+        if gEnv then
+            for _, tk in ipairs({ "__XUANTAM_DISABLED_GUIS", "__XUANTAM_DISABLED_CGUIS", "__XUANTAM_HIDDEN_RGUI_FRAMES" }) do
+                if type(gEnv[tk]) == "table" then
+                    pruneDeadInstanceKeys(gEnv[tk])
+                end
+            end
+        end
+    end
+
+    local bootClock = osClock()
+    local lastGpuGcPulse = 0
+    local function maybePulseGpuGeomGc(nowC)
+        if not DISABLE_3D_RENDER or (nowC - bootClock) < 180 or (nowC - lastGpuGcPulse) < 600 then return end
+        local coreMb = 0
+        pcall(function()
+            local ps = Stats:FindFirstChild("PerformanceStats")
+            local mn = ps and ps:FindFirstChild("Memory")
+            local cm = mn and mn:FindFirstChild("CoreMemory")
+            if cm then coreMb = cm:GetValue() end
+        end)
+        if coreMb < 260 then return end
+        lastGpuGcPulse = nowC
+        pcall(function()
+            syncNo3dBackdrop()
+            RunService:Set3dRenderingEnabled(true)
+            local tEnd = osClock() + 0.8
+            for _ = 1, 5 do
+                if not isCurrentRun() or osClock() >= tEnd then break end
+                RunService.RenderStepped:Wait()
+            end
+        end)
+        pcall(function() RunService:Set3dRenderingEnabled(false) end)
+    end
+
+    local lastPingBoostAt = 0
+    local pingSpikeStreak = 0
+    local function checkPingBurstBoost()
+        if IDLE_FPS_CAP >= TARGET_FPS_CAP then return end
+        local nowC = osClock()
+        if nowC < fpsBoostUntil or (nowC - lastPingBoostAt) < 60 then
+            pingSpikeStreak = 0
+            return
+        end
+        local okP, pSec = pcall(function() return lp and lp.GetNetworkPing and lp:GetNetworkPing() end)
+        local pingSpike = (okP and type(pSec) == "number" and pSec >= 0.45 and pSec < 60)
+        local severeSpike = (pingSpike and pSec >= 1.2)
+        local frameSpike = false
+        if not pingSpike then
+            local okF, hbMs = pcall(function() return Stats.HeartbeatTimeMs end)
+            if okF and type(hbMs) == "number" and hbMs >= 220 and hbMs < 30000 then
+                frameSpike = true
+                if hbMs >= 600 then severeSpike = true end
+            end
+        end
+        if pingSpike or frameSpike then
+            pingSpikeStreak = pingSpikeStreak + 1
+            if severeSpike or pingSpikeStreak >= 2 then
+                pingSpikeStreak = 0
+                lastPingBoostAt = nowC
+                fpsBoostUntil = nowC + 20
+                reapplyDynamicFastFlags()
+            end
+        else
+            pingSpikeStreak = 0
+        end
+    end
+
+    -- Delayed 25s pass: catches late-loaded VFX remotes, BindToRenderStep, CoreGuis & scenery
+    taskDelay(25, function()
+        if not isCurrentRun() then return end
+        pcall(mutePlayerGuiViewports)
+        pcall(syncNo3dBackdrop)
+        pcall(syncStreamingFocus)
+        pcall(muteNonCriticalCoreGuis)
+        pcall(unbindVisualRenderSteps)
+        pcall(pruneVisualRenderLoops)
+        pcall(muteVisualRemoteListeners)
+        pcall(muteOtherPlayers)
+        pcall(pruneNpcCustomers)
+        pcall(purgePureScenery)
+        for _, dName in ipairs({"__DEBRIS", "Debris"}) do
+            local df = Workspace:FindFirstChild(dName)
+            if df then pcall(cleanTopDebrisFolder, df) end
+        end
+        reapplyDynamicFastFlags()
+        if lp and lp.Character and (not isPs99Game() or lp:GetAttribute("__LOADED") == true) then
+            local settleAt = osClock() + 15
+            local minBootFloor = GOVERNOR_BOOT_CLOCK + 90
+            if settleAt < minBootFloor then settleAt = minBootFloor end
+            if fpsBoostUntil > settleAt then fpsBoostUntil = settleAt end
+        end
+    end)
+
+    if DISABLE_3D_RENDER then
+        taskSpawn(function()
+            while isCurrentRun() do
+                taskWait(2.5)
+                if not isCurrentRun() then break end
+                syncStreamingFocus()
+            end
+        end)
+    end
+
+    -- Deterministic per-tab phase jitter spreads multi-tab sweeps across the clock
+    local tabPhaseJitter = ((lp and tonumber(lp.UserId) or 0) % 13) * 0.8
+    local firstTick = true
     local tickCount = 0
     while isCurrentRun() do
-        taskWait(15)
+        taskWait(firstTick and (15.0 + tabPhaseJitter) or 15.0)
+        firstTick = false
         if not isCurrentRun() then break end
         tickCount = tickCount + 1
+        checkPingBurstBoost()
         enforceFpsGovernor()
         if DISABLE_3D_RENDER then
             pcall(function() RunService:Set3dRenderingEnabled(false) end)
+            syncNo3dBackdrop()
+            syncStreamingFocus()
+        end
+        pcall(function()
+            for _, dName in ipairs({"__DEBRIS", "Debris"}) do
+                local df = Workspace:FindFirstChild(dName)
+                if df then cleanTopDebrisFolder(df) end
+            end
+        end)
+        if (tickCount % 4) == 0 then
+            pcall(function()
+                if DISABLE_3D_RENDER then
+                    mutePlayerGuiViewports()
+                    muteNonCriticalCoreGuis()
+                end
+                unbindVisualRenderSteps()
+                pruneVisualRenderLoops()
+                pruneAllDeadRefs()
+                local gpNow = false
+                pcall(function() gpNow = (lp and lp.GameplayPaused == true) end)
+                if not gpNow then
+                    maybePulseGpuGeomGc(osClock())
+                end
+            end)
+        end
+        if (tickCount % 12) == 0 then
+            pcall(purgePureScenery)
         end
         if (tickCount % 120) == 0 then
             reapplyDynamicFastFlags()
@@ -728,7 +2121,7 @@ def build_lua_headless_ram(idle_fps: int = 5) -> str:
     except (TypeError, ValueError):
         fps = 5
     target_fps = max(10, fps)
-    sig = f"xuantam_v94_ultralight_{fps}fps"
+    sig = f"xuantam_v95_peak_{fps}fps"
     return (
         _LUA_HEADLESS_RAM_TEMPLATE
         .replace("__HEADLESS_CFG_SIG__", sig)
@@ -739,8 +2132,8 @@ def build_lua_headless_ram(idle_fps: int = 5) -> str:
 
 LUA_HEADLESS_RAM = build_lua_headless_ram(5)
 
-LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.2: Local File-System Heartbeat Bridge (Zero Network Upload)
-local BRIDGE_VER = 20
+LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v5.3: Local File-System Heartbeat Bridge (Zero Network Upload)
+local BRIDGE_VER = 21
 local gEnv = (type(getgenv) == "function" and getgenv()) or nil
 if gEnv and gEnv.__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
 if gEnv then
@@ -749,6 +2142,12 @@ if gEnv then
         if c then pcall(function() c:Disconnect() end) end
         gEnv[k] = nil
     end
+    if type(gEnv.__XUANTAM_BRIDGE_CONNS) == "table" then
+        for _, c in ipairs(gEnv.__XUANTAM_BRIDGE_CONNS) do
+            if c then pcall(function() c:Disconnect() end) end
+        end
+    end
+    gEnv.__XUANTAM_BRIDGE_CONNS = {}
     gEnv.__XUANTAM_CONSOLE_BRIDGE = true
     gEnv.__XUANTAM_CONSOLE_BRIDGE_VER = BRIDGE_VER
     gEnv.__XUANTAM_CONSOLE_BRIDGE_RUN = (tonumber(gEnv.__XUANTAM_CONSOLE_BRIDGE_RUN) or 0) + 1
@@ -786,6 +2185,14 @@ taskSpawn(function()
     end
     if not isCurrentBridge() or not writefile then return end
 
+    local bridgeConns = (gEnv and type(gEnv.__XUANTAM_BRIDGE_CONNS) == "table" and gEnv.__XUANTAM_BRIDGE_CONNS) or {}
+    if gEnv then gEnv.__XUANTAM_BRIDGE_CONNS = bridgeConns end
+    local function trackBridgeConn(c)
+        if c then
+            bridgeConns[#bridgeConns + 1] = c
+        end
+    end
+
     local uid = tostring(lp.UserId)
     local rootDir = "oc_bridge"
     local acctDir = rootDir .. "/" .. uid
@@ -803,6 +2210,7 @@ taskSpawn(function()
     local lastWriteClock = -1e9
     local prevWorldReady = nil
     local prevTeleportState = nil
+    local prevGameplayPaused = nil
 
     local hugeCount = -1
     local titanicCount = -1
@@ -815,6 +2223,7 @@ taskSpawn(function()
 
     pcall(function()
         local tpConn = lp.OnTeleport:Connect(function(tpState)
+            if not isCurrentBridge() then return end
             local stName = tostring(tpState and tpState.Name or tpState or "")
             if stName == "Started" or stName == "InProgress" then
                 teleportState = stName
@@ -827,6 +2236,7 @@ taskSpawn(function()
             end
         end)
         if gEnv then gEnv.__XUANTAM_BRIDGE_TP_CONN = tpConn end
+        trackBridgeConn(tpConn)
     end)
 
     local function scanPs99Assets(nowClock)
@@ -1042,8 +2452,15 @@ taskSpawn(function()
             teleportState = ""
         end
 
+        local gameplayPaused = false
+        pcall(function()
+            gameplayPaused = (lp and lp.GameplayPaused == true) or false
+        end)
+
         local errStr, errMsg, hasPrompt = detectDisconnect()
-        local stateChanged = (prevWorldReady ~= worldReady) or (prevTeleportState ~= teleportState)
+        local stateChanged = (prevWorldReady ~= worldReady)
+            or (prevTeleportState ~= teleportState)
+            or (prevGameplayPaused ~= gameplayPaused)
         if not forceWrite and not hasPrompt and not stateChanged and (now - lastWriteClock) < 15.0 then
             return
         end
@@ -1051,6 +2468,7 @@ taskSpawn(function()
         lastWriteClock = now
         prevWorldReady = worldReady
         prevTeleportState = teleportState
+        prevGameplayPaused = gameplayPaused
 
         if isPs99 and worldReady == true and (not assetScannedOnce or (now - lastAssetScan) >= 60) then
             pcall(scanPs99Assets, now)
@@ -1075,6 +2493,7 @@ taskSpawn(function()
             headless = (gEnv and gEnv.__XUANTAM_HEADLESS_DONE == true) or false,
             game_loaded = gameLoaded,
             world_ready = worldReady,
+            gameplay_paused = gameplayPaused,
             teleport_state = teleportState,
             teleport_ts = teleportTs,
             error_prompt = hasPrompt,
@@ -1094,6 +2513,53 @@ taskSpawn(function()
             end
         end
     end
+
+    -- Instant event-driven disconnect notification (zero Heartbeat polling overhead)
+    pcall(function()
+        if GuiService and GuiService.ErrorMessageChanged then
+            trackBridgeConn(GuiService.ErrorMessageChanged:Connect(function()
+                if not isCurrentBridge() then return end
+                taskSpawn(function() pcall(writeHb, true) end)
+            end))
+        end
+    end)
+
+    pcall(function()
+        local overlayWatched = nil
+        local function bindPromptOverlay(ov)
+            if not ov or overlayWatched == ov then return end
+            overlayWatched = ov
+            trackBridgeConn(ov.ChildAdded:Connect(function(ch)
+                if not isCurrentBridge() then return end
+                if ch and ch.Name == "ErrorPrompt" then
+                    taskSpawn(function() pcall(writeHb, true) end)
+                end
+            end))
+        end
+        local function tryBindPromptGui()
+            if not CoreGui then return false end
+            local rpq = CoreGui:FindFirstChild("RobloxPromptGui")
+            local ov = rpq and rpq:FindFirstChild("promptOverlay")
+            if ov then
+                bindPromptOverlay(ov)
+                return true
+            end
+            return false
+        end
+        if not tryBindPromptGui() and CoreGui then
+            trackBridgeConn(CoreGui.ChildAdded:Connect(function(ch)
+                if not isCurrentBridge() then return end
+                if ch and ch.Name == "RobloxPromptGui" then
+                    taskSpawn(function()
+                        local ov = ch:FindFirstChild("promptOverlay") or ch:WaitForChild("promptOverlay", 5)
+                        if isCurrentBridge() and ov then
+                            bindPromptOverlay(ov)
+                        end
+                    end)
+                end
+            end))
+        end
+    end)
 
     pcall(writeHb, true)
     while isCurrentBridge() do
@@ -5021,7 +6487,7 @@ class RejoinEngine:
 
                                 # --- LAYER 2 FREEZE CHECK (DistributedGameTime stuck while HEALTHY) ---
                                 was_transitioning = (tab.state == TabState.TRANSITIONING)
-                                if was_transitioning:
+                                if was_transitioning or bool(hb.get("gameplay_paused")):
                                     tab.last_dgt_change_mono = now_m
                                     if hb_dgt > 0:
                                         tab.last_dgt = hb_dgt
