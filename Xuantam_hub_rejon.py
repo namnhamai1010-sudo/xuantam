@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 ================================================================================
-  XUANTAM REJOIN v5.0 - Ultra-Low Footprint PS99 Auto-Rejoin Engine & TUI
+  XUANTAM REJOIN v5.2 - Ultra-Low Footprint PS99 Auto-Rejoin Engine & TUI
   Platform   : Android / Cloud Phone (Termux + Root) | Linux CLI compatible
   Default    : Pet Simulator 99 (Place ID: 8737899170, Universe ID: 3317771874)
   Telemetry  : 100% Local File Bridge + Optional Discord Alerts
-  Upgrades v5.0:
+  Upgrades v5.2:
     1. Independent 10-state PS99 State Machine per tab + confirm_strikes debounce.
     2. Full Roblox/PS99 error classification (277/279/260/272/769/772/773/278/
        267/268/273/264/524/529/403/Auth/Logout/Ban/Captcha) + Universe-aware
