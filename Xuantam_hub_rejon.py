@@ -7224,6 +7224,7 @@ class RejoinEngine:
         blocked_set = {str(x) for x in (self.cfg.get("blocked_accounts") or [])}  # type: ignore[union-attr]
         need_dumpsys_pkgs: list[str] = []
         not_in_game_candidates: list[str] = []
+        deeplink_candidates: list[str] = []
         bridge_not_in_game_pkgs: set[str] = set()
         ejected_home_pkgs: set[str] = set()
         no_hb_alive_candidates: list[str] = []
@@ -7601,12 +7602,15 @@ class RejoinEngine:
                         need_dumpsys_pkgs.append(p)
                 continue
 
-            # App running without valid in-game session HB -> detect "opened app but never joined game"
+            # App running without valid in-game session HB -> queue sequential deeplink retry first
             if uptime >= deeplink_retry_sec and not tab.deeplink_retried and not tab.log_joined_game:
-                uri = str(info.get("launch_uri", f"roblox://placeId={PS99_PLACE_ID}"))
-                self.adapter.resend_deeplink(p, uri)
-                tab.deeplink_retried = True
-                self.emit("INFO", f"{p}: chưa vào game -> gửi lại deeplink")
+                deeplink_candidates.append(p)
+                if self._booting_pkg and self._booting_pkg != p:
+                    dl_wait_reason = f"Đợi {short_pkg(self._booting_pkg, 10)} vào game"
+                else:
+                    dl_wait_reason = "Chờ lượt gửi deeplink"
+                self._set_state(tab, TabState.LOADING, dl_wait_reason)
+                continue
 
             if uptime >= not_in_game_timeout:
                 not_in_game_candidates.append(p)
@@ -7720,8 +7724,12 @@ class RejoinEngine:
         self._refresh_booting_state(now_m)
         self._maybe_rotate_heaviest_ram_tab(now_m, now_w, avail_ram_mb)
 
+        # Process sequential deeplink queue (at most 1 tab/turn); skip launch queue in same tick if dispatched
+        deeplink_sent = self._process_deeplink_queue(now_m, now_w, deeplink_candidates)
+
         # Process Staggered / Sequential Rejoin Queue
-        self._process_launch_queue(now_m, now_w, ram_pause_pct, min_free_mb)
+        if not deeplink_sent:
+            self._process_launch_queue(now_m, now_w, ram_pause_pct, min_free_mb)
 
         # Periodic daemon heartbeat & optional Discord summary
         self._maybe_write_heartbeat(now_m, now_w)
@@ -7772,6 +7780,71 @@ class RejoinEngine:
         if bt.launched_mono > 0 and (now_m - bt.launched_mono) >= seq_max_wait:
             self._booting_pkg = ""
             return False
+        return True
+
+    def _process_deeplink_queue(self, now_m: float, now_w: float, candidates: list[str]) -> bool:
+        """Dispatches resend_deeplink to at most 1 tab per turn while honoring sequential boot & stagger."""
+        if not candidates or self.breaker.paused_global or self.global_paused_manual:
+            return False
+        valid: list[str] = []
+        for pkg in candidates:
+            tab = self.tabs.get(pkg)
+            if (
+                tab is not None
+                and tab.pid > 0
+                and not tab.deeplink_retried
+                and tab.state
+                not in (
+                    TabState.QUEUED_REJOIN,
+                    TabState.BACKOFF,
+                    TabState.QUARANTINED,
+                    TabState.PAUSED_MANUAL,
+                    TabState.PAUSED_GLOBAL,
+                )
+            ):
+                valid.append(pkg)
+        if not valid:
+            return False
+
+        ordered = sorted(
+            valid,
+            key=lambda pkg: (
+                0 if (self._booting_pkg and pkg == self._booting_pkg) else 1,
+                self.tabs[pkg].launched_mono,
+                pkg,
+            ),
+        )
+        target_pkg = ordered[0]
+        seq_wait = bool(self.cfg.get("sequential_boot_wait_ready", True))
+        base_stagger = max(1.0, self._cfg_num("launch_stagger_seconds", 35.0))
+        is_current_booting = bool(self._booting_pkg and target_pkg == self._booting_pkg)
+
+        if self._booting_pkg and not is_current_booting and seq_wait:
+            wait_reason = f"Đợi {short_pkg(self._booting_pkg, 10)} vào game"
+            for pkg in ordered:
+                self._set_state(self.tabs[pkg], TabState.LOADING, wait_reason)
+            return False
+
+        if not is_current_booting and now_m < self.next_launch_allowed_mono:
+            for pkg in ordered:
+                self._set_state(self.tabs[pkg], TabState.LOADING, "Chờ lượt gửi deeplink")
+            return False
+
+        tab = self.tabs[target_pkg]
+        info = self.pkg_map.get(target_pkg, {})
+        uri = str(info.get("launch_uri", f"roblox://placeId={PS99_PLACE_ID}"))
+        self.adapter.resend_deeplink(target_pkg, uri)
+        tab.deeplink_retried = True
+        if not is_current_booting:
+            tab.launched_mono = now_m
+            tab.launched_wall = now_w
+            self._booting_pkg = target_pkg
+            self.next_launch_allowed_mono = now_m + base_stagger
+            wait_reason = f"Đợi {short_pkg(target_pkg, 10)} vào game"
+            for other_pkg in ordered[1:]:
+                self._set_state(self.tabs[other_pkg], TabState.LOADING, wait_reason)
+        self.emit("INFO", f"{target_pkg}: chưa vào game -> gửi lại deeplink")
+        self._set_state(tab, TabState.LOADING, "Đã gửi lại deeplink - chờ vào game")
         return True
 
     def _maybe_rotate_heaviest_ram_tab(self, now_m: float, now_w: float, avail_ram_mb: float) -> None:
