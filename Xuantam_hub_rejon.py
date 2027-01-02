@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 ================================================================================
-  XUANTAM REJOIN v5.3 - Ultra-Low Footprint PS99 Auto-Rejoin Engine & TUI
+  XUANTAM REJOIN v5.4 - Ultra-Low Footprint PS99 Auto-Rejoin Engine & TUI
   Platform   : Android / Cloud Phone (Termux + Root) | Linux CLI compatible
   Default    : Pet Simulator 99 (Place ID: 8737899170, Universe ID: 3317771874)
   Telemetry  : 100% Local File Bridge + Optional Discord Alerts
@@ -82,7 +82,7 @@ except ImportError:
 # CONSTANTS, VERSION & PRE-COMPILED REGEXES
 # ==============================================================================
 APP_TITLE = "XUANTAM"
-APP_VERSION = "5.3"
+APP_VERSION = "5.4"
 PS99_PLACE_ID = "8737899170"
 PS99_UNIVERSE_ID = 3317771874
 
@@ -272,6 +272,13 @@ ADDITIVE_DEFAULT_CONFIG: dict[str, object] = {
     "auto_tune_android_os": True,
     # v5.3 Config schema migration marker
     "config_schema_ver": 53,
+    # v5.4 Pre-Boot FFlags, Soft RAM Trim, Disk Junk Cleanup & Fast Attach Deeplink
+    "auto_deploy_client_fflags": True,
+    "ram_soft_trim_enabled": True,
+    "ram_soft_trim_wait_sec": 20,
+    "ram_soft_trim_cooldown_sec": 180,
+    "auto_clean_logs_crashpad": True,
+    "attach_deeplink_retry_sec": 10,
 }
 
 DEFAULT_CONFIG: dict[str, object] = {**LEGACY_DEFAULT_CONFIG, **ADDITIVE_DEFAULT_CONFIG}
@@ -303,10 +310,10 @@ ASCII_BANNER = f"""{C_BOLD}{C_SKY}
  ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚═╝     ╚═╝{C_RESET}"""
 
 # ==============================================================================
-# EMBEDDED LUA AUTOEXECUTE SUITE (OPTIMIZED & ZERO-LEAK v5.3)
+# EMBEDDED LUA AUTOEXECUTE SUITE (OPTIMIZED & ZERO-LEAK v5.4)
 # ==============================================================================
 _LUA_HEADLESS_RAM_TEMPLATE = r"""--!optimize 2
--- Managed by XUANTAM REJOIN v5.3: Deep-Strip Multi-Tab Headless (Zero-Leak + __IDLE_FPS_CAP__ FPS Idle)
+-- Managed by XUANTAM REJOIN v5.4: MaxOpt Multi-Tab Headless (Zero-Leak + __IDLE_FPS_CAP__ FPS Idle)
 local HEADLESS_CFG_SIG = "__HEADLESS_CFG_SIG__"
 local gEnv = (type(getgenv) == "function" and getgenv()) or nil
 if gEnv and gEnv.__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and gEnv.__XUANTAM_HEADLESS_ACTIVE then return end
@@ -363,6 +370,7 @@ if gEnv then
             end
             g.__XUANTAM_DISABLED_SCRIPTS = {}
         end
+        g.__XUANTAM_MUTED_WORLDFX = {}
         if type(g.__XUANTAM_DISABLED_GUIS) == "table" then
             for sg in pairs(g.__XUANTAM_DISABLED_GUIS) do
                 pcall(function() if sg and sg.Parent then sg.Enabled = true end end)
@@ -1135,6 +1143,94 @@ taskSpawn(function()
         pcall(function() if RunService.PreAnimation then scanSignal(RunService.PreAnimation, "render") end end)
         scanSignal(RunService.Heartbeat, true)
         scanSignal(RunService.Stepped, true)
+        pcall(function() if RunService.PreSimulation then scanSignal(RunService.PreSimulation, true) end end)
+        pcall(function() if RunService.PostSimulation then scanSignal(RunService.PostSimulation, true) end end)
+    end
+
+    local scriptVerdictCache = {}
+    local function disableVisualLocalScripts()
+        pruneDeadInstanceKeys(scriptVerdictCache)
+        local disabledScripts = (gEnv and gEnv.__XUANTAM_DISABLED_SCRIPTS) or {}
+        if type(disabledScripts) ~= "table" then disabledScripts = {} end
+        if gEnv then gEnv.__XUANTAM_DISABLED_SCRIPTS = disabledScripts end
+        local kept = {}
+        local seen = {}
+        for _, s in ipairs(disabledScripts) do
+            pcall(function()
+                if s and s.Parent then
+                    local full = relPath(s:GetFullName())
+                    if isProtectedCore(full) or not matchesAny(full, VISUAL_PATTERNS) then
+                        scriptVerdictCache[s] = "keep"
+                        s.Disabled = false
+                    else
+                        scriptVerdictCache[s] = "disable"
+                        seen[s] = true
+                        table.insert(kept, s)
+                    end
+                end
+            end)
+        end
+        if gEnv then gEnv.__XUANTAM_DISABLED_SCRIPTS = kept end
+        disabledScripts = kept
+        if not isPs99Game() then return end
+        pcall(function()
+            local ps = lp:FindFirstChildOfClass("PlayerScripts")
+            if not ps then return end
+            for _, inst in ipairs(ps:GetDescendants()) do
+                if inst:IsA("LocalScript") and not inst.Disabled then
+                    local verdict = scriptVerdictCache[inst]
+                    if verdict == nil then
+                        local full = relPath(inst:GetFullName())
+                        verdict = (not isProtectedCore(full) and matchesAny(full, VISUAL_PATTERNS)) and "disable" or "keep"
+                        scriptVerdictCache[inst] = verdict
+                    end
+                    if verdict == "disable" then
+                        pcall(function()
+                            inst.Disabled = true
+                            if not seen[inst] then
+                                seen[inst] = true
+                                table.insert(disabledScripts, inst)
+                            end
+                        end)
+                    end
+                end
+            end
+        end)
+    end
+
+    local function muteVisualWorldFxModules()
+        local mutedWfx = (gEnv and gEnv.__XUANTAM_MUTED_WORLDFX) or {}
+        if type(mutedWfx) ~= "table" then mutedWfx = {} else pruneDeadInstanceKeys(mutedWfx) end
+        if gEnv then gEnv.__XUANTAM_MUTED_WORLDFX = mutedWfx end
+        local libF = ReplicatedStorage:FindFirstChild("Library")
+        local cliF = libF and libF:FindFirstChild("Client")
+        local wfxF = cliF and cliF:FindFirstChild("WorldFX")
+        local apMod = wfxF and wfxF:FindFirstChild("ArrowPointer3D")
+        if not apMod or not apMod:IsA("ModuleScript") or mutedWfx[apMod] then
+            return
+        end
+        mutedWfx[apMod] = true
+        pcall(function()
+            local okM, mod = safeRequire(apMod, 3)
+            if not okM or type(mod) ~= "table" then return end
+            local NOOP_OBJ = {}
+            local NOOP_FN = function(...) return NOOP_OBJ end
+            setmetatable(NOOP_OBJ, {
+                __index = function() return NOOP_FN end,
+                __newindex = function() end,
+                __call = function() return NOOP_OBJ end,
+            })
+            for k, v in pairs(mod) do
+                if type(v) == "function" then
+                    local kl = stringLower(tostring(k))
+                    local isPred = (kl:sub(1, 2) == "is" or kl:sub(1, 3) == "has" or kl:sub(1, 3) == "get")
+                    if not isPred then
+                        -- Pure module table swap (zero closure tampering)
+                        pcall(function() mod[k] = NOOP_FN end)
+                    end
+                end
+            end
+        end)
     end
 
     -- 4. Deep-strip GUI/CoreGui/Chat/Audio/Sky/MaterialService + O(1) 3D/Prefab Stripper
@@ -2390,6 +2486,40 @@ taskSpawn(function()
                 end
             end
         end
+        local plots = things:FindFirstChild("Plots")
+        if plots then
+            local hrp = lp and lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+            local myPos = hrp and hrp.Position or nil
+            for _, pl in ipairs(plots:GetChildren()) do
+                if not isCurrentRun() then break end
+                local okD, desc = pcall(function() return pl:GetDescendants() end)
+                local dCnt = (okD and desc) and #desc or 0
+                if dCnt > 0 and sceneryCleaned[pl] ~= dCnt then
+                    local isFar = true
+                    if myPos then
+                        local bp = pl:FindFirstChildWhichIsA("BasePart", true)
+                        if bp and (bp.Position - myPos).Magnitude <= 250 then
+                            isFar = false
+                        end
+                    end
+                    if isFar then
+                        sceneryCleaned[pl] = dCnt
+                        for _, d in ipairs(desc) do
+                            if not isCurrentRun() then break end
+                            pcall(stripInstance, d, true)
+                            if d:IsA("BasePart") then
+                                pcall(function()
+                                    d.CastShadow = false
+                                    d.CanTouch = false
+                                    d.CanQuery = false
+                                end)
+                            end
+                            maybeYield()
+                        end
+                    end
+                end
+            end
+        end
     end
 
     local function purgeGameDebris()
@@ -2677,6 +2807,37 @@ taskSpawn(function()
         end
     end)
 
+    pcall(function()
+        table.insert(extraConns, SoundService.DescendantAdded:Connect(function(ch)
+            if not isCurrentRun() or not ch then return end
+            if ch:IsA("Sound") or ch.ClassName == "AudioPlayer" or ch.ClassName == "AudioFader" or ch.ClassName == "AudioDeviceInput" then
+                pcall(stripInstance, ch, true)
+            elseif ch:IsA("SoundGroup") then
+                pcall(function() ch.Volume = 0 end)
+            elseif ch:IsA("SoundEffect") then
+                pcall(disableEnabled, ch)
+            elseif ch.ClassName:sub(1, 5) == "Audio" then
+                pcall(function() ch.Bypass = true end)
+            end
+        end))
+    end)
+
+    pcall(function()
+        local MaterialService = game:GetService("MaterialService")
+        if MaterialService then
+            table.insert(extraConns, MaterialService.DescendantAdded:Connect(function(ch)
+                if not isCurrentRun() then return end
+                if ch and ch:IsA("MaterialVariant") then
+                    taskDefer(function()
+                        if isCurrentRun() and ch.Parent then
+                            stripMaterialVariant(ch)
+                        end
+                    end)
+                end
+            end))
+        end
+    end)
+
     local function hookPlayer(plr)
         if not plr or playerConns[plr] then return end
         local cCh = plr.CharacterAdded:Connect(function(ch)
@@ -2799,6 +2960,7 @@ taskSpawn(function()
                     pcall(muteNonCriticalCoreGuis)
                     pcall(unbindVisualRenderSteps)
                     pcall(pruneVisualRenderLoops)
+                    pcall(disableVisualLocalScripts)
                     pcall(muteVisualRemoteListeners)
                 end)
             end))
@@ -2843,6 +3005,8 @@ taskSpawn(function()
     unbindVisualRenderSteps()
     syncStreamingFocus()
     pruneVisualRenderLoops()
+    disableVisualLocalScripts()
+    muteVisualWorldFxModules()
     muteVisualRemoteListeners()
     muteOtherPlayers()
     if lp.Character then
@@ -2876,6 +3040,7 @@ taskSpawn(function()
         pruneDeadInstanceKeys(prunedDecorFolders)
         pruneDeadInstanceKeys(sceneryCleaned)
         pruneDeadInstanceKeys(frozenNpcModels)
+        pruneDeadInstanceKeys(scriptVerdictCache)
         for anim, ac in pairs(animConns) do
             if not anim or not anim.Parent or not anim:IsDescendantOf(game) then
                 pcall(function() ac:Disconnect() end)
@@ -2898,7 +3063,7 @@ taskSpawn(function()
             end
         end
         if gEnv then
-            for _, tk in ipairs({ "__XUANTAM_DISABLED_GUIS", "__XUANTAM_DISABLED_CGUIS", "__XUANTAM_HIDDEN_RGUI_FRAMES" }) do
+            for _, tk in ipairs({ "__XUANTAM_DISABLED_GUIS", "__XUANTAM_DISABLED_CGUIS", "__XUANTAM_HIDDEN_RGUI_FRAMES", "__XUANTAM_MUTED_WORLDFX" }) do
                 if type(gEnv[tk]) == "table" then
                     pruneDeadInstanceKeys(gEnv[tk])
                 end
@@ -3031,6 +3196,8 @@ taskSpawn(function()
         pcall(muteNonCriticalCoreGuis)
         pcall(unbindVisualRenderSteps)
         pcall(pruneVisualRenderLoops)
+        pcall(disableVisualLocalScripts)
+        pcall(muteVisualWorldFxModules)
         pcall(muteVisualRemoteListeners)
         pcall(muteOtherPlayers)
         pcall(purgePureScenery)
@@ -3119,7 +3286,7 @@ def build_lua_headless_ram(idle_fps: int = 5) -> str:
     except (TypeError, ValueError):
         fps = 5
     target_fps = max(10, fps)
-    sig = f"xuantam_v96_deepstrip_{fps}fps"
+    sig = f"xuantam_v97_maxopt_{fps}fps"
     return (
         _LUA_HEADLESS_RAM_TEMPLATE
         .replace("__HEADLESS_CFG_SIG__", sig)
@@ -4583,6 +4750,155 @@ def clear_package_transient_cache(pkg: str) -> None:
             shutil.rmtree(cpath, ignore_errors=True)
 
 
+_CLIENT_FFLAGS_STAT_CACHE: dict[str, tuple[int, int, int]] = {}
+
+
+def build_client_boot_fflags(idle_fps: int = 5) -> dict[str, object]:
+    """Returns verified safe pre-boot FFlags (FFlag/DFFlag/FInt/DFInt only, zero FString or API swaps)."""
+    try:
+        fps = max(3, min(15, int(idle_fps)))
+    except (TypeError, ValueError):
+        fps = 5
+    return {
+        "DFFlagDebugPauseVoxelizer": True,
+        "FFlagDebugSkyGray": True,
+        "FIntDebugForceMSAASamples": 0,
+        "FIntFRMMinGrassDistance": 0,
+        "FIntFRMMaxGrassDistance": 0,
+        "FIntTaskSchedulerAutoThreadLimit": 2,
+        "FIntTaskSchedulerThreadMin": 1,
+        "DFIntTaskSchedulerTargetFps": max(10, fps),
+        "DFIntDebugDynamicRenderKiloPixels": 16,
+        "DFIntMaxFrameBufferSize": 1,
+        "FIntCoreGlyphAtlasSize": 512,
+        "FIntVulkanAllocatorMaxPooledAllocationKB": 32,
+        "FIntGraphicsVulkanARMVaryingBufferMb": 32,
+        "FFlagVulkanCompressedTextureAliasing": True,
+        "FFlagGpuGeometryManagerSizeBucketing": True,
+        "FFlagRenderAllocateShadowMapResourcesOnDemand2": True,
+        "FIntRenderShadowMapDepthCacheMemLimit": 524288,
+        "FIntDefaultMeshCacheSizeMB": 2,
+        "FIntAnimationClipCacheBytes": 2097152,
+        "FIntSoundCacheMinBudgetMB": 1,
+        "FIntDefaultAudioDecodeBufferSizeMs": 100,
+        "FIntLuauGcGoal": 105,
+        "FIntLuauGcGoalCore": 105,
+        "FIntLuauGcGoalNormal": 105,
+        "FIntLuauGcGoalStartup": 130,
+        "FIntLuauGcStartupWorkingSetMb": 24,
+        "FIntTaskSchedulerMaxTempArenaSizeBytes": 131072,
+        "FFlagAdServiceEnabled": False,
+        "FFlagVideoCaptureServiceEnabled": False,
+        "FFlagAnimationClipMemCacheEnabled": False,
+        "DFFlagDebugMuteVoiceOutputThroughFmod": True,
+    }
+
+
+def deploy_client_app_settings(pkg: str, idle_fps: int = 5, data_dir: str | None = None) -> bool:
+    """Atomically deploys safe ClientAppSettings.json before launching Roblox (stat-cached to avoid redundant writes)."""
+    base_dir = data_dir or get_pkg_data_dir(pkg)
+    if not base_dir:
+        return False
+    try:
+        fps = max(3, min(15, int(idle_fps)))
+    except (TypeError, ValueError):
+        fps = 5
+    client_dir = os.path.join(base_dir, "files", "ClientSettings")
+    settings_path = os.path.join(client_dir, "ClientAppSettings.json")
+    payload = json.dumps(build_client_boot_fflags(fps), indent=2, sort_keys=True) + "\n"
+    expected_size = len(payload.encode("utf-8"))
+
+    cached = _CLIENT_FFLAGS_STAT_CACHE.get(settings_path)
+    if cached is not None:
+        try:
+            st = os.stat(settings_path)
+            if cached == (st.st_size, st.st_mtime_ns, fps) and st.st_size == expected_size:
+                return True
+        except OSError:
+            _CLIENT_FFLAGS_STAT_CACHE.pop(settings_path, None)
+
+    try:
+        if os.path.isfile(settings_path):
+            st_cur = os.stat(settings_path)
+            if st_cur.st_size == expected_size:
+                with open(settings_path, "r", encoding="utf-8", errors="ignore") as f:
+                    if f.read() == payload:
+                        if len(_CLIENT_FFLAGS_STAT_CACHE) >= 256:
+                            _CLIENT_FFLAGS_STAT_CACHE.clear()
+                        _CLIENT_FFLAGS_STAT_CACHE[settings_path] = (st_cur.st_size, st_cur.st_mtime_ns, fps)
+                        return True
+    except OSError:
+        pass
+
+    try:
+        os.makedirs(client_dir, exist_ok=True)
+        atomic_write_text(settings_path, payload)
+        fix_pkg_permissions(pkg, client_dir)
+        fix_pkg_permissions(pkg, settings_path)
+        try:
+            os.chmod(client_dir, 0o775)
+        except OSError:
+            pass
+        try:
+            os.chmod(settings_path, 0o664)
+        except OSError:
+            pass
+        st_new = os.stat(settings_path)
+        if len(_CLIENT_FFLAGS_STAT_CACHE) >= 256:
+            _CLIENT_FFLAGS_STAT_CACHE.clear()
+        _CLIENT_FFLAGS_STAT_CACHE[settings_path] = (st_new.st_size, st_new.st_mtime_ns, fps)
+        return True
+    except OSError:
+        return False
+
+
+def cleanup_package_junk(pkg: str, data_dir: str | None = None, keep_logs: int = 2) -> tuple[int, int]:
+    """Prunes old .log files (keeping newest keep_logs) and crashpad dirs ONLY. Never touches auth or executor files."""
+    base_dir = data_dir or get_pkg_data_dir(pkg)
+    if not base_dir:
+        return 0, 0
+    keep_n = max(0, int(keep_logs))
+    removed_logs = 0
+    removed_crashpads = 0
+
+    for rel_log in ("files/appData/logs", "cache/logs"):
+        ldir = os.path.join(base_dir, rel_log)
+        if not os.path.isdir(ldir):
+            continue
+        log_entries: list[tuple[int, str]] = []
+        try:
+            with os.scandir(ldir) as it:
+                for entry in it:
+                    if not entry.name.lower().endswith(".log"):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        log_entries.append((st.st_mtime_ns, entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+        if len(log_entries) > keep_n:
+            log_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            for _, old_path in log_entries[keep_n:]:
+                try:
+                    os.unlink(old_path)
+                    removed_logs += 1
+                except OSError:
+                    pass
+
+    for rel_cp in ("files/appData/crashpad", "files/crashpad", "cache/crashpad"):
+        cp_dir = os.path.join(base_dir, rel_cp)
+        if os.path.isdir(cp_dir) and not os.path.islink(cp_dir):
+            shutil.rmtree(cp_dir, ignore_errors=True)
+            if not os.path.exists(cp_dir):
+                removed_crashpads += 1
+
+    return removed_logs, removed_crashpads
+
+
 def clear_screen() -> None:
     restore_tty_mode()
     sys.stdout.write("\033[2J\033[H")
@@ -5339,6 +5655,9 @@ def _invalidate_pkg_caches(pkg: str) -> None:
     prefix = f"{pkg}:"
     for k in [key for key in _LAUNCHER_COMP_CACHE if key == pkg or key.startswith(prefix)]:
         _LAUNCHER_COMP_CACHE.pop(k, None)
+    pkg_seg = f"/{pkg}/"
+    for k in [key for key in _CLIENT_FFLAGS_STAT_CACHE if pkg_seg in key]:
+        _CLIENT_FFLAGS_STAT_CACHE.pop(k, None)
 
 
 def _resolve_pkg_dir_and_uid(pkg: str) -> tuple[str, str]:
@@ -6345,8 +6664,36 @@ class SystemAdapter:
     def clear_transient_cache(self, pkg: str) -> None:
         clear_package_transient_cache(pkg)
 
+    def deploy_client_fflags(self, pkg: str, idle_fps: int = 5) -> bool:
+        return deploy_client_app_settings(pkg, idle_fps=idle_fps)
+
+    def cleanup_package_junk(self, pkg: str, keep_logs: int = 2) -> tuple[int, int]:
+        return cleanup_package_junk(pkg, keep_logs=keep_logs)
+
     def relieve_memory(self) -> None:
         relieve_system_memory()
+
+    def soft_trim_memory(self, pkgs: list[str]) -> int:
+        """Requests Android RUNNING_LOW memory trim on live packages + drops page cache / compacts memory."""
+        ensure_system_path()
+        am_bin = "/system/bin/am" if os.path.exists("/system/bin/am") else "am"
+        trimmed = 0
+        for pkg in pkgs:
+            if not pkg:
+                continue
+            user_id = get_pkg_user_id(pkg)
+            cmd = f"{am_bin} send-trim-memory --user {_sh_quote(user_id)} {_sh_quote(pkg)} RUNNING_LOW"
+            rc, out = self.shell.run(cmd, timeout=5.0)
+            if rc == 0 and "error:" not in (out or "").lower():
+                trimmed += 1
+        self.relieve_memory()
+        if is_root() and os.path.exists("/proc/sys/vm/compact_memory"):
+            try:
+                with open("/proc/sys/vm/compact_memory", "w", encoding="utf-8") as f:
+                    f.write("1\n")
+            except OSError:
+                pass
+        return trimmed
 
     def read_mem_stats(self) -> tuple[float, float, float, float]:
         """Returns (tool_cpu_pct, tool_ram_pct, sys_ram_pct, avail_ram_mb)."""
@@ -6704,6 +7051,10 @@ class RejoinEngine:
         self.last_cache_drop_mono = -1e9
         self.last_ram_rotate_mono = -1e9
         self._low_ram_since_mono: float = 0.0
+        self._soft_trim_done_mono: float = -1e9
+        self._soft_trim_pending_since_mono: float = 0.0
+        self._gems_baseline: dict[str, tuple[int, float]] = {}
+        self._gems_latest: dict[str, int] = {}
         self.last_hb_write_mono = -1e9
         self.last_report_mono = now_m
         self.last_cfg_check_mono = now_m
@@ -7126,6 +7477,8 @@ class RejoinEngine:
             _, rem_pkgs, add_pkgs = self.adapter.sync_packages_cached(self.cfg, self.pkg_map, allow_auto_add=True)
             for rp in rem_pkgs:
                 self.tabs.pop(rp, None)
+                self._gems_baseline.pop(rp, None)
+                self._gems_latest.pop(rp, None)
                 self.emit("INFO", f"Đã gỡ app đã xóa: {rp}")
             for ap in add_pkgs:
                 self.tabs[ap] = TabRuntime(pkg=ap, state=TabState.QUEUED_REJOIN, queued_at_mono=now_m, reason="App mới")
@@ -7214,6 +7567,7 @@ class RejoinEngine:
         farm_timeout = max(30.0, self._cfg_num("farm_heartbeat_timeout_sec", 150.0))
         stable_reset_sec = max(60.0, self._cfg_num("stable_uptime_reset_seconds", 420.0))
         deeplink_retry_sec = max(10.0, self._cfg_num("deeplink_retry_after_sec", 45.0))
+        attach_deeplink_sec = max(3.0, self._cfg_num("attach_deeplink_retry_sec", 10.0))
         not_in_game_timeout = max(deeplink_retry_sec + 10.0, self._cfg_num("not_in_game_timeout_sec", 115.0))
         freeze_dgt_timeout = max(30.0, self._cfg_num("freeze_dgt_timeout_sec", 120.0))
         proc_freeze_timeout = max(30.0, self._cfg_num("proc_freeze_timeout_sec", 90.0))
@@ -7259,6 +7613,8 @@ class RejoinEngine:
                     tab.last_error_code = "OOM/CRASH"
                     self._mark_session_cleared(tab, now_m, now_w)
                     tab.retry_count += 1
+                    if self.cfg.get("auto_clean_logs_crashpad", True):
+                        self.adapter.cleanup_package_junk(p)
                     if self.cfg.get("auto_clear_cache_on_crash", True) and recent_crashes >= 2:
                         self.adapter.clear_transient_cache(p)
                     max_fail = max(2, int(self._cfg_num("max_consecutive_failures", 6)))
@@ -7383,9 +7739,14 @@ class RejoinEngine:
                             _int_v = int(_raw_v)
                         except (TypeError, ValueError):
                             continue
-                        if _int_v >= 0 and getattr(tab, _tab_attr) != _int_v:
-                            setattr(tab, _tab_attr, _int_v)
-                            self.dirty = True
+                        if _int_v >= 0:
+                            if getattr(tab, _tab_attr) != _int_v:
+                                setattr(tab, _tab_attr, _int_v)
+                                self.dirty = True
+                            if _tab_attr == "gems":
+                                self._gems_latest[p] = _int_v
+                                if p not in self._gems_baseline:
+                                    self._gems_baseline[p] = (_int_v, now_m)
                     # Parse DistributedGameTime (dgt) for Layer 2 silent-freeze detection
                     hb_dgt = -1
                     _raw_dgt = hb.get("dgt")
@@ -7603,7 +7964,8 @@ class RejoinEngine:
                 continue
 
             # App running without valid in-game session HB -> queue sequential deeplink retry first
-            if uptime >= deeplink_retry_sec and not tab.deeplink_retried and not tab.log_joined_game:
+            eff_deeplink_sec = attach_deeplink_sec if tab.rejoin_count == 0 else deeplink_retry_sec
+            if uptime >= eff_deeplink_sec and not tab.deeplink_retried and not tab.log_joined_game:
                 deeplink_candidates.append(p)
                 if self._booting_pkg and self._booting_pkg != p:
                     dl_wait_reason = f"Đợi {short_pkg(self._booting_pkg, 10)} vào game"
@@ -7850,15 +8212,18 @@ class RejoinEngine:
     def _maybe_rotate_heaviest_ram_tab(self, now_m: float, now_w: float, avail_ram_mb: float) -> None:
         if self.breaker.paused_global or self.global_paused_manual:
             self._low_ram_since_mono = 0.0
+            self._soft_trim_pending_since_mono = 0.0
             return
         if not bool(self.cfg.get("ram_rotate_enabled", True)):
             self._low_ram_since_mono = 0.0
+            self._soft_trim_pending_since_mono = 0.0
             return
         if self._booting_pkg or any(
             t.state in (TabState.LAUNCHING, TabState.LOADING, TabState.TRANSITIONING)
             for t in self.tabs.values()
         ):
             self._low_ram_since_mono = 0.0
+            self._soft_trim_pending_since_mono = 0.0
             return
         ram_rotate_free = self._cfg_num("ram_rotate_free_mb", 550.0)
         ram_rotate_sustain = max(0.0, self._cfg_num("ram_rotate_sustain_sec", 30.0))
@@ -7868,6 +8233,7 @@ class RejoinEngine:
             free_ram_trigger = (now_m - self._low_ram_since_mono) >= ram_rotate_sustain
         else:
             self._low_ram_since_mono = 0.0
+            self._soft_trim_pending_since_mono = 0.0
             free_ram_trigger = False
 
         ram_rotate_cd = max(10.0, self._cfg_num("ram_rotate_cooldown_sec", 600.0))
@@ -7887,6 +8253,21 @@ class RejoinEngine:
             return
         heaviest = max(eligible, key=lambda t: (t.rss_mb, now_m - t.launched_mono))
         rss_trigger = (ram_tab_max_rss > 0.0) and (heaviest.rss_mb >= ram_tab_max_rss)
+        if free_ram_trigger and not rss_trigger and bool(self.cfg.get("ram_soft_trim_enabled", True)):
+            trim_wait = max(5.0, self._cfg_num("ram_soft_trim_wait_sec", 20.0))
+            trim_cd = max(10.0, self._cfg_num("ram_soft_trim_cooldown_sec", 180.0))
+            if self._soft_trim_pending_since_mono <= 0.0:
+                if (now_m - self._soft_trim_done_mono) >= trim_cd:
+                    trimmed = self.adapter.soft_trim_memory([t.pkg for t in eligible])
+                    self._soft_trim_done_mono = now_m
+                    self._soft_trim_pending_since_mono = now_m
+                    self.emit(
+                        "INFO",
+                        f"RAM thấp ({avail_ram_mb:.0f}MB) -> xả RAM mềm {trimmed or len(eligible)} tab trước khi xoay vòng",
+                    )
+                    return
+            elif (now_m - self._soft_trim_pending_since_mono) < trim_wait:
+                return
         if free_ram_trigger or rss_trigger:
             rss_val = heaviest.rss_mb
             self.adapter.force_stop_and_verify(heaviest.pkg, old_pid=heaviest.pid, timeout=5.0)
@@ -7896,6 +8277,7 @@ class RejoinEngine:
             self._queue_tab(heaviest, now_m, priority=2, reason=f"Xả RAM ({rss_val:.0f}MB)", delay_sec=cd)
             self.last_ram_rotate_mono = now_m
             self._low_ram_since_mono = 0.0
+            self._soft_trim_pending_since_mono = 0.0
             self.emit("INFO", f"{heaviest.pkg}: xoay vòng xả RAM ({rss_val:.0f}MB, RAM trống {avail_ram_mb:.0f}MB)")
             self._notify(
                 f"ramrot:{heaviest.pkg}",
@@ -7969,9 +8351,13 @@ class RejoinEngine:
                     self.last_sync_mono = 0.0
                     self._set_state(tab, TabState.QUARANTINED, "App đã gỡ")
                     continue
+                idle_fps = max(3, min(15, int(self._cfg_num("headless_idle_fps", 5))))
                 if self.cfg.get("auto_deploy_lua", True):
-                    idle_fps = max(3, min(15, int(self._cfg_num("headless_idle_fps", 5))))
                     self.adapter.audit_autoexec_cached([tab.pkg], force_rewrite=False, idle_fps=idle_fps)
+                if self.cfg.get("auto_clean_logs_crashpad", True):
+                    self.adapter.cleanup_package_junk(tab.pkg)
+                if self.cfg.get("auto_deploy_client_fflags", True):
+                    self.adapter.deploy_client_fflags(tab.pkg, idle_fps=idle_fps)
 
                 self._set_state(tab, TabState.LAUNCHING, "Đang mở Roblox...")
                 uri = str(self.pkg_map.get(tab.pkg, {}).get("launch_uri", f"roblox://placeId={PS99_PLACE_ID}"))
@@ -8067,6 +8453,37 @@ class RejoinEngine:
             },
         )
 
+    def get_fleet_asset_stats(self, now_m: float | None = None) -> dict[str, object]:
+        """Aggregates fleet Gems, Huge/Titanic counts, and Gems/h rate across active & rejoining tabs."""
+        now = self.adapter.monotonic() if now_m is None else now_m
+        has_gems = any(t.gems >= 0 for t in self.tabs.values())
+        total_gems = sum(t.gems for t in self.tabs.values() if t.gems >= 0)
+        has_pets = any(t.huge_count >= 0 or t.titanic_count >= 0 for t in self.tabs.values())
+        total_huge = sum(t.huge_count for t in self.tabs.values() if t.huge_count >= 0)
+        total_titanic = sum(t.titanic_count for t in self.tabs.values() if t.titanic_count >= 0)
+
+        rate_sum = 0.0
+        rate_tabs = 0
+        for p, (base_gems, base_mono) in self._gems_baseline.items():
+            if p not in self.tabs:
+                continue
+            cur_gems = self.tabs[p].gems
+            if cur_gems < 0:
+                cur_gems = self._gems_latest.get(p, -1)
+            elapsed = now - base_mono
+            if cur_gems >= base_gems and elapsed >= 60.0:
+                rate_sum += ((cur_gems - base_gems) * 3600.0) / elapsed
+                rate_tabs += 1
+        gems_per_hour = round(rate_sum) if rate_tabs > 0 else -1
+        return {
+            "has_gems": has_gems,
+            "total_gems": total_gems,
+            "has_pets": has_pets,
+            "total_huge": total_huge,
+            "total_titanic": total_titanic,
+            "gems_per_hour": gems_per_hour,
+        }
+
     def _maybe_send_periodic_report(self, now_m: float) -> None:
         if self.notifier is None or not self.notifier.enabled:
             return
@@ -8077,20 +8494,18 @@ class RejoinEngine:
         online = sum(1 for t in self.tabs.values() if t.state == TabState.HEALTHY)
         quar = sum(1 for t in self.tabs.values() if t.state == TabState.QUARANTINED)
         top_err = ", ".join(f"{k}:{v}" for k, v in self.error_counts.most_common(4)) or "Không có"
-        has_gems = any(t.gems >= 0 for t in self.tabs.values())
-        has_pets = any(t.huge_count >= 0 or t.titanic_count >= 0 for t in self.tabs.values())
+        assets = self.get_fleet_asset_stats(now_m)
         desc = (
             f"Online: `{online}/{len(self.tabs)}` • Cách ly: `{quar}`\n"
             f"Tổng rejoin: `{self.total_rejoins}` • RAM trống: `{self.last_avail_ram_mb:.0f} MB`\n"
             f"Top lỗi: `{top_err}`"
         )
-        if has_gems or has_pets:
-            total_gems = sum(t.gems for t in self.tabs.values() if t.gems >= 0)
-            total_huge = sum(t.huge_count for t in self.tabs.values() if t.huge_count >= 0)
-            total_titanic = sum(t.titanic_count for t in self.tabs.values() if t.titanic_count >= 0)
-            gems_disp = fmt_compact_num(total_gems) if has_gems else "-"
-            pets_disp = f"{total_huge}/{total_titanic}" if has_pets else "-"
-            desc += f"\nTài sản: Gems {gems_disp} • Huge/TTN {pets_disp}"
+        if assets["has_gems"] or assets["has_pets"]:
+            gems_disp = fmt_compact_num(int(assets["total_gems"])) if assets["has_gems"] else "-"  # type: ignore[arg-type]
+            gph = int(assets["gems_per_hour"])  # type: ignore[arg-type]
+            rate_disp = f" (+{fmt_compact_num(gph)}/h)" if (assets["has_gems"] and gph > 0) else ""
+            pets_disp = f"{assets['total_huge']}/{assets['total_titanic']}" if assets["has_pets"] else "-"
+            desc += f"\nTài sản: Gems {gems_disp}{rate_disp} • Huge/TTN {pets_disp}"
         mtag = get_machine_tag(self.cfg)
         self.notifier.enqueue(
             "periodic:summary",
@@ -8265,6 +8680,7 @@ class DashboardTUI:
             title += f" {C_SLATE}• Mạng:{C_RESET} {net_label}"
         lines.append(box_line(title))
 
+        assets = self.engine.get_fleet_asset_stats(now)
         if w < 76:
             kpi1 = (
                 f" ON:{C_MINT}{online}/{len(tabs)}{C_RESET}"
@@ -8279,6 +8695,20 @@ class DashboardTUI:
             )
             lines.append(box_line(kpi1))
             lines.append(box_line(kpi2))
+            if assets["has_gems"] or assets["has_pets"]:
+                gph = int(assets["gems_per_hour"])  # type: ignore[arg-type]
+                rate_n = f" {C_MINT}(+{fmt_compact_num(gph)}/h){C_RESET}" if (assets["has_gems"] and gph >= 0) else ""
+                parts_n: list[str] = []
+                if assets["has_gems"]:
+                    parts_n.append(
+                        f"{C_CYAN}G:{fmt_compact_num(int(assets['total_gems']))}{C_RESET}{rate_n}"  # type: ignore[arg-type]
+                    )
+                if assets["has_pets"]:
+                    t_h = int(assets["total_huge"])  # type: ignore[arg-type]
+                    t_t = int(assets["total_titanic"])  # type: ignore[arg-type]
+                    pcol = C_AMBER if t_t > 0 else (C_MINT if t_h > 0 else C_SLATE)
+                    parts_n.append(f"{pcol}H/T:{t_h}/{t_t}{C_RESET}")
+                lines.append(box_line(" " + " ".join(parts_n)))
         else:
             kpi = (
                 f" Online: {C_MINT}{online}/{len(tabs)}{C_RESET}"
@@ -8290,6 +8720,20 @@ class DashboardTUI:
                 f"  Nhịp: {C_TEAL}{int(self.engine.next_sleep_sec)}s{C_RESET}"
             )
             lines.append(box_line(kpi))
+            if assets["has_gems"] or assets["has_pets"]:
+                gph = int(assets["gems_per_hour"])  # type: ignore[arg-type]
+                rate_w = f" {C_MINT}(+{fmt_compact_num(gph)}/h){C_RESET}" if (assets["has_gems"] and gph >= 0) else ""
+                parts_w: list[str] = []
+                if assets["has_gems"]:
+                    parts_w.append(
+                        f"Gems {C_CYAN}{fmt_compact_num(int(assets['total_gems']))}{C_RESET}{rate_w}"  # type: ignore[arg-type]
+                    )
+                if assets["has_pets"]:
+                    t_h = int(assets["total_huge"])  # type: ignore[arg-type]
+                    t_t = int(assets["total_titanic"])  # type: ignore[arg-type]
+                    pcol = C_AMBER if t_t > 0 else (C_MINT if t_h > 0 else C_SLATE)
+                    parts_w.append(f"Huge/TTN: {pcol}{t_h}/{t_t}{C_RESET}")
+                lines.append(box_line(" Tài sản: " + "  ".join(parts_w)))
 
         lines.append(box_mid())
 
@@ -8897,11 +9341,11 @@ def option_open_all_tabs(cfg: dict[str, object], pkg_map: dict[str, dict[str, ob
         print(f"{C_RED}[✗] Không tìm thấy gói Roblox nào!{C_RESET}")
         input("Press Enter to return...")
         return
+    try:
+        idle_fps = max(3, min(15, int(cfg.get("headless_idle_fps", 5) or 5)))
+    except (TypeError, ValueError):
+        idle_fps = 5
     if cfg.get("auto_deploy_lua", True):
-        try:
-            idle_fps = max(3, min(15, int(cfg.get("headless_idle_fps", 5) or 5)))
-        except (TypeError, ValueError):
-            idle_fps = 5
         d_cnt, rep, ok = verify_and_repair_autoexecute(pkgs, force_rewrite=True, idle_fps=idle_fps)
         print(f"{C_CYAN}[Autoexec] Imported {rep + ok} Lua file(s) into {d_cnt} folder(s).{C_RESET}")
     delay = max(5, int(cfg.get("launch_stagger_seconds", cfg.get("stagger_delay_sec", 35))))
@@ -8911,6 +9355,10 @@ def option_open_all_tabs(cfg: dict[str, object], pkg_map: dict[str, dict[str, ob
     try:
         for i, p in enumerate(pkgs, 1):
             relieve_system_memory()
+            if cfg.get("auto_clean_logs_crashpad", True):
+                cleanup_package_junk(p)
+            if cfg.get("auto_deploy_client_fflags", True):
+                deploy_client_app_settings(p, idle_fps=idle_fps)
             uri = str(pkg_map.get(p, {}).get("launch_uri", f"roblox://placeId={default_pid}"))
             print(f"  [{i}/{len(pkgs)}] Opening {C_GREEN}{p}{C_RESET} -> {uri}")
             ok = launch_roblox_package(
@@ -9132,8 +9580,10 @@ def option_configuration(cfg: dict[str, object]) -> dict[str, object]:
             ("ui_refresh_seconds", "Nhịp làm mới TUI (giây)", int),
             ("mask_usernames", "Che tên tài khoản (***name)", bool),
             ("auto_deploy_lua", "Tự cài Lua Headless + Bridge", bool),
+            ("auto_deploy_client_fflags", "Bơm Pre-Boot FFlags (ClientSettings)", bool),
             ("headless_idle_fps", "Trần FPS Idle chế độ Headless (3-15)", int),
             ("auto_tune_android_os", "Tự tối ưu Android OS an toàn (Root)", bool),
+            ("auto_clean_logs_crashpad", "Tự dọn rác .log cũ & crashpad", bool),
             ("auto_sync_packages", "Tự đồng bộ app cài/gỡ", bool),
             ("log_level", "Mức log file (INFO/WARN/ERROR)", str),
         ]),
@@ -9145,6 +9595,7 @@ def option_configuration(cfg: dict[str, object]) -> dict[str, object]:
             ("stagger_delay_sec", "Stagger legacy v4.4 (giây)", int),
             ("min_free_ram_mb", "RAM trống tối thiểu trước mở (MB)", int),
             ("ram_rotate_enabled", "Tự xoay vòng tab ăn RAM lớn nhất", bool),
+            ("ram_soft_trim_enabled", "Xả RAM mềm trước khi xoay vòng", bool),
             ("ram_rotate_free_mb", "RAM trống kích hoạt xoay vòng (MB)", int),
             ("ram_tab_max_rss_mb", "Trần RSS 1 tab (MB, 0=tắt)", int),
             ("ram_rotate_cooldown_sec", "Cooldown giữa 2 lần xoay vòng (giây)", int),
@@ -9160,6 +9611,7 @@ def option_configuration(cfg: dict[str, object]) -> dict[str, object]:
         ("Chống lỗi PS99", [
             ("post_launch_grace_period", "Grace sau khi launch (giây)", int),
             ("loading_timeout_sec", "Timeout màn Loading (giây)", int),
+            ("attach_deeplink_retry_sec", "Gửi lại deeplink tab attach sẵn (giây)", int),
             ("not_in_game_timeout_sec", "Timeout mở app chưa vào game (giây)", int),
             ("teleport_timeout_sec", "Timeout đổi sub-place PS99 (giây)", int),
             ("confirm_strikes", "Số lần xác nhận lỗi ngầm (strikes)", int),
@@ -9225,6 +9677,7 @@ def option_configuration(cfg: dict[str, object]) -> dict[str, object]:
                             cfg["launch_stagger_seconds"] = parsed
                         elif key == "headless_idle_fps":
                             _AUTOEXEC_STAT_CACHE.clear()
+                            _CLIENT_FFLAGS_STAT_CACHE.clear()
                         atomic_write_json(CONFIG_PATH, cfg)
                     else:
                         print(f"{C_RED}[✗] {err_msg}{C_RESET}")
