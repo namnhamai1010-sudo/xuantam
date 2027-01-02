@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 ================================================================================
-  XUANTAM REJOIN v5.4 - Ultra-Low Footprint PS99 Auto-Rejoin Engine & TUI
+  XUANTAM REJOIN v5.5 - Ultra-Low Footprint PS99 Auto-Rejoin Engine & TUI
   Platform   : Android / Cloud Phone (Termux + Root) | Linux CLI compatible
   Default    : Pet Simulator 99 (Place ID: 8737899170, Universe ID: 3317771874)
   Telemetry  : 100% Local File Bridge + Optional Discord Alerts
@@ -82,7 +82,7 @@ except ImportError:
 # CONSTANTS, VERSION & PRE-COMPILED REGEXES
 # ==============================================================================
 APP_TITLE = "XUANTAM"
-APP_VERSION = "5.4"
+APP_VERSION = "5.5"
 PS99_PLACE_ID = "8737899170"
 PS99_UNIVERSE_ID = 3317771874
 
@@ -279,6 +279,11 @@ ADDITIVE_DEFAULT_CONFIG: dict[str, object] = {
     "ram_soft_trim_cooldown_sec": 180,
     "auto_clean_logs_crashpad": True,
     "attach_deeplink_retry_sec": 10,
+    # v5.5 Android Package Unthrottle, HTTP Cache Cap & Zero-Gems Stall Guard
+    "auto_unthrottle_packages": True,
+    "http_cache_max_mb": 180,
+    "gems_stall_timeout_min": 0,
+    "gems_stall_action": "rejoin",
 }
 
 DEFAULT_CONFIG: dict[str, object] = {**LEGACY_DEFAULT_CONFIG, **ADDITIVE_DEFAULT_CONFIG}
@@ -4754,7 +4759,7 @@ _CLIENT_FFLAGS_STAT_CACHE: dict[str, tuple[int, int, int]] = {}
 
 
 def build_client_boot_fflags(idle_fps: int = 5) -> dict[str, object]:
-    """Returns verified safe pre-boot FFlags (FFlag/DFFlag/FInt/DFInt only, zero FString or API swaps)."""
+    """Returns 57 verified safe pre-boot FFlags (FFlag/DFFlag/FInt/DFInt only, zero FString or API swaps)."""
     try:
         fps = max(3, min(15, int(idle_fps)))
     except (TypeError, ValueError):
@@ -4791,6 +4796,33 @@ def build_client_boot_fflags(idle_fps: int = 5) -> dict[str, object]:
         "FFlagVideoCaptureServiceEnabled": False,
         "FFlagAnimationClipMemCacheEnabled": False,
         "DFFlagDebugMuteVoiceOutputThroughFmod": True,
+        # v5.5 Full Boot-Allocation Texture, Terrain, Audio, Preload & Lighting Caps
+        "DFIntUITextureHighMaxTotalTextureMemoryMB": 8,
+        "DFIntUITextureLowMaxTotalTextureMemoryMB": 4,
+        "DFIntUITextureHighMaxFrameJobCount": 2,
+        "DFIntUITextureLowMaxFrameJobCount": 1,
+        "DFIntUITextureMediumMaxSingleTextureMemoryMB": 2,
+        "DFIntRenderTextureTargetPercentUsageOfRam": 8,
+        "DFIntRenderTextureMipBias": 4,
+        "FIntDebugTextureManagerSkipMips": 8,
+        "DFIntDebugLimitMinTextureResolutionWhenSkipMips": 8,
+        "DFIntTextureCompositorLowResFactor": 4,
+        "FFlagTextureCompositorEagerRebake": False,
+        "FIntTerrainOTAMaxTextureSize": 4,
+        "DFIntTerrainGpuMeshMemoryTargetMib": 2,
+        "DFIntMaxAudibleSoundChannels": 2,
+        "DFIntMaxLoadableAudioChannelCount": 2,
+        "DFIntMaxCompressedStreamsMemory": 16777216,
+        "DFIntMemCacheMaxCapacityMB": 2,
+        "DFIntStreamJobNOUVolumeCap": 1000,
+        "DFIntAssetPreloading": 0,
+        "DFIntNumAssetsMaxToPreload": 0,
+        "FIntRenderLocalLightUpdatesMax": 0,
+        "FIntRenderLocalLightUpdatesMin": 0,
+        "FIntRenderMaxShadowAtlasUsageBeforeDownscale": 0,
+        "FFlagRenderNoLowFrmBloom": True,
+        "FFlagRenderReleaseDeviceCacheOnGarbageCollect": True,
+        "FFlagFixTextureCompositorFramebufferManagement2": True,
     }
 
 
@@ -4897,6 +4929,50 @@ def cleanup_package_junk(pkg: str, data_dir: str | None = None, keep_logs: int =
                 removed_crashpads += 1
 
     return removed_logs, removed_crashpads
+
+
+def prune_package_http_cache(pkg: str, max_mb: int = 180, data_dir: str | None = None) -> float:
+    """Deletes overgrown Roblox HTTP cache dirs ONLY when total exceeds max_mb (caller ensures package is stopped)."""
+    if max_mb <= 0:
+        return 0.0
+    base_dir = data_dir or get_pkg_data_dir(pkg)
+    if not base_dir:
+        return 0.0
+    existing_dirs: list[str] = []
+    for rel_http in ("files/appData/http", "files/http", "cache/http"):
+        hdir = os.path.join(base_dir, rel_http)
+        if os.path.isdir(hdir) and not os.path.islink(hdir):
+            existing_dirs.append(hdir)
+    if not existing_dirs:
+        return 0.0
+
+    total_bytes = 0
+    for root_dir in existing_dirs:
+        stack = [root_dir]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                total_bytes += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+    limit_bytes = int(max_mb) * 1048576
+    if total_bytes <= limit_bytes:
+        return 0.0
+
+    for hdir in existing_dirs:
+        shutil.rmtree(hdir, ignore_errors=True)
+    return round(total_bytes / 1048576.0, 1)
 
 
 def clear_screen() -> None:
@@ -5630,6 +5706,65 @@ def tune_android_os_for_farming(
             except OSError:
                 pass
     return applied
+
+
+def unthrottle_packages_for_farming(pkgs: list[str], shell: PersistentShell | None = None) -> int:
+    """Exempts each Roblox package from Android App Standby / Doze / background appops throttling (one-shot per pkg)."""
+    if not pkgs:
+        return 0
+    ensure_system_path()
+    am_bin = "/system/bin/am" if os.path.exists("/system/bin/am") else "am"
+    cmd_bin = "/system/bin/cmd" if os.path.exists("/system/bin/cmd") else "cmd"
+    dumpsys_bin = "/system/bin/dumpsys" if os.path.exists("/system/bin/dumpsys") else "dumpsys"
+
+    def _exec(cmd_str: str, argv: list[str]) -> tuple[bool, str]:
+        if shell is not None:
+            rc, out = shell.run(cmd_str, timeout=4.0)
+        else:
+            rc, out, err = run_cmd(argv, timeout=4.0)
+            out = out or err
+        low = (out or "").lower()
+        ok = (rc == 0) and ("error:" not in low) and ("unknown option" not in low) and ("exception" not in low)
+        return ok, out or ""
+
+    applied_count = 0
+    seen: set[str] = set()
+    for pkg in pkgs:
+        if not pkg or pkg in seen:
+            continue
+        seen.add(pkg)
+        uid = get_pkg_user_id(pkg)
+        q_pkg = _sh_quote(pkg)
+        q_uid = _sh_quote(uid)
+        pkg_ok = False
+
+        ok_b, _ = _exec(
+            f"{am_bin} set-standby-bucket --user {q_uid} {q_pkg} active",
+            [am_bin, "set-standby-bucket", "--user", uid, pkg, "active"],
+        )
+        if not ok_b:
+            ok_b, _ = _exec(
+                f"{am_bin} set-standby-bucket {q_pkg} active",
+                [am_bin, "set-standby-bucket", pkg, "active"],
+            )
+        pkg_ok = pkg_ok or ok_b
+
+        ok_wl, _ = _exec(
+            f"{dumpsys_bin} deviceidle whitelist {_sh_quote(f'+{pkg}')}",
+            [dumpsys_bin, "deviceidle", "whitelist", f"+{pkg}"],
+        )
+        pkg_ok = pkg_ok or ok_wl
+
+        for op in ("RUN_IN_BACKGROUND", "RUN_ANY_IN_BACKGROUND"):
+            ok_op, _ = _exec(
+                f"{cmd_bin} appops set --user {q_uid} {q_pkg} {op} allow",
+                [cmd_bin, "appops", "set", "--user", uid, pkg, op, "allow"],
+            )
+            pkg_ok = pkg_ok or ok_op
+
+        if pkg_ok:
+            applied_count += 1
+    return applied_count
 
 
 def ensure_system_path() -> None:
@@ -6499,6 +6634,7 @@ class SystemAdapter:
         self.hb_reader = HeartbeatReader()
         self.log_tailer = IncrementalLogTailer()
         self._shielded_pids: set[int] = set()
+        self._unthrottled_pkgs: set[str] = set()
         self._pkg_list_sig: tuple[int, int] | None = None
         self._last_sync_pkgs: list[str] = []
 
@@ -6625,17 +6761,16 @@ class SystemAdapter:
         rc, out = self.shell.run(cmd, timeout=10.0)
         return rc == 0 and "error:" not in (out or "").lower()
 
-    def read_pid_metrics(self, pid: int) -> tuple[float, int]:
-        """O(1) single-open /proc/<pid>/stat read returning (rss_mb, utime+stime_ticks); falls back to VmRSS."""
+    def read_pid_metrics(self, pid: int, proc_root: str = "/proc") -> tuple[float, int]:
+        """Reads true memory footprint (Pss -> RssAnon -> VmRSS -> stat) and utime+stime CPU ticks."""
         if pid <= 0:
             return 0.0, -1
-        rss_mb = 0.0
+        pid_dir = os.path.join(proc_root, str(pid))
+        stat_rss_mb = 0.0
         proc_ticks = -1
-        stat_ok = False
         try:
-            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
+            with open(os.path.join(pid_dir, "stat"), "r", encoding="utf-8", errors="ignore") as f:
                 raw = f.read()
-            stat_ok = True
             rparen = raw.rfind(")")
             if rparen != -1:
                 fields = raw[rparen + 2 :].split()
@@ -6645,21 +6780,53 @@ class SystemAdapter:
                     rss_pages = int(fields[21])
                     if rss_pages > 0:
                         page_sz = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
-                        rss_mb = round((rss_pages * page_sz) / 1048576.0, 1)
+                        stat_rss_mb = round((rss_pages * page_sz) / 1048576.0, 1)
         except (OSError, ValueError):
-            proc_ticks = -1
-        if stat_ok and rss_mb <= 0.0:
+            return 0.0, -1
+
+        ram_mb = 0.0
+        # Priority 1: True Proportional Set Size (Pss) from smaps_rollup
+        try:
+            with open(os.path.join(pid_dir, "smaps_rollup"), "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if line.startswith("Pss:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            pss_kb = int(parts[1])
+                            if pss_kb > 0:
+                                ram_mb = round(pss_kb / 1024.0, 1)
+                        break
+        except OSError:
+            pass
+
+        # Priority 2: Private anonymous RSS (RssAnon) -> VmRSS in a single status open
+        if ram_mb <= 0.0:
+            rss_anon_kb = 0
+            vm_rss_kb = 0
             try:
-                with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="ignore") as f:
+                with open(os.path.join(pid_dir, "status"), "r", encoding="utf-8", errors="ignore") as f:
                     for line in f:
-                        if line.startswith("VmRSS:"):
+                        if line.startswith("RssAnon:"):
                             parts = line.split()
                             if len(parts) >= 2 and parts[1].isdigit():
-                                rss_mb = round(int(parts[1]) / 1024.0, 1)
+                                rss_anon_kb = int(parts[1])
+                        elif line.startswith("VmRSS:"):
+                            parts = line.split()
+                            if len(parts) >= 2 and parts[1].isdigit():
+                                vm_rss_kb = int(parts[1])
+                        if rss_anon_kb > 0 and vm_rss_kb > 0:
                             break
             except OSError:
                 pass
-        return rss_mb, proc_ticks
+            if rss_anon_kb > 0:
+                ram_mb = round(rss_anon_kb / 1024.0, 1)
+            elif vm_rss_kb > 0:
+                ram_mb = round(vm_rss_kb / 1024.0, 1)
+
+        # Priority 3: Fallback to /proc/<pid>/stat resident pages
+        if ram_mb <= 0.0 and stat_rss_mb > 0.0:
+            ram_mb = stat_rss_mb
+        return ram_mb, proc_ticks
 
     def clear_transient_cache(self, pkg: str) -> None:
         clear_package_transient_cache(pkg)
@@ -6667,8 +6834,24 @@ class SystemAdapter:
     def deploy_client_fflags(self, pkg: str, idle_fps: int = 5) -> bool:
         return deploy_client_app_settings(pkg, idle_fps=idle_fps)
 
-    def cleanup_package_junk(self, pkg: str, keep_logs: int = 2) -> tuple[int, int]:
-        return cleanup_package_junk(pkg, keep_logs=keep_logs)
+    def cleanup_package_junk(
+        self,
+        pkg: str,
+        keep_logs: int = 2,
+        http_cache_max_mb: int = 180,
+    ) -> tuple[int, int]:
+        res = cleanup_package_junk(pkg, keep_logs=keep_logs)
+        if http_cache_max_mb > 0:
+            prune_package_http_cache(pkg, max_mb=http_cache_max_mb)
+        return res
+
+    def unthrottle_packages(self, pkgs: list[str]) -> int:
+        pending = [p for p in pkgs if p and p not in self._unthrottled_pkgs]
+        if not pending:
+            return 0
+        applied = unthrottle_packages_for_farming(pending, shell=self.shell)
+        self._unthrottled_pkgs.update(pending)
+        return applied
 
     def relieve_memory(self) -> None:
         relieve_system_memory()
@@ -6942,6 +7125,9 @@ class TabRuntime:
     huge_count: int = -1
     titanic_count: int = -1
     gems: int = -1
+    last_asset_sig: tuple[int, int, int] = (-1, -1, -1)
+    last_asset_progress_mono: float = 0.0
+    stall_alerted: bool = False
     bridge_headless_done: bool = False
     deeplink_retried: bool = False
     log_joined_game: bool = False
@@ -7182,6 +7368,9 @@ class RejoinEngine:
         tab.huge_count = -1
         tab.titanic_count = -1
         tab.gems = -1
+        tab.last_asset_sig = (-1, -1, -1)
+        tab.last_asset_progress_mono = 0.0
+        tab.stall_alerted = False
         tab.bridge_headless_done = False
         tab.deeplink_retried = False
         tab.log_joined_game = False
@@ -7484,7 +7673,13 @@ class RejoinEngine:
                 self.tabs[ap] = TabRuntime(pkg=ap, state=TabState.QUEUED_REJOIN, queued_at_mono=now_m, reason="App mới")
                 if self.cfg.get("auto_deploy_lua", True):
                     self.adapter.audit_autoexec_cached([ap], force_rewrite=True, idle_fps=idle_fps)
+                if self.cfg.get("auto_deploy_client_fflags", True):
+                    self.adapter.deploy_client_fflags(ap, idle_fps=idle_fps)
                 self.emit("INFO", f"Phát hiện app mới: {ap}")
+            if add_pkgs and is_root() and self.cfg.get("auto_unthrottle_packages", True):
+                unth_cnt = self.adapter.unthrottle_packages(add_pkgs)
+                if unth_cnt > 0:
+                    self.emit("INFO", f"Unthrottle nền Android: áp dụng cho {unth_cnt} gói mới")
 
         pkg_list = sorted(self.tabs.keys())
         cpu_pct, tool_ram_pct, sys_ram_pct, avail_ram_mb = self.adapter.read_mem_stats()
@@ -7572,6 +7767,9 @@ class RejoinEngine:
         freeze_dgt_timeout = max(30.0, self._cfg_num("freeze_dgt_timeout_sec", 120.0))
         proc_freeze_timeout = max(30.0, self._cfg_num("proc_freeze_timeout_sec", 90.0))
         ram_rotate_free = self._cfg_num("ram_rotate_free_mb", 550.0)
+        http_cache_max_mb = max(0, int(self._cfg_num("http_cache_max_mb", 180)))
+        gems_stall_timeout_min = max(0.0, self._cfg_num("gems_stall_timeout_min", 0.0))
+        gems_stall_action = str(self.cfg.get("gems_stall_action", "rejoin") or "rejoin").strip().lower()
         ps99_universe = int(self._cfg_num("ps99_universe_id", PS99_UNIVERSE_ID))
         log_tail_on = bool(self.cfg.get("enable_native_log_tail", True))
         dumpsys_on = bool(self.cfg.get("enable_dumpsys_verify", True))
@@ -7614,7 +7812,7 @@ class RejoinEngine:
                     self._mark_session_cleared(tab, now_m, now_w)
                     tab.retry_count += 1
                     if self.cfg.get("auto_clean_logs_crashpad", True):
-                        self.adapter.cleanup_package_junk(p)
+                        self.adapter.cleanup_package_junk(p, http_cache_max_mb=http_cache_max_mb)
                     if self.cfg.get("auto_clear_cache_on_crash", True) and recent_crashes >= 2:
                         self.adapter.clear_transient_cache(p)
                     max_fail = max(2, int(self._cfg_num("max_consecutive_failures", 6)))
@@ -7849,6 +8047,7 @@ class RejoinEngine:
                                 was_transitioning = (tab.state == TabState.TRANSITIONING)
                                 if was_transitioning or bool(hb.get("gameplay_paused")):
                                     tab.last_dgt_change_mono = now_m
+                                    tab.last_asset_progress_mono = now_m
                                     if hb_dgt > 0:
                                         tab.last_dgt = hb_dgt
                                 elif tab.session_world_ready and hb_dgt > 0:
@@ -7870,6 +8069,57 @@ class RejoinEngine:
                                 elif hb_dgt > 0 and tab.last_dgt <= 0:
                                     tab.last_dgt = hb_dgt
                                     tab.last_dgt_change_mono = now_m
+
+                                # --- ZERO-GEMS STALL GUARD (opt-in: gems_stall_timeout_min > 0) ---
+                                if gems_stall_timeout_min > 0.0 and (
+                                    tab.gems >= 0 or tab.huge_count >= 0 or tab.titanic_count >= 0
+                                ):
+                                    cur_sig = (tab.gems, tab.huge_count, tab.titanic_count)
+                                    if tab.last_asset_sig != cur_sig or tab.last_asset_progress_mono <= 0.0:
+                                        tab.last_asset_sig = cur_sig
+                                        tab.last_asset_progress_mono = now_m
+                                        tab.stall_alerted = False
+                                    elif tab.session_world_ready and (now_m - tab.last_asset_progress_mono) >= (
+                                        gems_stall_timeout_min * 60.0
+                                    ):
+                                        stall_cd = gems_stall_timeout_min * 60.0
+                                        if gems_stall_action == "alert":
+                                            if not tab.stall_alerted:
+                                                tab.stall_alerted = True
+                                                self.emit(
+                                                    "WARN",
+                                                    f"{p}: đứng sản lượng >{int(gems_stall_timeout_min)}p (chỉ cảnh báo)",
+                                                )
+                                                self._notify(
+                                                    f"stall:{p}",
+                                                    "Cảnh báo đứng sản lượng PS99",
+                                                    f"Gói `{p}` (`{uname}`) không tăng Gems/Huge/TTN quá `{int(gems_stall_timeout_min)}` phút.",
+                                                    color=0xF59E0B,
+                                                    cooldown=stall_cd,
+                                                )
+                                        else:
+                                            if self._register_strike(tab, now_m, f"Đứng farm >{int(gems_stall_timeout_min)}p"):
+                                                self._kill_and_schedule(
+                                                    tab,
+                                                    now_m,
+                                                    ErrorPolicy(
+                                                        "GEMS_STALL",
+                                                        "LOCAL",
+                                                        "QUEUE",
+                                                        "Đứng farm (không lên Gems/Pet)",
+                                                        alert=True,
+                                                        count_failure=False,
+                                                    ),
+                                                    source="gems_stall",
+                                                )
+                                                self._notify(
+                                                    f"stall:{p}",
+                                                    "Đứng sản lượng PS99 - đã rejoin",
+                                                    f"Gói `{p}` (`{uname}`) không tăng Gems/Huge/TTN quá `{int(gems_stall_timeout_min)}` phút. Đã xếp hàng rejoin.",
+                                                    color=0xF59E0B,
+                                                    cooldown=stall_cd,
+                                                )
+                                            continue
 
                                 # Fully healthy!
                                 tab.session_world_ready = True
@@ -8355,7 +8605,8 @@ class RejoinEngine:
                 if self.cfg.get("auto_deploy_lua", True):
                     self.adapter.audit_autoexec_cached([tab.pkg], force_rewrite=False, idle_fps=idle_fps)
                 if self.cfg.get("auto_clean_logs_crashpad", True):
-                    self.adapter.cleanup_package_junk(tab.pkg)
+                    http_max_mb = max(0, int(self._cfg_num("http_cache_max_mb", 180)))
+                    self.adapter.cleanup_package_junk(tab.pkg, http_cache_max_mb=http_max_mb)
                 if self.cfg.get("auto_deploy_client_fflags", True):
                     self.adapter.deploy_client_fflags(tab.pkg, idle_fps=idle_fps)
 
@@ -8397,6 +8648,9 @@ class RejoinEngine:
                     tab.last_farm_hb_observed_mono = 0.0
                     tab.strikes = 0
                     tab.suspected_reason = ""
+                    tab.last_asset_sig = (-1, -1, -1)
+                    tab.last_asset_progress_mono = 0.0
+                    tab.stall_alerted = False
                     tab.bridge_headless_done = False
                     tab.deeplink_retried = False
                     tab.log_joined_game = False
@@ -9032,8 +9286,12 @@ def run_auto_rejoin(
         except (TypeError, ValueError):
             idle_fps = 5
 
+        sorted_init_pkgs = sorted(pkg_map.keys())
         if cfg.get("auto_deploy_lua", True):
-            adapter.audit_autoexec_cached(sorted(pkg_map.keys()), force_rewrite=True, idle_fps=idle_fps)
+            adapter.audit_autoexec_cached(sorted_init_pkgs, force_rewrite=True, idle_fps=idle_fps)
+        if cfg.get("auto_deploy_client_fflags", True):
+            for p in sorted_init_pkgs:
+                adapter.deploy_client_fflags(p, idle_fps=idle_fps)
 
         notifier = DiscordWebhookNotifier(cfg, log_cb=lambda m: _LOGGER.info(m))
         hwid_worker = HwidResetWorker(cfg, log_cb=lambda m: _LOGGER.info(m))
@@ -9053,6 +9311,10 @@ def run_auto_rejoin(
             tuned = tune_android_os_for_farming(shell=getattr(adapter, "shell", None))
             if tuned:
                 engine.emit("INFO", f"OS Auto-Tune: {', '.join(tuned)}")
+        if is_root() and cfg.get("auto_unthrottle_packages", True):
+            unth_cnt = adapter.unthrottle_packages(sorted_init_pkgs)
+            if unth_cnt > 0:
+                engine.emit("INFO", f"Unthrottle nền Android: áp dụng cho {unth_cnt} gói Roblox")
 
         if rem_init:
             engine.emit("INFO", f"Đã gỡ app không còn cài: {', '.join(rem_init)}")
@@ -9566,6 +9828,11 @@ def _validate_cfg_value(key: str, typ: type, raw: str) -> tuple[bool, object, st
             if val_f < 0 or (key.endswith("threshold") and val_f > 100):
                 return False, None, "Giá trị ngoài biên hợp lệ"
             return True, val_f, ""
+        if key == "gems_stall_action":
+            act = raw.strip().lower()
+            if act not in ("rejoin", "alert"):
+                return False, None, "gems_stall_action chỉ nhận 'rejoin' hoặc 'alert'"
+            return True, act, ""
         return True, raw, ""
     except ValueError:
         return False, None, f"Cần nhập kiểu {typ.__name__}"
@@ -9583,6 +9850,7 @@ def option_configuration(cfg: dict[str, object]) -> dict[str, object]:
             ("auto_deploy_client_fflags", "Bơm Pre-Boot FFlags (ClientSettings)", bool),
             ("headless_idle_fps", "Trần FPS Idle chế độ Headless (3-15)", int),
             ("auto_tune_android_os", "Tự tối ưu Android OS an toàn (Root)", bool),
+            ("auto_unthrottle_packages", "Chống Android bóp nền từng gói (Root)", bool),
             ("auto_clean_logs_crashpad", "Tự dọn rác .log cũ & crashpad", bool),
             ("auto_sync_packages", "Tự đồng bộ app cài/gỡ", bool),
             ("log_level", "Mức log file (INFO/WARN/ERROR)", str),
@@ -9601,6 +9869,7 @@ def option_configuration(cfg: dict[str, object]) -> dict[str, object]:
             ("ram_rotate_cooldown_sec", "Cooldown giữa 2 lần xoay vòng (giây)", int),
             ("ram_rotate_min_uptime_sec", "Uptime tối thiểu trước xả RAM (giây)", int),
             ("ram_rotate_sustain_sec", "Giữ RAM thấp liên tục trước xả (giây)", int),
+            ("http_cache_max_mb", "Ngưỡng tỉa HTTP cache khi tắt (MB, 0=tắt)", int),
             ("force_kill_min", "Restart phòng ngừa định kỳ (phút)", int),
             ("ram_pause_threshold", "Ngưỡng RAM tạm dừng mở (%)", float),
             ("ram_kill_threshold", "Ngưỡng RAM xả page cache (%)", float),
@@ -9617,6 +9886,8 @@ def option_configuration(cfg: dict[str, object]) -> dict[str, object]:
             ("confirm_strikes", "Số lần xác nhận lỗi ngầm (strikes)", int),
             ("heartbeat_timeout_sec", "Timeout bridge HB (giây)", int),
             ("freeze_dgt_timeout_sec", "Timeout đóng băng game DGT (giây)", int),
+            ("gems_stall_timeout_min", "Cảnh báo/rejoin đứng farm (phút, 0=tắt)", int),
+            ("gems_stall_action", "Hành động khi đứng farm (rejoin/alert)", str),
             ("base_backoff_sec", "Backoff cơ bản (giây)", int),
             ("max_backoff_sec", "Backoff trần tối đa (giây)", int),
             ("stable_uptime_reset_seconds", "Thời gian khỏe reset retry (giây)", int),
